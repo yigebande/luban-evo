@@ -34,6 +34,7 @@ pub struct FlatColumn {
     pub path: Vec<String>,
     pub kind: LeafKind,
     pub primary_key: bool,
+    pub auto_increment: bool,
     pub index: bool,
 }
 
@@ -54,6 +55,7 @@ pub fn flatten_fields(fields: &[FieldSchema], prefix: &str, path_prefix: &[Strin
                 path,
                 kind: LeafKind::Scalar(*st),
                 primary_key: f.primary_key,
+                auto_increment: f.auto_increment,
                 index: f.index,
             }),
             FieldKind::Enum(en) => cols.push(FlatColumn {
@@ -61,6 +63,7 @@ pub fn flatten_fields(fields: &[FieldSchema], prefix: &str, path_prefix: &[Strin
                 path,
                 kind: LeafKind::Enum(en.clone()),
                 primary_key: f.primary_key,
+                auto_increment: false,
                 index: f.index,
             }),
             FieldKind::Ref(r) => cols.push(FlatColumn {
@@ -68,6 +71,7 @@ pub fn flatten_fields(fields: &[FieldSchema], prefix: &str, path_prefix: &[Strin
                 path,
                 kind: LeafKind::Ref(r.clone()),
                 primary_key: f.primary_key,
+                auto_increment: false,
                 index: true, // 外键列默认建索引，便于反查与联表
             }),
             FieldKind::Object(obj) => {
@@ -151,10 +155,15 @@ impl ConfigDb {
             let mut indexes = Vec::new();
 
             for col in &main_cols {
-                let mut def = format!(r#""{}" {} NOT NULL"#, col.col_name, col.kind.sql_type());
-                if col.primary_key {
-                    def.push_str(" PRIMARY KEY");
-                }
+                let mut def = if col.primary_key && col.auto_increment {
+                    format!(r#""{}" INTEGER PRIMARY KEY AUTOINCREMENT"#, col.col_name)
+                } else {
+                    let mut d = format!(r#""{}" {} NOT NULL"#, col.col_name, col.kind.sql_type());
+                    if col.primary_key {
+                        d.push_str(" PRIMARY KEY");
+                    }
+                    d
+                };
                 if let LeafKind::Ref(r) = &col.kind {
                     def.push_str(&format!(
                         r#" REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
@@ -306,21 +315,21 @@ impl ConfigDb {
         Ok(counts)
     }
 
-    /// 插入或更新单行数据，并执行完整外键与过滤条件校验
+    /// 插入或更新单行数据，并执行完整外键与过滤条件校验；返回实际写入的主键值（含自增生成值）
     pub fn upsert_row(
         &mut self,
         catalog: &SchemaCatalog,
         table_name: &str,
         row: &JsonValue,
-    ) -> Result<()> {
+    ) -> Result<JsonValue> {
         let table = catalog
             .find_table(table_name)
             .ok_or_else(|| anyhow!("未知配置表: {table_name}"))?;
         let tx = self.conn.transaction()?;
-        upsert_row_tx(&tx, catalog, table, row)?;
+        let pk_val = upsert_row_tx(&tx, catalog, table, row)?;
         validate_all_tx(&tx, catalog)?;
         tx.commit()?;
-        Ok(())
+        sql_to_json(&LeafKind::Scalar(table.primary_key_type), &pk_val)
     }
 
     /// 删除单行（如果被其他表引用，SQLite ON DELETE RESTRICT 会自动阻止）
@@ -373,17 +382,39 @@ fn upsert_row_tx(
     catalog: &SchemaCatalog,
     table: &TableSchema,
     row: &JsonValue,
-) -> Result<()> {
+) -> Result<SqlValue> {
     let row_obj = row
         .as_object()
         .ok_or_else(|| anyhow!("表 {} 的行数据必须是 JSON Object", table.name))?;
 
     let main_cols = flatten_fields(&table.fields, "", &[]);
+
+    // 判断是否为自增主键的新增插入（省略主键、主键为 null 或 0）
+    let pk_input = row_obj.get(&table.primary_key_field);
+    let pk_is_absent_or_zero = match pk_input {
+        None | Some(JsonValue::Null) => true,
+        Some(JsonValue::Number(n)) if table.primary_key_type.is_integer() && n.as_i64() == Some(0) => true,
+        _ => false,
+    };
+
+    if pk_is_absent_or_zero && !table.primary_key_auto_increment {
+        bail!(
+            "表 {} 的主键字段 '{}' 未启用 auto_increment，写入时必须提供有效主键值",
+            table.name,
+            table.primary_key_field
+        );
+    }
+
+    let auto_assign_pk = pk_is_absent_or_zero && table.primary_key_auto_increment;
+
     let mut col_names = Vec::with_capacity(main_cols.len());
     let mut values = Vec::with_capacity(main_cols.len());
     let mut pk_sql_val: Option<SqlValue> = None;
 
     for col in &main_cols {
+        if col.primary_key && auto_assign_pk {
+            continue;
+        }
         let json_val = extract_json_path(row, &col.path);
         let sql_val = json_to_sql(&table.name, &col.col_name, &col.kind, json_val)?;
         if let LeafKind::Ref(r) = &col.kind {
@@ -396,37 +427,57 @@ fn upsert_row_tx(
         values.push(sql_val);
     }
 
-    let pk_val = pk_sql_val.ok_or_else(|| anyhow!("表 {} 缺少主键值", table.name))?;
-
-    let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
-    let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
-    let updates: Vec<String> = col_names
-        .iter()
-        .filter(|c| **c != table.primary_key_field)
-        .map(|c| format!(r#""{c}" = excluded."{c}""#))
-        .collect();
-
-    let sql = if updates.is_empty() {
-        format!(
-            r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO NOTHING"#,
-            table.name,
-            cols_quoted.join(", "),
-            placeholders.join(", "),
-            table.primary_key_field
-        )
+    let pk_val = if auto_assign_pk {
+        if col_names.is_empty() {
+            let sql = format!(r#"INSERT INTO "{}" DEFAULT VALUES"#, table.name);
+            tx.execute(&sql, [])
+                .with_context(|| format!("自增写入主表 {} 失败", table.name))?;
+        } else {
+            let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
+            let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
+            let sql = format!(
+                r#"INSERT INTO "{}" ({}) VALUES ({})"#,
+                table.name,
+                cols_quoted.join(", "),
+                placeholders.join(", ")
+            );
+            tx.execute(&sql, params_from_iter(values.iter()))
+                .with_context(|| format!("自增写入主表 {} 失败", table.name))?;
+        }
+        SqlValue::Integer(tx.last_insert_rowid())
     } else {
-        format!(
-            r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO UPDATE SET {}"#,
-            table.name,
-            cols_quoted.join(", "),
-            placeholders.join(", "),
-            table.primary_key_field,
-            updates.join(", ")
-        )
-    };
+        let pk_val = pk_sql_val.ok_or_else(|| anyhow!("表 {} 缺少主键值", table.name))?;
+        let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
+        let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
+        let updates: Vec<String> = col_names
+            .iter()
+            .filter(|c| **c != table.primary_key_field)
+            .map(|c| format!(r#""{c}" = excluded."{c}""#))
+            .collect();
 
-    tx.execute(&sql, params_from_iter(values.iter()))
-        .with_context(|| format!("写入主表 {} 失败", table.name))?;
+        let sql = if updates.is_empty() {
+            format!(
+                r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO NOTHING"#,
+                table.name,
+                cols_quoted.join(", "),
+                placeholders.join(", "),
+                table.primary_key_field
+            )
+        } else {
+            format!(
+                r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO UPDATE SET {}"#,
+                table.name,
+                cols_quoted.join(", "),
+                placeholders.join(", "),
+                table.primary_key_field,
+                updates.join(", ")
+            )
+        };
+
+        tx.execute(&sql, params_from_iter(values.iter()))
+            .with_context(|| format!("写入主表 {} 失败", table.name))?;
+        pk_val
+    };
 
     // 写入各个 repeated 子表
     for (lf, item_kind) in list_fields(table) {
@@ -535,7 +586,7 @@ fn upsert_row_tx(
         }
     }
 
-    Ok(())
+    Ok(pk_val)
 }
 
 fn validate_single_ref_value(

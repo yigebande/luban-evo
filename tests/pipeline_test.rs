@@ -62,6 +62,41 @@ fn test_topological_order_and_full_pipeline() {
     db.import_seed(&catalog, &seed).unwrap();
     db.validate_all(&catalog).unwrap();
 
+    // 验证 ToolTable 省略 tool_id 时自动分配自增主键 1
+    let tools_before = db.query_rows(&catalog, "ToolTable", None).unwrap();
+    assert_eq!(tools_before.len(), 1);
+    assert_eq!(tools_before[0]["tool_id"], 1);
+    assert_eq!(tools_before[0]["item_id"], 2001);
+
+    // 新增第二条 Tool（省略 tool_id）-> 自增为 2；删除 2 后再新增 -> AUTOINCREMENT 不复用 2，分配为 3
+    let pk2 = db
+        .upsert_row(
+            &catalog,
+            "ToolTable",
+            &json!({ "item_id": 2001, "durability": 200, "buff_id": 3001 }),
+        )
+        .unwrap();
+    assert_eq!(pk2, 2);
+    db.delete_row(&catalog, "ToolTable", "2").unwrap();
+    let pk3 = db
+        .upsert_row(
+            &catalog,
+            "ToolTable",
+            &json!({ "item_id": 2001, "durability": 250, "buff_id": 3001 }),
+        )
+        .unwrap();
+    assert_eq!(pk3, 3);
+
+    // 显式指定 tool_id=1 进行原地更新
+    let pk1_upd = db
+        .upsert_row(
+            &catalog,
+            "ToolTable",
+            &json!({ "tool_id": 1, "item_id": 2001, "durability": 160, "buff_id": 3001 }),
+        )
+        .unwrap();
+    assert_eq!(pk1_upd, 1);
+
     // 原地修改 Item 名称不会破坏 ToolTable 的引用（无霰弹枪修改）
     db.upsert_row(
         &catalog,
@@ -81,9 +116,11 @@ fn test_topological_order_and_full_pipeline() {
     assert_eq!(manifest.tables.len(), 5);
 
     let decoded_tools = inspect_bytes(&catalog, "ToolTable", &tmp.join("ToolTable.bytes")).unwrap();
+    assert_eq!(decoded_tools["tools"][0]["tool_id"], 1);
     assert_eq!(decoded_tools["tools"][0]["item_id"], 2001);
-    assert_eq!(decoded_tools["tools"][0]["durability"], 120);
+    assert_eq!(decoded_tools["tools"][0]["durability"], 160);
     assert_eq!(decoded_tools["tools"][0]["buff_id"], 3001);
+    assert_eq!(decoded_tools["tools"][1]["tool_id"], 3);
 
     let decoded_tasks = inspect_bytes(&catalog, "TaskTable", &tmp.join("TaskTable.bytes")).unwrap();
     assert_eq!(decoded_tasks["tasks"][0]["condition"]["min_level"], 5);
@@ -164,8 +201,8 @@ import "luban_evo.proto";
 
 message A { int32 id = 1 [(luban_evo.field).primary_key = true]; }
 message B {
-    int32 a_id = 1 [(luban_evo.field) = {
-        primary_key: true,
+    int32 id = 1 [(luban_evo.field).primary_key = true];
+    int32 a_id = 2 [(luban_evo.field) = {
         ref: { table: "ATable", field: "id" }
     }];
 }
@@ -303,6 +340,78 @@ message TaskTable { repeated Task tasks = 1; }
     assert!(
         format!("{err4:#}").contains("禁止将独立配置表行类型"),
         "应拒绝直接嵌入表行类型，实际: {err4:#}"
+    );
+
+    // Case 5: 使用外键引用字段作为当前表主键 -> 拒绝（推广到所有表）
+    let case5 = base.join("ref_as_pk");
+    std::fs::create_dir_all(&case5).unwrap();
+    std::fs::write(case5.join("luban_evo.proto"), &luban_proto).unwrap();
+    std::fs::write(
+        case5.join("schema.proto"),
+        r#"
+syntax = "proto3";
+package test_pkg;
+import "luban_evo.proto";
+
+message Item { int32 id = 1 [(luban_evo.field).primary_key = true]; }
+message Tool {
+    int32 item_id = 1 [(luban_evo.field) = {
+        primary_key: true,
+        ref: { table: "ItemTable", field: "id" }
+    }];
+    int32 durability = 2;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        case5.join("tables.proto"),
+        r#"
+syntax = "proto3";
+package test_pkg;
+import "schema.proto";
+message ItemTable { repeated Item items = 1; }
+message ToolTable { repeated Tool tools = 1; }
+"#,
+    )
+    .unwrap();
+    let err5 = SchemaCatalog::load(&case5, "tables.proto").unwrap_err();
+    assert!(
+        format!("{err5:#}").contains("不能同时声明为外键引用"),
+        "应拒绝外键作为当前表主键，实际: {err5:#}"
+    );
+
+    // Case 6: 字符串主键开启 auto_increment -> 拒绝
+    let case6 = base.join("string_auto_inc");
+    std::fs::create_dir_all(&case6).unwrap();
+    std::fs::write(case6.join("luban_evo.proto"), &luban_proto).unwrap();
+    std::fs::write(
+        case6.join("schema.proto"),
+        r#"
+syntax = "proto3";
+package test_pkg;
+import "luban_evo.proto";
+
+message Bad {
+    string code = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true }];
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        case6.join("tables.proto"),
+        r#"
+syntax = "proto3";
+package test_pkg;
+import "schema.proto";
+message BadTable { repeated Bad rows = 1; }
+"#,
+    )
+    .unwrap();
+    let err6 = SchemaCatalog::load(&case6, "tables.proto").unwrap_err();
+    assert!(
+        format!("{err6:#}").contains("必须是整数类型"),
+        "应拒绝非整数类型的自增主键，实际: {err6:#}"
     );
 
     let _ = std::fs::remove_dir_all(&base);

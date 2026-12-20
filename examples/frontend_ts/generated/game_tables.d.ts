@@ -35,6 +35,7 @@ export interface Task {
 }
 
 export interface Tool {
+  tool_id: number;
   item_id: number;
   durability: number;
   buff_id: number;

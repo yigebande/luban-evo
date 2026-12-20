@@ -123,10 +123,12 @@ pub struct Activity {
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct Tool {
     #[prost(int32, tag = "1")]
-    pub item_id: i32,
+    pub tool_id: i32,
     #[prost(int32, tag = "2")]
-    pub durability: i32,
+    pub item_id: i32,
     #[prost(int32, tag = "3")]
+    pub durability: i32,
+    #[prost(int32, tag = "4")]
     pub buff_id: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

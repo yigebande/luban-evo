@@ -21,7 +21,7 @@ for (const tool of tables.tools.values()) {
   if (!item || !buff) {
     throw new Error(`引用缺失: tool.item_id=${tool.item_id}, buff_id=${tool.buff_id}`);
   }
-  console.log(`[${item.quality}] ${item.name} (${item.kind})`);
+  console.log(`[Tool #${tool.tool_id}] [${item.quality}] ${item.name} (item_id=${tool.item_id}, ${item.kind})`);
   console.log(`  描述: ${item.description}`);
   console.log(`  耐久: ${tool.durability} | 被动: ${buff.name} (+${buff.bonus_value}, ${buff.duration}s)`);
 }

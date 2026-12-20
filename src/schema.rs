@@ -81,6 +81,13 @@ impl ScalarType {
             Self::Int32 | Self::Int64 | Self::Uint32 | Self::Uint64 | Self::String
         )
     }
+
+    pub fn is_integer(&self) -> bool {
+        matches!(
+            self,
+            Self::Int32 | Self::Int64 | Self::Uint32 | Self::Uint64
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -223,6 +230,7 @@ pub struct FieldSchema {
     pub name: String,
     pub number: u32,
     pub primary_key: bool,
+    pub auto_increment: bool,
     pub index: bool,
     pub desc: String,
     pub kind: FieldKind,
@@ -238,6 +246,7 @@ pub struct TableSchema {
     pub table_full_name: String,
     pub primary_key_field: String,
     pub primary_key_type: ScalarType,
+    pub primary_key_auto_increment: bool,
     pub fields: Vec<FieldSchema>,
 }
 
@@ -341,7 +350,7 @@ impl SchemaCatalog {
                 true,
             )?;
 
-            // 确定主键字段：显式 primary_key: true > 名为 "id" 的字段 > 第一个标量/引用字段
+            // 确定主键字段：显式 primary_key: true > 名为 "id" 的非引用字段 > 第一个非引用标量字段
             let explicit_pks: Vec<usize> = parsed_fields
                 .iter()
                 .enumerate()
@@ -353,15 +362,15 @@ impl SchemaCatalog {
                 1 => explicit_pks[0],
                 0 => parsed_fields
                     .iter()
-                    .position(|f| f.name == "id")
+                    .position(|f| f.name == "id" && matches!(f.kind, FieldKind::Scalar(_)))
                     .or_else(|| {
                         parsed_fields
                             .iter()
-                            .position(|f| matches!(f.kind, FieldKind::Scalar(_) | FieldKind::Ref(_)))
+                            .position(|f| matches!(f.kind, FieldKind::Scalar(_)))
                     })
                     .ok_or_else(|| {
                         anyhow!(
-                            "配置表 {} 的行结构 {} 缺少可用的主键字段",
+                            "配置表 {} 的行结构 {} 缺少可用的独立主键字段（每张表必须有非外键的自有主键）",
                             table_msg.name(),
                             row_desc.name()
                         )
@@ -374,9 +383,21 @@ impl SchemaCatalog {
             };
 
             parsed_fields[pk_idx].primary_key = true;
+
+            // 全局禁止非主键字段开启 auto_increment
+            for (i, f) in parsed_fields.iter().enumerate() {
+                if i != pk_idx && f.auto_increment {
+                    bail!(
+                        "配置表 {} 的非主键字段 '{}' 不能启用 auto_increment（仅主键字段支持自增）",
+                        table_msg.name(),
+                        f.name
+                    );
+                }
+            }
+
             let pk_field = &parsed_fields[pk_idx];
             let pk_type = match &pk_field.kind {
-                FieldKind::Scalar(st) | FieldKind::Ref(RefSchema { scalar_type: st, .. }) => {
+                FieldKind::Scalar(st) => {
                     if !st.is_pk_capable() {
                         bail!(
                             "配置表 {} 的主键字段 '{}' 类型 {:?} 不能作为主键（仅支持整数或字符串）",
@@ -385,10 +406,25 @@ impl SchemaCatalog {
                             st
                         );
                     }
+                    if pk_field.auto_increment && !st.is_integer() {
+                        bail!(
+                            "配置表 {} 的自增主键字段 '{}' 必须是整数类型，当前为 {:?}",
+                            table_msg.name(),
+                            pk_field.name,
+                            st
+                        );
+                    }
                     *st
                 }
+                FieldKind::Ref(r) => bail!(
+                    "配置表 {} 的主键字段 '{}' 不能同时声明为外键引用（ref -> {}.{}）！每张表必须拥有独立的自有主键，不能复用所关联表的主键",
+                    table_msg.name(),
+                    pk_field.name,
+                    r.target_table,
+                    r.target_field
+                ),
                 _ => bail!(
-                    "配置表 {} 的主键字段 '{}' 必须是基本标量或引用字段，不能是对象/枚举/列表",
+                    "配置表 {} 的主键字段 '{}' 必须是基本标量字段，不能是对象/枚举/列表",
                     table_msg.name(),
                     pk_field.name
                 ),
@@ -403,6 +439,7 @@ impl SchemaCatalog {
                 table_full_name: table_msg.full_name().to_string(),
                 primary_key_field: pk_field.name.clone(),
                 primary_key_type: pk_type,
+                primary_key_auto_increment: pk_field.auto_increment,
                 fields: parsed_fields,
             });
         }
@@ -431,9 +468,14 @@ impl SchemaCatalog {
             self.tables.len()
         ));
         for table in &self.tables {
+            let pk_label = if table.primary_key_auto_increment {
+                format!("{} AUTO_INCREMENT", table.primary_key_field)
+            } else {
+                table.primary_key_field.clone()
+            };
             out.push_str(&format!(
                 "\n[Table] {} (row: {}, pk: {})",
-                table.name, table.row_message_name, table.primary_key_field
+                table.name, table.row_message_name, pk_label
             ));
             if !table.desc.is_empty() {
                 out.push_str(&format!("  -- {}", table.desc));
@@ -452,6 +494,9 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
     let mut tags = Vec::new();
     if field.primary_key {
         tags.push("PK".to_string());
+    }
+    if field.auto_increment {
+        tags.push("AUTO_INCREMENT".to_string());
     }
     if field.index {
         tags.push("INDEX".to_string());
@@ -561,6 +606,7 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
 
 struct ParsedFieldMeta {
     primary_key: bool,
+    auto_increment: bool,
     index: bool,
     desc: String,
     ref_opt: Option<(String, String, Option<String>)>,
@@ -583,6 +629,7 @@ fn extract_table_desc(msg: &MessageDescriptor, ext: Option<&ExtensionDescriptor>
 fn extract_field_meta(field: &FieldDescriptor, ext: Option<&ExtensionDescriptor>) -> ParsedFieldMeta {
     let mut meta = ParsedFieldMeta {
         primary_key: false,
+        auto_increment: false,
         index: false,
         desc: String::new(),
         ref_opt: None,
@@ -596,6 +643,7 @@ fn extract_field_meta(field: &FieldDescriptor, ext: Option<&ExtensionDescriptor>
     }
     if let Value::Message(m) = opts.get_extension(ext).as_ref() {
         meta.primary_key = get_bool_field(m, "primary_key").unwrap_or(false);
+        meta.auto_increment = get_bool_field(m, "auto_increment").unwrap_or(false);
         meta.index = get_bool_field(m, "index").unwrap_or(false);
         meta.desc = get_string_field(m, "desc").unwrap_or_default();
         if m.has_field_by_name("ref") {
@@ -650,6 +698,14 @@ fn parse_message_fields(
 
         let meta = extract_field_meta(&f, field_ext);
 
+        if !allow_list && (meta.primary_key || meta.auto_increment) {
+            bail!(
+                "嵌套值对象 {} 的字段 '{}' 不能声明 primary_key 或 auto_increment（仅配置表顶层行可声明主键）",
+                msg.full_name(),
+                f.name()
+            );
+        }
+
         if f.is_list() {
             if !allow_list {
                 bail!(
@@ -658,8 +714,12 @@ fn parse_message_fields(
                     f.name()
                 );
             }
-            if meta.primary_key {
-                bail!("消息 {} 的列表字段 '{}' 不能作为主键", msg.full_name(), f.name());
+            if meta.primary_key || meta.auto_increment {
+                bail!(
+                    "消息 {} 的列表字段 '{}' 不能作为主键或自增字段",
+                    msg.full_name(),
+                    f.name()
+                );
             }
             let item_kind = match f.kind() {
                 Kind::Message(sub) => {
@@ -705,6 +765,7 @@ fn parse_message_fields(
                 name: f.name().to_string(),
                 number: f.number(),
                 primary_key: false,
+                auto_increment: false,
                 index: meta.index,
                 desc: meta.desc,
                 kind: FieldKind::List(Box::new(item_kind)),
@@ -756,6 +817,7 @@ fn parse_message_fields(
             name: f.name().to_string(),
             number: f.number(),
             primary_key: meta.primary_key,
+            auto_increment: meta.auto_increment,
             index: meta.index,
             desc: meta.desc,
             kind,

@@ -29,7 +29,7 @@ message TaskCondition {
 }
 
 message Item {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, desc: "道具ID" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "道具ID" }];
     string name = 2 [(luban_evo.field) = { index: true, desc: "道具名称" }];
     string description = 3 [(luban_evo.field) = { desc: "道具描述" }];
     ItemEnum kind = 4 [(luban_evo.field) = { index: true, desc: "道具类型" }];
@@ -48,7 +48,7 @@ message Item {
 }
 
 message Buff {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, desc: "Buff ID" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "Buff ID" }];
     string name = 2 [(luban_evo.field) = { index: true, desc: "Buff名称" }];
     string description = 3 [(luban_evo.field) = { desc: "Buff描述" }];
     int32 duration = 4 [(luban_evo.field) = { desc: "持续时间（秒）" }];
@@ -56,7 +56,7 @@ message Buff {
 }
 
 message Task {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, desc: "任务ID" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "任务ID" }];
     string name = 2 [(luban_evo.field) = { index: true, desc: "任务名称" }];
     string description = 3 [(luban_evo.field) = { desc: "任务描述" }];
     TaskCondition condition = 4 [(luban_evo.field) = { desc: "任务条件" }];
@@ -64,7 +64,7 @@ message Task {
 }
 
 message Activity {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, desc: "活动ID" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "活动ID" }];
     string name = 2 [(luban_evo.field) = { index: true, desc: "活动名称" }];
     repeated int32 task_ids = 3 [(luban_evo.field) = {
         ref: { table: "TaskTable", field: "id" },
@@ -74,16 +74,21 @@ message Activity {
 }
 
 // 工具表：
-// 1. 首字段 item_id 同时作为主键和外键，引用 ItemTable.id，且限定 Item.kind 必须为 Tool；
-// 2. buff_id 外键引用 BuffTable.id，避免在工具表中复制整条 Buff 信息。
+// 1. tool_id 为独立自增主键（不复用被引用表的主键）；
+// 2. item_id 外键引用 ItemTable.id，且限定该道具的 kind 必须为 Tool；
+// 3. buff_id 外键引用 BuffTable.id，避免在工具表中复制整条 Buff 信息。
 message Tool {
-    int32 item_id = 1 [(luban_evo.field) = {
+    int32 tool_id = 1 [(luban_evo.field) = {
         primary_key: true,
+        auto_increment: true,
+        desc: "工具自增主键ID"
+    }];
+    int32 item_id = 2 [(luban_evo.field) = {
         ref: { table: "ItemTable", field: "id", filter: "kind = Tool" },
         desc: "关联的道具ID（必须为 Tool 类型）"
     }];
-    int32 durability = 2 [(luban_evo.field) = { desc: "工具耐久度" }];
-    int32 buff_id = 3 [(luban_evo.field) = {
+    int32 durability = 3 [(luban_evo.field) = { desc: "工具耐久度" }];
+    int32 buff_id = 4 [(luban_evo.field) = {
         ref: { table: "BuffTable", field: "id" },
         desc: "触发的Buff ID"
     }];

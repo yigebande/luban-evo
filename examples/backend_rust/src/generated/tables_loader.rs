@@ -51,7 +51,7 @@ impl GameTables {
             .with_context(|| "解码 ToolTable 失败")?;
         let mut tools = BTreeMap::new();
         for row in tools_tbl.tools {
-            tools.insert(row.item_id.clone(), row);
+            tools.insert(row.tool_id.clone(), row);
         }
 
         let activities_raw = std::fs::read(bytes_dir.join("ActivityTable.bytes"))

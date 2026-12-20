@@ -146,8 +146,9 @@ fn main() -> Result<()> {
             let val: serde_json::Value =
                 serde_json::from_str(&json).context("解析行 JSON 失败")?;
             let mut db = ConfigDb::open(&cli.db)?;
-            db.upsert_row(&catalog, &table, &val)?;
-            println!("Upserted 1 row into {table} (validated).");
+            let pk = db.upsert_row(&catalog, &table, &val)?;
+            let pk_field = &catalog.find_table(&table).unwrap().primary_key_field;
+            println!("Upserted 1 row into {table} ({pk_field}={pk}, validated).");
         }
         Commands::Delete { table, pk } => {
             let mut db = ConfigDb::open(&cli.db)?;

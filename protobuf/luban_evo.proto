@@ -16,14 +16,16 @@ message RefOption {
 
 // 表头字段元信息扩展
 message FieldMeta {
-    // 是否作为该配置表的主键字段
+    // 是否作为该配置表的自有主键字段（禁止与 ref 同时使用）
     bool primary_key = 1;
     // 是否在 SQLite 中为该字段创建索引，以支持高效检索
     bool index = 2;
-    // 外键引用声明（引用层数最大为一层，不可空引用、不可嵌套引用、不可循环引用）
+    // 外键引用声明（引用层数最大为一层，不可空引用、不可嵌套引用、不可循环引用，不可作为当前表主键）
     RefOption ref = 3;
     // 字段说明
     string desc = 4;
+    // 是否启用自增主键（仅可用于整数类型的 primary_key 字段，对应 SQLite AUTOINCREMENT）
+    bool auto_increment = 5;
 }
 
 // 配置表元信息扩展

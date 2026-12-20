@@ -35,8 +35,16 @@ fn main() -> Result<()> {
         let quality = Quality::try_from(item.quality).unwrap_or(Quality::Unknown);
 
         println!(
-            "工具 [{}] (品质={:?}, 分类={:?}, 耐久={}) -> 触发Buff [{}]: +{} ({}s)",
-            item.name, quality, kind, tool.durability, buff.name, buff.bonus_value, buff.duration
+            "工具 #{} [{}] (item_id={}, 品质={:?}, 分类={:?}, 耐久={}) -> 触发Buff [{}]: +{} ({}s)",
+            tool.tool_id,
+            item.name,
+            tool.item_id,
+            quality,
+            kind,
+            tool.durability,
+            buff.name,
+            buff.bonus_value,
+            buff.duration
         );
     }
 

@@ -10,7 +10,7 @@ const TABLE_SPECS = [
   { table: 'BuffTable', fullType: 'luban_evo.BuffTable', listField: 'buffs', pkField: 'id' },
   { table: 'ItemTable', fullType: 'luban_evo.ItemTable', listField: 'items', pkField: 'id' },
   { table: 'TaskTable', fullType: 'luban_evo.TaskTable', listField: 'tasks', pkField: 'id' },
-  { table: 'ToolTable', fullType: 'luban_evo.ToolTable', listField: 'tools', pkField: 'item_id' },
+  { table: 'ToolTable', fullType: 'luban_evo.ToolTable', listField: 'tools', pkField: 'tool_id' },
   { table: 'ActivityTable', fullType: 'luban_evo.ActivityTable', listField: 'activities', pkField: 'id' },
 ];
 

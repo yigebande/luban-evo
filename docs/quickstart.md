@@ -27,9 +27,9 @@ cargo run -- init --reset
 # 2) 导入示例数据（按拓扑顺序事务写入并校验外键与过滤条件）
 cargo run -- import data/seed.json
 
-# 3) 按需单行写入/更新（支持枚举名或枚举数字）
+# 3) 按需单行写入/更新（支持枚举名或枚举数字；开启 auto_increment 的表省略主键时自动递增分配）
 cargo run -- put ItemTable '{"id":2003,"name":"黑曜石锄","description":"高级农具","kind":"Tool","quality":"Purple"}'
-cargo run -- put ToolTable '{"item_id":2003,"durability":220,"buff_id":3002}'
+cargo run -- put ToolTable '{"item_id":2003,"durability":220,"buff_id":3002}'  # 自动分配 tool_id=3
 
 # 4) 验证过滤条件拦截：尝试让 Tool 引用非 Tool 类型道具（1003 为回复药剂 Consumable）-> 会报错拒绝
 cargo run -- put ToolTable '{"item_id":1003,"durability":10,"buff_id":3001}'
@@ -97,6 +97,6 @@ cargo test
 ```
 
 测试覆盖：
-- 拓扑排序、全链路 SQLite 写入/原地更新（无霰弹枪修改）/外键防误删/导出与反解码一致；
+- 拓扑排序、自增主键自动分配（`AUTOINCREMENT` 删除不复用 + 显式主键原地更新）、全链路 SQLite 写入/原地更新（无霰弹枪修改）/外键防误删/导出与反解码一致；
 - `Tool.item_id` 过滤条件（`kind = Tool`）与空引用拦截；
-- Schema 校验拦截：嵌套两层引用、循环引用、`map` 容器、直接嵌入独立配置表行类型。
+- Schema 校验拦截：外键复用为主键、非整数自增主键、嵌套两层引用、循环引用、`map` 容器、直接嵌入独立配置表行类型。
