@@ -2,7 +2,7 @@
 name = "luban-evo"
 version = "0.1.0"
 edition = "2024"
-description = "Protobuf-schema + SQLite-storage + Rust GPU visual multidimensional table configuration toolchain"
+description = "Protobuf-schema + SQLite-storage + Rust visual multidimensional table configuration toolchain"
 
 [dependencies]
 anyhow = "1.0"

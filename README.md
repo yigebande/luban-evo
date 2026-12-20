@@ -1,7 +1,9 @@
 # luban-evo
 
-> 基于 **Protobuf 表头 + SQLite 存储 + Rust GPU 多维配置表编辑器** 的游戏配置工具链。
+> 基于 **Protobuf 表头 + SQLite 存储 + Rust 多维配置表编辑器** 的游戏配置工具链。
 > 灵感来自 [luban](https://www.datable.cn/)，目标是把表头定义、数据存储与可视化交互彻底解耦。
+
+> **技术栈说明**：`AGENTS.md` 指定的视觉交互层目标技术栈是 **Rust GPUI**；当前 `src/ui/` 的落地实现为 **egui/eframe**，尚未迁移到 GPUI。
 
 ![luban-evo 可视化多维配置表](docs/images/ui-table.webp)
 
@@ -27,7 +29,7 @@ cargo run -- schema check
 cargo run -- init --reset
 cargo run -- import data/seed.json
 
-# 3. 启动可视化多维配置表编辑器（Rust + egui/eframe GPU 渲染）
+# 3. 启动可视化多维配置表编辑器（当前实现：egui/eframe）
 cargo run -- ui
 cargo run -- ui --table ItemTable
 
@@ -64,7 +66,7 @@ src/storage.rs   SQLite 建表/外键/索引、排序、全局搜索、反查
 src/exporter.rs  全库校验 + 动态 Protobuf .bytes 导出（可按导出端裁剪）
 src/codegen.rs   Rust / TypeScript 强类型结构体与加载器生成
 src/proto_writer.rs  可视化编辑器使用的 ProtoWorkspace（表头结构化编辑与原子落盘）
-src/ui/          Rust GPU 可视化编辑器（egui/eframe）：多维表格、对象/枚举库、引用条件构造器等
+src/ui/          Rust 可视化编辑器（当前 egui/eframe 实现；目标技术栈 Rust GPUI）：多维表格、对象/枚举库、引用条件构造器等
 docs/            设计文档、快速上手与 UI 使用指南
 memory/          每轮开发沉淀的架构决策、踩坑与待办
 examples/        Rust (prost) 与 TypeScript (protobufjs) 消费示例

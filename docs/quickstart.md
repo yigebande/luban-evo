@@ -65,7 +65,7 @@ cargo run -- inspect ToolTable build/bytes/ToolTable.bytes
 
 ---
 
-## 3.5 可视化多维配置表编辑器（Rust GPU / egui）
+## 3.5 可视化多维配置表编辑器（Rust · 当前 egui 实现）
 
 ```powershell
 # 启动可视化编辑器（默认打开第一张表；可加 --table ItemTable 直接打开指定表）

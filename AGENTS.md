@@ -19,12 +19,12 @@ luban 是一个优秀的游戏配置项目，能够支撑绝大多数的游戏�
 
 ```
 数据存储层：proto（表头定义，表结构定义，项目 API/结构体源文件），SQLite（表实际内容存储，索引构建）
-视觉交互层：Rust GPU
+视觉交互层：Rust GPUI
 ```
 
 ## 开发过程需要注意的事情
 
-1. 已从 `videos/无感设计_bilibili_BV1pBUAz9Er1.mp4` 提炼“无感设计”原则并沉淀为项目 skill：[.agents/skills/wugan-design/SKILL.md](.agents/skills/wugan-design/SKILL.md)。后续进行视觉交互层（Rust GPU）开发时，必须激活并严格遵循该 skill 的原则。
+1. 已从 `videos/无感设计_bilibili_BV1pBUAz9Er1.mp4` 提炼“无感设计”原则并沉淀为项目 skill：[.agents/skills/wugan-design/SKILL.md](.agents/skills/wugan-design/SKILL.md)。后续进行视觉交互层（Rust GPUI）开发时，必须激活并严格遵循该 skill 的原则。
 2. 每次完成一轮对话的开发，都应在当前项目的 `memory` 文件夹下下持久化 memory，
 3. 使用协作式提交写 git commit
 4. `docs` 里面存放给用户和开发者看的技术文档，你可以编写软件的使用说明、开发过程中的约定、架构设计等等，目前 `protobuf` 文件夹有我写的一些示例，你先解决示例中的问题 

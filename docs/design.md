@@ -9,7 +9,7 @@
 | **表头定义层（Schema）** | `protobuf/*.proto` | 声明表结构、字段类型、枚举、主键、索引、外键引用；同时直接作为前后端的结构体定义唯一真源（SSOT） | 消除表头合并单元格与前后端结构体重复维护；天然 Git Diff 友好 |
 | **内容存储层（Storage）** | `SQLite`（及可追踪的 JSON 种子） | 存储配置表行内容、维护 B-Tree 索引与外键约束、支持 SQL 条件检索与反查 | 解决“无索引搜索困难”与“无外键导致霰弹枪式修改” |
 | **运行时交付层（Export）** | 标准 Protobuf `*.bytes` | 校验通过后按表导出紧凑二进制文件，前后端直接用各自语言的 Protobuf 库加载 | 跨语言零粘合代码、体积小、反序列化快 |
-| **视觉交互层（UI）** | Rust + egui/eframe GPU 编辑器（`src/ui/`） | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill）：目录树、多维表格、对象/枚举库、引用条件构造器 | 彻底摆脱 Excel 视觉与数据耦合；编辑前即校验，失败自动回滚 |
+| **视觉交互层（UI）** | 目标技术栈 Rust GPUI；当前实现为 Rust + egui/eframe（`src/ui/`） | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill）：目录树、多维表格、对象/枚举库、引用条件构造器 | 彻底摆脱 Excel 视觉与数据耦合；编辑前即校验，失败自动回滚 |
 
 ---
 
@@ -99,10 +99,12 @@ flowchart LR
 
 ---
 
-## 6. 可视化编辑器（Rust GPU 多维表格）
+## 6. 可视化编辑器（当前 egui/eframe 实现）
 
 入口：`luban-evo ui [--table <TableName>]`；启动参数 `--proto-dir / --tables-proto / --db` 与 CLI 其他命令一致。
 详细操作见 [ui-guide.md](ui-guide.md)。
+
+> 技术栈说明：`AGENTS.md` 指定的视觉交互层目标技术栈是 **Rust GPUI**；当前已落地代码使用 **egui/eframe**，尚未迁移到 GPUI。
 
 ### 6.1 模块划分（`src/ui/`）
 

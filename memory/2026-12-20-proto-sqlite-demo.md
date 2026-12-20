@@ -34,4 +34,4 @@
 
 - Git 友好的数据文本快照（例如从 SQLite 导出确定性排序的 JSON/JSONL 供 Git diff，再同步回 SQLite）。
 - 更多目标语言代码生成（如 C# / Unity、Go、C++）。
-- Rust GPU 视觉交互编辑器（启动前必须激活 `.agents/skills/wugan-design/SKILL.md`）。
+- Rust GPUI 视觉交互编辑器（启动前必须激活 `.agents/skills/wugan-design/SKILL.md`）。

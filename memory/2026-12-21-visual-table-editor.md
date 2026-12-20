@@ -1,4 +1,6 @@
-# 2026-12-21 开发记录：可视化多维配置表编辑器（Rust GPU / egui）
+# 2026-12-21 开发记录：可视化多维配置表编辑器（当前 egui/eframe 实现；目标技术栈 Rust GPUI）
+
+> 术语更正（用户反馈）：`AGENTS.md` 中的视觉交互层技术栈应为 **Rust GPUI**（Zed 的 GPUI），不是 "Rust GPU"。注意：本轮落地的 `src/ui/` 实际依赖 egui/eframe（上一轮中断工作中已引入），并非 GPUI；若要严格按目标技术栈对齐，需要后续把 `src/ui/` 迁移到 GPUI。
 
 ## 本轮目标（来自用户）
 
