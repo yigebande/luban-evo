@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use prost::Message;
-use prost_reflect::{DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, ReflectMessage, Value};
+use prost_reflect::{
+    DynamicMessage, FieldDescriptor, Kind, MessageDescriptor, ReflectMessage, Value,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::schema::{
-    EnumSchema, FieldKind, FieldSchema, ListItemKind, RefSchema, ScalarType, SchemaCatalog,
-    TableSchema,
+    EnumSchema, ExportScope, FieldKind, FieldSchema, ListItemKind, RefSchema, ScalarType,
+    SchemaCatalog, TableSchema,
 };
 use crate::storage::ConfigDb;
 
@@ -23,14 +25,25 @@ pub struct ExportTableEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportManifest {
     pub package: String,
+    pub target: String,
     pub tables: Vec<ExportTableEntry>,
 }
 
-/// 校验 SQLite 全库数据并将每张表导出为标准 Protobuf 二进制 `.bytes` 文件
+/// 校验 SQLite 全库数据并将每张表导出为标准 Protobuf 二进制 `.bytes` 文件（默认导出全量字段）
 pub fn export_all_bytes(
     db: &ConfigDb,
     catalog: &SchemaCatalog,
     out_dir: &Path,
+) -> Result<ExportManifest> {
+    export_all_bytes_scoped(db, catalog, out_dir, ExportScope::All)
+}
+
+/// 按导出端（`All` / `Client('c')` / `Server('s')`）裁剪字段并导出标准 Protobuf `.bytes`
+pub fn export_all_bytes_scoped(
+    db: &ConfigDb,
+    catalog: &SchemaCatalog,
+    out_dir: &Path,
+    scope: ExportScope,
 ) -> Result<ExportManifest> {
     // 导出前强制全库校验，禁止导出非法或断链配置
     db.validate_all(catalog)
@@ -63,7 +76,7 @@ pub fn export_all_bytes(
 
         let mut encoded_rows = Vec::with_capacity(rows.len());
         for row_json in &rows {
-            let row_msg = json_to_dynamic_message(&row_desc, &table.fields, row_json)?;
+            let row_msg = json_to_dynamic_message(&row_desc, &table.fields, row_json, scope)?;
             encoded_rows.push(Value::Message(row_msg));
         }
 
@@ -86,6 +99,7 @@ pub fn export_all_bytes(
 
     let manifest = ExportManifest {
         package: catalog.package.clone(),
+        target: scope.as_str().to_string(),
         tables: entries,
     };
 
@@ -121,6 +135,7 @@ fn json_to_dynamic_message(
     msg_desc: &MessageDescriptor,
     fields: &[FieldSchema],
     json: &JsonValue,
+    scope: ExportScope,
 ) -> Result<DynamicMessage> {
     let obj = json
         .as_object()
@@ -128,6 +143,9 @@ fn json_to_dynamic_message(
     let mut msg = DynamicMessage::new(msg_desc.clone());
 
     for f in fields {
+        if !f.export.matches_scope(scope) {
+            continue;
+        }
         let fd = msg_desc
             .get_field_by_name(&f.name)
             .ok_or_else(|| anyhow!("消息 {} 缺少字段 {}", msg_desc.full_name(), f.name))?;
@@ -139,7 +157,10 @@ fn json_to_dynamic_message(
         }
 
         match &f.kind {
-            FieldKind::Scalar(st) | FieldKind::Ref(RefSchema { scalar_type: st, .. }) => {
+            FieldKind::Scalar(st)
+            | FieldKind::Ref(RefSchema {
+                scalar_type: st, ..
+            }) => {
                 msg.set_field(&fd, json_to_proto_scalar(*st, val)?);
             }
             FieldKind::Enum(en) => {
@@ -151,7 +172,7 @@ fn json_to_dynamic_message(
                     Kind::Message(m) => m,
                     _ => bail!("字段 {} 期望 message 类型", f.name),
                 };
-                let sub_msg = json_to_dynamic_message(&sub_desc, &sub_schema.fields, val)?;
+                let sub_msg = json_to_dynamic_message(&sub_desc, &sub_schema.fields, val, scope)?;
                 msg.set_field(&fd, Value::Message(sub_msg));
             }
             FieldKind::List(item_kind) => {
@@ -162,9 +183,9 @@ fn json_to_dynamic_message(
                 for elem in arr {
                     let pv = match item_kind.as_ref() {
                         ListItemKind::Scalar(st)
-                        | ListItemKind::Ref(RefSchema { scalar_type: st, .. }) => {
-                            json_to_proto_scalar(*st, elem)?
-                        }
+                        | ListItemKind::Ref(RefSchema {
+                            scalar_type: st, ..
+                        }) => json_to_proto_scalar(*st, elem)?,
                         ListItemKind::Enum(en) => Value::EnumNumber(en.resolve_json(elem)?),
                         ListItemKind::Object(sub_schema) => {
                             let sub_desc = match fd.kind() {
@@ -175,6 +196,7 @@ fn json_to_dynamic_message(
                                 &sub_desc,
                                 &sub_schema.fields,
                                 elem,
+                                scope,
                             )?)
                         }
                     };
@@ -190,34 +212,23 @@ fn json_to_dynamic_message(
 
 fn json_to_proto_scalar(st: ScalarType, v: &JsonValue) -> Result<Value> {
     Ok(match st {
-        ScalarType::Int32 => Value::I32(
-            v.as_i64()
-                .ok_or_else(|| anyhow!("期望 int32，实际 {v}"))? as i32,
-        ),
-        ScalarType::Int64 => Value::I64(
-            v.as_i64()
-                .ok_or_else(|| anyhow!("期望 int64，实际 {v}"))?,
-        ),
-        ScalarType::Uint32 => Value::U32(
-            v.as_u64()
-                .ok_or_else(|| anyhow!("期望 uint32，实际 {v}"))? as u32,
-        ),
-        ScalarType::Uint64 => Value::U64(
-            v.as_u64()
-                .ok_or_else(|| anyhow!("期望 uint64，实际 {v}"))?,
-        ),
-        ScalarType::Float => Value::F32(
-            v.as_f64()
-                .ok_or_else(|| anyhow!("期望 float，实际 {v}"))? as f32,
-        ),
-        ScalarType::Double => Value::F64(
-            v.as_f64()
-                .ok_or_else(|| anyhow!("期望 double，实际 {v}"))?,
-        ),
-        ScalarType::Bool => Value::Bool(
-            v.as_bool()
-                .ok_or_else(|| anyhow!("期望 bool，实际 {v}"))?,
-        ),
+        ScalarType::Int32 => {
+            Value::I32(v.as_i64().ok_or_else(|| anyhow!("期望 int32，实际 {v}"))? as i32)
+        }
+        ScalarType::Int64 => Value::I64(v.as_i64().ok_or_else(|| anyhow!("期望 int64，实际 {v}"))?),
+        ScalarType::Uint32 => {
+            Value::U32(v.as_u64().ok_or_else(|| anyhow!("期望 uint32，实际 {v}"))? as u32)
+        }
+        ScalarType::Uint64 => {
+            Value::U64(v.as_u64().ok_or_else(|| anyhow!("期望 uint64，实际 {v}"))?)
+        }
+        ScalarType::Float => {
+            Value::F32(v.as_f64().ok_or_else(|| anyhow!("期望 float，实际 {v}"))? as f32)
+        }
+        ScalarType::Double => {
+            Value::F64(v.as_f64().ok_or_else(|| anyhow!("期望 double，实际 {v}"))?)
+        }
+        ScalarType::Bool => Value::Bool(v.as_bool().ok_or_else(|| anyhow!("期望 bool，实际 {v}"))?),
         ScalarType::String => Value::String(
             v.as_str()
                 .ok_or_else(|| anyhow!("期望 string，实际 {v}"))?
@@ -229,10 +240,7 @@ fn json_to_proto_scalar(st: ScalarType, v: &JsonValue) -> Result<Value> {
                 .ok_or_else(|| anyhow!("期望 bytes 数组，实际 {v}"))?;
             let bytes: Result<Vec<u8>> = arr
                 .iter()
-                .map(|b| {
-                    Ok(b.as_u64()
-                        .ok_or_else(|| anyhow!("非法字节值: {b}"))? as u8)
-                })
+                .map(|b| Ok(b.as_u64().ok_or_else(|| anyhow!("非法字节值: {b}"))? as u8))
                 .collect();
             Value::Bytes(bytes?.into())
         }
@@ -243,7 +251,10 @@ fn dynamic_message_to_json(msg: &DynamicMessage) -> JsonValue {
     let mut map = JsonMap::new();
     for field in msg.descriptor().fields() {
         let val = msg.get_field(&field);
-        map.insert(field.name().to_string(), proto_value_to_json(&field, val.as_ref()));
+        map.insert(
+            field.name().to_string(),
+            proto_value_to_json(&field, val.as_ref()),
+        );
     }
     JsonValue::Object(map)
 }
@@ -260,10 +271,10 @@ fn proto_value_to_json(field: &FieldDescriptor, val: &Value) -> JsonValue {
         Value::String(s) => JsonValue::String(s.clone()),
         Value::Bytes(b) => JsonValue::Array(b.iter().map(|x| JsonValue::from(*x)).collect()),
         Value::EnumNumber(n) => {
-            if let Kind::Enum(en) = field.kind() {
-                if let Some(ev) = en.get_value(*n) {
-                    return JsonValue::String(ev.name().to_string());
-                }
+            if let Kind::Enum(en) = field.kind()
+                && let Some(ev) = en.get_value(*n)
+            {
+                return JsonValue::String(ev.name().to_string());
             }
             JsonValue::from(*n)
         }

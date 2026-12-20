@@ -4,3 +4,4 @@
 
 - [2026-12-20：表头 Proto 定义、SQLite 存储与 .bytes 导出最小闭环 Demo](./2026-12-20-proto-sqlite-demo.md)
 - [2026-12-20：全表独立主键约束与自增主键（auto_increment）](./2026-12-20-independent-autoincrement-pk.md)
+- [2026-12-21：可视化多维配置表编辑器（Rust GPU / egui）：目录树、对象/枚举库、引用条件、导出端、索引搜索](./2026-12-21-visual-table-editor.md)

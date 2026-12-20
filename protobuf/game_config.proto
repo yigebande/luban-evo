@@ -17,23 +17,24 @@ enum Quality {
 message Reward {
     int32 item_id = 1 [(luban_evo.field) = {
         ref: { table: "ItemTable", field: "id" },
+        export: "c,s",
         desc: "奖励道具ID"
     }];
-    int32 count = 2 [(luban_evo.field) = { desc: "奖励数量" }];
+    int32 count = 2 [(luban_evo.field) = { export: "c,s", desc: "奖励数量" }];
 }
 
 // 值对象：任务前置条件（用于演示单个嵌套“其他 object”树节点）
 message TaskCondition {
-    int32 min_level = 1 [(luban_evo.field) = { desc: "最低参与等级" }];
-    int32 target_count = 2 [(luban_evo.field) = { desc: "目标完成次数" }];
+    int32 min_level = 1 [(luban_evo.field) = { export: "c,s", desc: "最低参与等级" }];
+    int32 target_count = 2 [(luban_evo.field) = { export: "c,s", desc: "目标完成次数" }];
 }
 
 message Item {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "道具ID" }];
-    string name = 2 [(luban_evo.field) = { index: true, desc: "道具名称" }];
-    string description = 3 [(luban_evo.field) = { desc: "道具描述" }];
-    ItemEnum kind = 4 [(luban_evo.field) = { index: true, desc: "道具类型" }];
-    Quality quality = 5 [(luban_evo.field) = { index: true, desc: "道具品质" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, export: "c,s", desc: "道具ID" }];
+    string name = 2 [(luban_evo.field) = { index: true, export: "c,s", desc: "道具名称" }];
+    string description = 3 [(luban_evo.field) = { export: "c", desc: "道具描述（仅前端展示）" }];
+    ItemEnum kind = 4 [(luban_evo.field) = { index: true, export: "c,s", desc: "道具类型" }];
+    Quality quality = 5 [(luban_evo.field) = { index: true, export: "c,s", desc: "道具品质" }];
 
     enum ItemEnum {
         Unknown = 0;
@@ -48,29 +49,30 @@ message Item {
 }
 
 message Buff {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "Buff ID" }];
-    string name = 2 [(luban_evo.field) = { index: true, desc: "Buff名称" }];
-    string description = 3 [(luban_evo.field) = { desc: "Buff描述" }];
-    int32 duration = 4 [(luban_evo.field) = { desc: "持续时间（秒）" }];
-    int32 bonus_value = 5 [(luban_evo.field) = { desc: "效果加成值" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, export: "c,s", desc: "Buff ID" }];
+    string name = 2 [(luban_evo.field) = { index: true, export: "c,s", desc: "Buff名称" }];
+    string description = 3 [(luban_evo.field) = { export: "c", desc: "Buff描述（仅前端展示）" }];
+    int32 duration = 4 [(luban_evo.field) = { export: "c,s", desc: "持续时间（秒）" }];
+    int32 bonus_value = 5 [(luban_evo.field) = { export: "c,s", desc: "效果加成值" }];
 }
 
 message Task {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "任务ID" }];
-    string name = 2 [(luban_evo.field) = { index: true, desc: "任务名称" }];
-    string description = 3 [(luban_evo.field) = { desc: "任务描述" }];
-    TaskCondition condition = 4 [(luban_evo.field) = { desc: "任务条件" }];
-    repeated Reward rewards = 5 [(luban_evo.field) = { desc: "任务奖励列表" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, export: "c,s", desc: "任务ID" }];
+    string name = 2 [(luban_evo.field) = { index: true, export: "c,s", desc: "任务名称" }];
+    string description = 3 [(luban_evo.field) = { export: "c", desc: "任务描述（仅前端展示）" }];
+    TaskCondition condition = 4 [(luban_evo.field) = { export: "c,s", desc: "任务条件" }];
+    repeated Reward rewards = 5 [(luban_evo.field) = { export: "c,s", desc: "任务奖励列表" }];
 }
 
 message Activity {
-    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, desc: "活动ID" }];
-    string name = 2 [(luban_evo.field) = { index: true, desc: "活动名称" }];
+    int32 id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, export: "c,s", desc: "活动ID" }];
+    string name = 2 [(luban_evo.field) = { index: true, export: "c,s", desc: "活动名称" }];
     repeated int32 task_ids = 3 [(luban_evo.field) = {
         ref: { table: "TaskTable", field: "id" },
+        export: "c,s",
         desc: "活动包含的任务ID列表"
     }];
-    repeated Reward final_rewards = 4 [(luban_evo.field) = { desc: "活动终极奖励" }];
+    repeated Reward final_rewards = 4 [(luban_evo.field) = { export: "c,s", desc: "活动终极奖励" }];
 }
 
 // 工具表：
@@ -81,15 +83,18 @@ message Tool {
     int32 tool_id = 1 [(luban_evo.field) = {
         primary_key: true,
         auto_increment: true,
+        export: "c,s",
         desc: "工具自增主键ID"
     }];
     int32 item_id = 2 [(luban_evo.field) = {
         ref: { table: "ItemTable", field: "id", filter: "kind = Tool" },
+        export: "c,s",
         desc: "关联的道具ID（必须为 Tool 类型）"
     }];
-    int32 durability = 3 [(luban_evo.field) = { desc: "工具耐久度" }];
+    int32 durability = 3 [(luban_evo.field) = { export: "c,s", desc: "工具耐久度" }];
     int32 buff_id = 4 [(luban_evo.field) = {
         ref: { table: "BuffTable", field: "id" },
+        export: "c,s",
         desc: "触发的Buff ID"
     }];
 }

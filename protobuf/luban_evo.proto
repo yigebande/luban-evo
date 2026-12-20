@@ -8,9 +8,12 @@ import "google/protobuf/descriptor.proto";
 message RefOption {
     // 目标表名称（必须是在 tables.proto 中定义的 Table 消息名，如 "ItemTable"）
     string table = 1;
-    // 目标行消息的字段名（默认 "id"，必须是目标表的标量主键/非引用字段）
+    // 目标行消息的字段名（默认 "id"，必须是目标表的自有标量主键）
     string field = 2;
-    // 可选过滤条件，例如 "kind = Tool"（限定被引用的目标行必须满足该条件）
+    // 可选过滤条件，支持多条件 AND 及多种运算符：
+    //   - 严格等于/不等：kind = Tool、quality != White
+    //   - 数值/枚举比较：duration >= 60、quality >= Blue、bonus_value < 100
+    //   - 集合包含/排除：kind IN (Tool, Consumable)、quality NOT IN (Unknown, White)
     string filter = 3;
 }
 
@@ -26,12 +29,16 @@ message FieldMeta {
     string desc = 4;
     // 是否启用自增主键（仅可用于整数类型的 primary_key 字段，对应 SQLite AUTOINCREMENT）
     bool auto_increment = 5;
+    // 导出端标识：'c' 仅前端，'s' 仅后端，'c,s' 前后端（默认 'c,s'）
+    string export = 6;
 }
 
 // 配置表元信息扩展
 message TableMeta {
     // 表说明
     string desc = 1;
+    // 表所属虚拟目录路径（支持多级，如 "核心/道具"、"战斗/效果"）
+    string folder = 2;
 }
 
 extend google.protobuf.FieldOptions {

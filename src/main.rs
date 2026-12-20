@@ -95,6 +95,12 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
+    /// 启动可视化多维配置表编辑器（Rust GPU / egui）
+    Ui {
+        /// 启动后直接打开的表名（默认打开表定义顺序中的第一张表）
+        #[arg(long)]
+        table: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -143,8 +149,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Put { table, json } => {
-            let val: serde_json::Value =
-                serde_json::from_str(&json).context("解析行 JSON 失败")?;
+            let val: serde_json::Value = serde_json::from_str(&json).context("解析行 JSON 失败")?;
             let mut db = ConfigDb::open(&cli.db)?;
             let pk = db.upsert_row(&catalog, &table, &val)?;
             let pk_field = &catalog.find_table(&table).unwrap().primary_key_field;
@@ -177,7 +182,11 @@ fn main() -> Result<()> {
         Commands::Export { out } => {
             let db = ConfigDb::open(&cli.db)?;
             let manifest = export_all_bytes(&db, &catalog, &out)?;
-            println!("Exported {} tables to {}:", manifest.tables.len(), out.display());
+            println!(
+                "Exported {} tables to {}:",
+                manifest.tables.len(),
+                out.display()
+            );
             for entry in &manifest.tables {
                 println!(
                     "  - {} -> {} ({} rows, {} bytes)",
@@ -198,6 +207,14 @@ fn main() -> Result<()> {
             for f in files {
                 println!("  - {}", f.display());
             }
+        }
+        Commands::Ui { table } => {
+            let config = luban_evo::ui::EditorConfig {
+                proto_dir: cli.proto_dir.clone(),
+                tables_proto: cli.tables_proto.clone(),
+                db_path: cli.db.clone(),
+            };
+            luban_evo::ui::run_editor(config, table)?;
         }
     }
 

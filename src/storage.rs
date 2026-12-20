@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -7,9 +7,54 @@ use rusqlite::{Connection, Transaction, params_from_iter};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::schema::{
-    EnumSchema, FieldKind, FieldSchema, FilterValue, ListItemKind, RefSchema, ScalarType,
-    SchemaCatalog, TableSchema,
+    EnumSchema, FieldKind, FieldSchema, FilterClause, FilterOp, FilterValue, ListItemKind,
+    RefSchema, ScalarType, SchemaCatalog, TableSchema,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+impl SortDir {
+    pub fn sql_keyword(&self) -> &'static str {
+        match self {
+            Self::Asc => "ASC",
+            Self::Desc => "DESC",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GlobalSearchHit {
+    pub table_name: String,
+    pub table_desc: String,
+    pub folder: String,
+    pub pk_field: String,
+    pub pk_display: String,
+    pub pk_json: JsonValue,
+    pub name: String,
+    pub matched_by_pk: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefCandidate {
+    pub pk_json: JsonValue,
+    pub pk_display: String,
+    pub display_name: String,
+    pub extra_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BacklinkHit {
+    pub source_table: String,
+    pub source_pk_field: String,
+    pub source_pk_display: String,
+    pub source_pk_json: JsonValue,
+    pub source_field: String,
+    pub source_name: String,
+}
 
 #[derive(Debug, Clone)]
 pub enum LeafKind {
@@ -26,6 +71,22 @@ impl LeafKind {
             Self::Ref(r) => r.scalar_type.sql_type(),
         }
     }
+
+    pub fn sql_default_literal(&self) -> &'static str {
+        match self {
+            Self::Scalar(st) => st.sql_default_literal(),
+            Self::Enum(_) => "0",
+            Self::Ref(r) => r.scalar_type.sql_default_literal(),
+        }
+    }
+
+    pub fn is_sortable(&self) -> bool {
+        match self {
+            Self::Scalar(st) => st.is_sortable(),
+            Self::Enum(_) => true,
+            Self::Ref(r) => r.scalar_type.is_sortable(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -38,7 +99,11 @@ pub struct FlatColumn {
     pub index: bool,
 }
 
-pub fn flatten_fields(fields: &[FieldSchema], prefix: &str, path_prefix: &[String]) -> Vec<FlatColumn> {
+pub fn flatten_fields(
+    fields: &[FieldSchema],
+    prefix: &str,
+    path_prefix: &[String],
+) -> Vec<FlatColumn> {
     let mut cols = Vec::new();
     for f in fields {
         let col_name = if prefix.is_empty() {
@@ -56,7 +121,7 @@ pub fn flatten_fields(fields: &[FieldSchema], prefix: &str, path_prefix: &[Strin
                 kind: LeafKind::Scalar(*st),
                 primary_key: f.primary_key,
                 auto_increment: f.auto_increment,
-                index: f.index,
+                index: f.index || (prefix.is_empty() && f.name == "name"),
             }),
             FieldKind::Enum(en) => cols.push(FlatColumn {
                 col_name,
@@ -106,11 +171,11 @@ pub struct ConfigDb {
 
 impl ConfigDb {
     pub fn open(db_path: &Path) -> Result<Self> {
-        if let Some(parent) = db_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("创建数据库目录失败: {}", parent.display()))?;
-            }
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建数据库目录失败: {}", parent.display()))?;
         }
         let conn = Connection::open(db_path)
             .with_context(|| format!("打开 SQLite 数据库失败: {}", db_path.display()))?;
@@ -130,7 +195,6 @@ impl ConfigDb {
         let tx = self.conn.transaction()?;
 
         if reset {
-            // 按逆拓扑顺序删除旧表，避免触发外键约束报错
             for table in catalog.tables.iter().rev() {
                 for (lf, _) in list_fields(table) {
                     let child = child_table_name(&table.name, &lf.name);
@@ -252,8 +316,10 @@ impl ConfigDb {
                 }
 
                 c_defs.push(r#"PRIMARY KEY ("_parent_id", "_seq")"#.to_string());
-                let create_child =
-                    format!(r#"CREATE TABLE IF NOT EXISTS "{child}" ({})"#, c_defs.join(", "));
+                let create_child = format!(
+                    r#"CREATE TABLE IF NOT EXISTS "{child}" ({})"#,
+                    c_defs.join(", ")
+                );
                 tx.execute(&create_child, [])?;
                 ddl_log.push(create_child);
 
@@ -278,15 +344,77 @@ impl ConfigDb {
         Ok(ddl_log)
     }
 
+    /// 无损同步 Schema 到已有 SQLite（创建新表、新子表，并为已有表自动 ALTER TABLE ADD COLUMN 新列及索引）
+    pub fn sync_schema(&mut self, catalog: &SchemaCatalog) -> Result<Vec<String>> {
+        let mut ddl_log = self.init_schema(catalog, false)?;
+        let tx = self.conn.transaction()?;
+
+        for table in &catalog.tables {
+            let existing = existing_table_columns(&tx, &table.name)?;
+            let main_cols = flatten_fields(&table.fields, "", &[]);
+            for col in &main_cols {
+                if !existing.contains(&col.col_name) {
+                    let alter = format!(
+                        r#"ALTER TABLE "{}" ADD COLUMN "{}" {} NOT NULL DEFAULT {}"#,
+                        table.name,
+                        col.col_name,
+                        col.kind.sql_type(),
+                        col.kind.sql_default_literal()
+                    );
+                    tx.execute(&alter, []).with_context(|| {
+                        format!("为表 {} 添加新列 {} 失败", table.name, col.col_name)
+                    })?;
+                    ddl_log.push(alter);
+                }
+                if col.index && !col.primary_key {
+                    let idx_sql = format!(
+                        r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
+                        table.name, col.col_name, table.name, col.col_name
+                    );
+                    tx.execute(&idx_sql, [])?;
+                }
+            }
+
+            for (lf, item_kind) in list_fields(table) {
+                if let ListItemKind::Object(obj) = item_kind {
+                    let child = child_table_name(&table.name, &lf.name);
+                    let existing_child = existing_table_columns(&tx, &child)?;
+                    for sc in flatten_fields(&obj.fields, "", &[]) {
+                        if !existing_child.contains(&sc.col_name) {
+                            let alter = format!(
+                                r#"ALTER TABLE "{child}" ADD COLUMN "{}" {} NOT NULL DEFAULT {}"#,
+                                sc.col_name,
+                                sc.kind.sql_type(),
+                                sc.kind.sql_default_literal()
+                            );
+                            tx.execute(&alter, [])?;
+                            ddl_log.push(alter);
+                        }
+                        if sc.index {
+                            let idx_sql = format!(
+                                r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
+                                child, sc.col_name, child, sc.col_name
+                            );
+                            tx.execute(&idx_sql, [])?;
+                        }
+                    }
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(ddl_log)
+    }
+
     /// 批量导入多张表的 JSON 种子数据（按拓扑顺序，单事务原子提交）
     pub fn import_seed(
         &mut self,
         catalog: &SchemaCatalog,
         seed: &JsonValue,
     ) -> Result<BTreeMap<String, usize>> {
-        let obj = seed
-            .as_object()
-            .ok_or_else(|| anyhow!("种子数据顶层必须是 JSON Object（key 为表名，value 为行数组）"))?;
+        let obj = seed.as_object().ok_or_else(|| {
+            anyhow!("种子数据顶层必须是 JSON Object（key 为表名，value 为行数组）")
+        })?;
 
         for key in obj.keys() {
             if catalog.find_table(key).is_none() {
@@ -299,9 +427,9 @@ impl ConfigDb {
 
         for table in &catalog.tables {
             if let Some(rows_val) = obj.get(&table.name) {
-                let rows = rows_val.as_array().ok_or_else(|| {
-                    anyhow!("种子数据中表 '{}' 的值必须是 JSON 数组", table.name)
-                })?;
+                let rows = rows_val
+                    .as_array()
+                    .ok_or_else(|| anyhow!("种子数据中表 '{}' 的值必须是 JSON 数组", table.name))?;
                 for (i, row) in rows.iter().enumerate() {
                     upsert_row_tx(&tx, catalog, table, row)
                         .with_context(|| format!("导入 {} 第 {} 行失败", table.name, i + 1))?;
@@ -356,25 +484,501 @@ impl ConfigDb {
         Ok(affected)
     }
 
-    /// 查询整张表（可选 SQL WHERE 条件），还原为结构化 JSON 行数组
+    /// 查询整张表（可选 SQL WHERE 条件），按主键升序还原为结构化 JSON 行数组
     pub fn query_rows(
         &self,
         catalog: &SchemaCatalog,
         table_name: &str,
         where_clause: Option<&str>,
     ) -> Result<Vec<JsonValue>> {
+        self.query_rows_sorted(catalog, table_name, where_clause, None)
+    }
+
+    /// 查询整张表并按指定基本类型/枚举列升序或降序排列
+    pub fn query_rows_sorted(
+        &self,
+        catalog: &SchemaCatalog,
+        table_name: &str,
+        where_clause: Option<&str>,
+        sort_by: Option<(&str, SortDir)>,
+    ) -> Result<Vec<JsonValue>> {
         let table = catalog
             .find_table(table_name)
             .ok_or_else(|| anyhow!("未知配置表: {table_name}"))?;
-        query_rows_conn(&self.conn, table, where_clause)
+        query_rows_conn(&self.conn, table, where_clause, sort_by)
     }
 
-    /// 全库完整性校验（外键、非空引用、过滤条件、枚举合法性）
+    /// 全局索引搜索：按主键 ID 或 name 字段跨全库检索，结果仅返回主键 id 与 name（附表定位元信息）
+    pub fn global_search(
+        &self,
+        catalog: &SchemaCatalog,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<GlobalSearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let like_pattern = format!("%{}%", escape_like(q));
+        let mut exact_pk_hits = Vec::new();
+        let mut other_hits = Vec::new();
+
+        for table in &catalog.tables {
+            if !table_exists(&self.conn, &table.name)? {
+                continue;
+            }
+            let has_name = table.has_name_field();
+            let select_name = if has_name { r#", "name""# } else { "" };
+
+            let mut matched_pks: Vec<(SqlValue, Option<String>, bool, bool)> = Vec::new();
+            let mut seen_keys: HashSet<String> = HashSet::new();
+
+            // 1. 主键精确/模糊索引检索
+            if table.primary_key_type.is_integer() {
+                if let Ok(pk_int) = q.parse::<i64>() {
+                    let sql = format!(
+                        r#"SELECT "{pk}"{select_name} FROM "{tbl}" WHERE "{pk}" = ?1 LIMIT 20"#,
+                        pk = table.primary_key_field,
+                        tbl = table.name
+                    );
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let mut rows = stmt.query([SqlValue::Integer(pk_int)])?;
+                    while let Some(r) = rows.next()? {
+                        let pk_val: SqlValue = r.get(0)?;
+                        let name: Option<String> = if has_name { r.get(1)? } else { None };
+                        let key = format_pk_plain(&pk_val);
+                        if seen_keys.insert(key) {
+                            matched_pks.push((pk_val, name, true, true));
+                        }
+                    }
+                }
+                if q.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    let sql = format!(
+                        r#"SELECT "{pk}"{select_name} FROM "{tbl}" WHERE CAST("{pk}" AS TEXT) LIKE ?1 ESCAPE '\' ORDER BY "{pk}" ASC LIMIT 30"#,
+                        pk = table.primary_key_field,
+                        tbl = table.name
+                    );
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let mut rows = stmt.query([&like_pattern])?;
+                    while let Some(r) = rows.next()? {
+                        let pk_val: SqlValue = r.get(0)?;
+                        let name: Option<String> = if has_name { r.get(1)? } else { None };
+                        let key = format_pk_plain(&pk_val);
+                        if seen_keys.insert(key) {
+                            matched_pks.push((pk_val, name, true, false));
+                        }
+                    }
+                }
+            } else {
+                // 字符串主键精确与模糊检索
+                let sql = format!(
+                    r#"SELECT "{pk}"{select_name} FROM "{tbl}" WHERE "{pk}" LIKE ?1 ESCAPE '\' COLLATE NOCASE ORDER BY "{pk}" ASC LIMIT 30"#,
+                    pk = table.primary_key_field,
+                    tbl = table.name
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query([&like_pattern])?;
+                while let Some(r) = rows.next()? {
+                    let pk_val: SqlValue = r.get(0)?;
+                    let name: Option<String> = if has_name { r.get(1)? } else { None };
+                    let key = format_pk_plain(&pk_val);
+                    let is_exact = key.eq_ignore_ascii_case(q);
+                    if seen_keys.insert(key) {
+                        matched_pks.push((pk_val, name, true, is_exact));
+                    }
+                }
+            }
+
+            // 2. name 索引检索
+            if has_name {
+                let sql = format!(
+                    r#"SELECT "{pk}", "name" FROM "{tbl}" WHERE "name" LIKE ?1 ESCAPE '\' COLLATE NOCASE ORDER BY "{pk}" ASC LIMIT 30"#,
+                    pk = table.primary_key_field,
+                    tbl = table.name
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let mut rows = stmt.query([&like_pattern])?;
+                while let Some(r) = rows.next()? {
+                    let pk_val: SqlValue = r.get(0)?;
+                    let name: String = r.get(1)?;
+                    let key = format_pk_plain(&pk_val);
+                    if seen_keys.insert(key) {
+                        matched_pks.push((pk_val, Some(name), false, false));
+                    }
+                }
+            }
+
+            for (pk_val, name_opt, matched_by_pk, is_exact_pk) in matched_pks {
+                let pk_display = format_pk_plain(&pk_val);
+                let pk_json = sql_to_json(&LeafKind::Scalar(table.primary_key_type), &pk_val)?;
+                let display_name = match name_opt {
+                    Some(n) if !n.is_empty() => n,
+                    _ => self
+                        .resolve_row_display_name(catalog, table, &pk_val)
+                        .unwrap_or_else(|| format!("{} #{pk_display}", table.row_message_name)),
+                };
+                let hit = GlobalSearchHit {
+                    table_name: table.name.clone(),
+                    table_desc: table.desc.clone(),
+                    folder: table.folder.clone(),
+                    pk_field: table.primary_key_field.clone(),
+                    pk_display,
+                    pk_json,
+                    name: display_name,
+                    matched_by_pk,
+                };
+                if is_exact_pk {
+                    exact_pk_hits.push(hit);
+                } else {
+                    other_hits.push(hit);
+                }
+            }
+        }
+
+        exact_pk_hits.extend(other_hits);
+        exact_pk_hits.truncate(limit);
+        Ok(exact_pk_hits)
+    }
+
+    /// 查询满足外键 `RefSchema`（含多条件 `filter`）的所有可选目标行，用于 UI 智能下拉筛选
+    pub fn query_ref_candidates(
+        &self,
+        catalog: &SchemaCatalog,
+        r: &RefSchema,
+    ) -> Result<Vec<RefCandidate>> {
+        let target = catalog
+            .find_table(&r.target_table)
+            .ok_or_else(|| anyhow!("未知目标表: {}", r.target_table))?;
+        if !table_exists(&self.conn, &target.name)? {
+            return Ok(Vec::new());
+        }
+
+        let rows = query_rows_conn(&self.conn, target, None, None)?;
+        let mut out = Vec::new();
+
+        for row_json in rows {
+            let Some(obj) = row_json.as_object() else {
+                continue;
+            };
+            let Some(pk_json) = obj.get(&target.primary_key_field) else {
+                continue;
+            };
+            let pk_sql = scalar_json_to_sql(
+                &target.name,
+                &target.primary_key_field,
+                target.primary_key_type,
+                Some(pk_json),
+            )?;
+
+            // 检查全部 filter 子句
+            if let Some(filter) = &r.filter {
+                let mut passed = true;
+                for clause in &filter.clauses {
+                    let sql = format!(
+                        r#"SELECT "{}" FROM "{}" WHERE "{}" = ?1"#,
+                        clause.column, target.name, target.primary_key_field
+                    );
+                    let actual: SqlValue =
+                        self.conn.query_row(&sql, [&pk_sql], |row| row.get(0))?;
+                    if !evaluate_filter_clause(clause, &actual) {
+                        passed = false;
+                        break;
+                    }
+                }
+                if !passed {
+                    continue;
+                }
+            }
+
+            let pk_display = format_pk_plain(&pk_sql);
+            let display_name = obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    self.resolve_row_display_name(catalog, target, &pk_sql)
+                        .unwrap_or_default()
+                });
+
+            // 摘要枚举/数值字段，帮助策划直观辨识候选项（如 [Tool · Blue]）
+            let mut summary_parts = Vec::new();
+            for f in &target.fields {
+                if f.primary_key || f.name == "name" || f.name == "description" {
+                    continue;
+                }
+                match &f.kind {
+                    FieldKind::Enum(_) => {
+                        if let Some(s) = obj.get(&f.name).and_then(|v| v.as_str()) {
+                            summary_parts.push(s.to_string());
+                        }
+                    }
+                    FieldKind::Scalar(st) if st.is_numeric() && summary_parts.len() < 2 => {
+                        if let Some(v) = obj.get(&f.name) {
+                            summary_parts.push(format!("{}={}", f.name, v));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            out.push(RefCandidate {
+                pk_json: pk_json.clone(),
+                pk_display,
+                display_name,
+                extra_summary: summary_parts.join(" · "),
+            });
+        }
+
+        Ok(out)
+    }
+
+    /// 反向引用查询：列出全库中所有指向 `(target_table, pk_raw)` 的行（“谁引用了我”）
+    pub fn find_backlinks(
+        &self,
+        catalog: &SchemaCatalog,
+        target_table: &str,
+        pk_raw: &str,
+    ) -> Result<Vec<BacklinkHit>> {
+        let target = catalog
+            .find_table(target_table)
+            .ok_or_else(|| anyhow!("未知配置表: {target_table}"))?;
+        let pk_val = parse_pk_str(target.primary_key_type, pk_raw)?;
+        let mut hits = Vec::new();
+
+        for src in &catalog.tables {
+            if src.name == target_table || !table_exists(&self.conn, &src.name)? {
+                continue;
+            }
+            let main_cols = flatten_fields(&src.fields, "", &[]);
+            for col in &main_cols {
+                if let LeafKind::Ref(r) = &col.kind
+                    && r.target_table == target_table
+                {
+                    let sql = format!(
+                        r#"SELECT "{}" FROM "{}" WHERE "{}" = ?1 ORDER BY "{}" ASC"#,
+                        src.primary_key_field, src.name, col.col_name, src.primary_key_field
+                    );
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let mut rows = stmt.query([&pk_val])?;
+                    while let Some(row) = rows.next()? {
+                        let spk: SqlValue = row.get(0)?;
+                        hits.push(self.build_backlink_hit(catalog, src, &spk, &col.col_name)?);
+                    }
+                }
+            }
+
+            for (lf, item_kind) in list_fields(src) {
+                let child = child_table_name(&src.name, &lf.name);
+                if !table_exists(&self.conn, &child)? {
+                    continue;
+                }
+                match item_kind {
+                    ListItemKind::Ref(r) if r.target_table == target_table => {
+                        let sql = format!(
+                            r#"SELECT DISTINCT "_parent_id" FROM "{child}" WHERE "value" = ?1 ORDER BY "_parent_id" ASC"#
+                        );
+                        let mut stmt = self.conn.prepare(&sql)?;
+                        let mut rows = stmt.query([&pk_val])?;
+                        while let Some(row) = rows.next()? {
+                            let spk: SqlValue = row.get(0)?;
+                            hits.push(self.build_backlink_hit(catalog, src, &spk, &lf.name)?);
+                        }
+                    }
+                    ListItemKind::Object(obj) => {
+                        for sc in flatten_fields(&obj.fields, "", &[]) {
+                            if let LeafKind::Ref(r) = &sc.kind
+                                && r.target_table == target_table
+                            {
+                                let sql = format!(
+                                    r#"SELECT DISTINCT "_parent_id" FROM "{child}" WHERE "{}" = ?1 ORDER BY "_parent_id" ASC"#,
+                                    sc.col_name
+                                );
+                                let mut stmt = self.conn.prepare(&sql)?;
+                                let mut rows = stmt.query([&pk_val])?;
+                                while let Some(row) = rows.next()? {
+                                    let spk: SqlValue = row.get(0)?;
+                                    hits.push(self.build_backlink_hit(
+                                        catalog,
+                                        src,
+                                        &spk,
+                                        &format!("{}.{}", lf.name, sc.col_name),
+                                    )?);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        Ok(hits)
+    }
+
+    /// 辅助：获取指定表所有行的 (pk_display -> display_name) 缓存映射，用于多维表格瞬间渲染外键语义名称
+    pub fn load_display_name_map(
+        &self,
+        catalog: &SchemaCatalog,
+        table_name: &str,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut map = BTreeMap::new();
+        let Some(table) = catalog.find_table(table_name) else {
+            return Ok(map);
+        };
+        if !table_exists(&self.conn, &table.name)? {
+            return Ok(map);
+        }
+        if table.has_name_field() {
+            let sql = format!(
+                r#"SELECT "{}", "name" FROM "{}""#,
+                table.primary_key_field, table.name
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let pk: SqlValue = r.get(0)?;
+                let name: String = r.get(1)?;
+                map.insert(format_pk_plain(&pk), name);
+            }
+        } else {
+            let sql = format!(
+                r#"SELECT "{}" FROM "{}""#,
+                table.primary_key_field, table.name
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let pk: SqlValue = r.get(0)?;
+                let pk_str = format_pk_plain(&pk);
+                let name = self
+                    .resolve_row_display_name(catalog, table, &pk)
+                    .unwrap_or_else(|| format!("{} #{pk_str}", table.row_message_name));
+                map.insert(pk_str, name);
+            }
+        }
+        Ok(map)
+    }
+
+    /// 获取表行数统计（用于侧边栏轻量徽标）
+    pub fn table_row_count(&self, table_name: &str) -> Result<usize> {
+        if !table_exists(&self.conn, table_name)? {
+            return Ok(0);
+        }
+        let count: i64 = self.conn.query_row(
+            &format!(r#"SELECT COUNT(*) FROM "{table_name}""#),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count.max(0) as usize)
+    }
+
+    fn build_backlink_hit(
+        &self,
+        catalog: &SchemaCatalog,
+        src: &TableSchema,
+        spk: &SqlValue,
+        field_label: &str,
+    ) -> Result<BacklinkHit> {
+        let pk_display = format_pk_plain(spk);
+        let pk_json = sql_to_json(&LeafKind::Scalar(src.primary_key_type), spk)?;
+        let source_name = self
+            .resolve_row_display_name(catalog, src, spk)
+            .unwrap_or_else(|| format!("{} #{pk_display}", src.row_message_name));
+        Ok(BacklinkHit {
+            source_table: src.name.clone(),
+            source_pk_field: src.primary_key_field.clone(),
+            source_pk_display: pk_display,
+            source_pk_json: pk_json,
+            source_field: field_label.to_string(),
+            source_name,
+        })
+    }
+
+    fn resolve_row_display_name(
+        &self,
+        catalog: &SchemaCatalog,
+        table: &TableSchema,
+        pk_val: &SqlValue,
+    ) -> Option<String> {
+        if table.has_name_field() {
+            let sql = format!(
+                r#"SELECT "name" FROM "{}" WHERE "{}" = ?1"#,
+                table.name, table.primary_key_field
+            );
+            if let Ok(name) = self
+                .conn
+                .query_row(&sql, [pk_val], |r| r.get::<_, String>(0))
+                && !name.is_empty()
+            {
+                return Some(name);
+            }
+        }
+        // 若当前表无 name 列，尝试解析其首个指向含 name 表的外键（如 Tool.item_id -> Item.name）
+        for f in &table.fields {
+            if let FieldKind::Ref(r) = &f.kind
+                && let Some(target) = catalog.find_table(&r.target_table)
+                && target.has_name_field()
+            {
+                let fk_sql = format!(
+                    r#"SELECT "{}" FROM "{}" WHERE "{}" = ?1"#,
+                    f.name, table.name, table.primary_key_field
+                );
+                if let Ok(fk_val) = self
+                    .conn
+                    .query_row(&fk_sql, [pk_val], |row| row.get::<_, SqlValue>(0))
+                {
+                    let name_sql = format!(
+                        r#"SELECT "name" FROM "{}" WHERE "{}" = ?1"#,
+                        target.name, target.primary_key_field
+                    );
+                    if let Ok(name) = self
+                        .conn
+                        .query_row(&name_sql, [&fk_val], |row| row.get::<_, String>(0))
+                        && !name.is_empty()
+                    {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 全库完整性校验（外键、非空引用、多条件过滤、枚举合法性）
     pub fn validate_all(&self, catalog: &SchemaCatalog) -> Result<Vec<String>> {
         let mut report = Vec::new();
         validate_all_conn(&self.conn, catalog, &mut report)?;
         Ok(report)
     }
+}
+
+fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            [table_name],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(exists.is_some())
+}
+
+fn existing_table_columns(conn: &Connection, table_name: &str) -> Result<HashSet<String>> {
+    let mut set = HashSet::new();
+    let mut stmt = conn.prepare(&format!(r#"PRAGMA table_info("{table_name}")"#))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        set.insert(name);
+    }
+    Ok(set)
+}
+
+fn escape_like(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 fn upsert_row_tx(
@@ -393,7 +997,11 @@ fn upsert_row_tx(
     let pk_input = row_obj.get(&table.primary_key_field);
     let pk_is_absent_or_zero = match pk_input {
         None | Some(JsonValue::Null) => true,
-        Some(JsonValue::Number(n)) if table.primary_key_type.is_integer() && n.as_i64() == Some(0) => true,
+        Some(JsonValue::Number(n))
+            if table.primary_key_type.is_integer() && n.as_i64() == Some(0) =>
+        {
+            true
+        }
         _ => false,
     };
 
@@ -434,7 +1042,8 @@ fn upsert_row_tx(
                 .with_context(|| format!("自增写入主表 {} 失败", table.name))?;
         } else {
             let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
-            let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
+            let placeholders: Vec<String> =
+                (1..=col_names.len()).map(|i| format!("?{i}")).collect();
             let sql = format!(
                 r#"INSERT INTO "{}" ({}) VALUES ({})"#,
                 table.name,
@@ -524,12 +1133,8 @@ fn upsert_row_tx(
                     )?;
                 }
                 ListItemKind::Ref(r) => {
-                    let v = json_to_sql(
-                        &table.name,
-                        &lf.name,
-                        &LeafKind::Ref(r.clone()),
-                        Some(elem),
-                    )?;
+                    let v =
+                        json_to_sql(&table.name, &lf.name, &LeafKind::Ref(r.clone()), Some(elem))?;
                     validate_single_ref_value(
                         tx,
                         catalog,
@@ -589,6 +1194,62 @@ fn upsert_row_tx(
     Ok(pk_val)
 }
 
+pub fn evaluate_filter_clause(clause: &FilterClause, actual: &SqlValue) -> bool {
+    match clause.op {
+        FilterOp::Eq => clause
+            .values
+            .first()
+            .is_some_and(|exp| filter_val_eq(exp, actual)),
+        FilterOp::Ne => clause
+            .values
+            .first()
+            .is_some_and(|exp| !filter_val_eq(exp, actual)),
+        FilterOp::Gt => clause
+            .values
+            .first()
+            .and_then(|exp| filter_val_cmp(actual, exp))
+            .is_some_and(|ord| ord.is_gt()),
+        FilterOp::Ge => clause
+            .values
+            .first()
+            .and_then(|exp| filter_val_cmp(actual, exp))
+            .is_some_and(|ord| ord.is_ge()),
+        FilterOp::Lt => clause
+            .values
+            .first()
+            .and_then(|exp| filter_val_cmp(actual, exp))
+            .is_some_and(|ord| ord.is_lt()),
+        FilterOp::Le => clause
+            .values
+            .first()
+            .and_then(|exp| filter_val_cmp(actual, exp))
+            .is_some_and(|ord| ord.is_le()),
+        FilterOp::In => clause.values.iter().any(|exp| filter_val_eq(exp, actual)),
+        FilterOp::NotIn => clause.values.iter().all(|exp| !filter_val_eq(exp, actual)),
+    }
+}
+
+fn filter_val_eq(expected: &FilterValue, actual: &SqlValue) -> bool {
+    match (expected, actual) {
+        (FilterValue::Int(exp), SqlValue::Integer(act)) => exp == act,
+        (FilterValue::Int(exp), SqlValue::Real(act)) => (*exp as f64 - *act).abs() < 1e-9,
+        (FilterValue::Float(exp), SqlValue::Real(act)) => (exp - act).abs() < 1e-9,
+        (FilterValue::Float(exp), SqlValue::Integer(act)) => (exp - (*act as f64)).abs() < 1e-9,
+        (FilterValue::Text(exp), SqlValue::Text(act)) => exp == act,
+        _ => false,
+    }
+}
+
+fn filter_val_cmp(actual: &SqlValue, expected: &FilterValue) -> Option<std::cmp::Ordering> {
+    match (actual, expected) {
+        (SqlValue::Integer(act), FilterValue::Int(exp)) => Some(act.cmp(exp)),
+        (SqlValue::Real(act), FilterValue::Float(exp)) => act.partial_cmp(exp),
+        (SqlValue::Integer(act), FilterValue::Float(exp)) => (*act as f64).partial_cmp(exp),
+        (SqlValue::Real(act), FilterValue::Int(exp)) => act.partial_cmp(&(*exp as f64)),
+        _ => None,
+    }
+}
+
 fn validate_single_ref_value(
     conn: &Connection,
     catalog: &SchemaCatalog,
@@ -621,9 +1282,7 @@ fn validate_single_ref_value(
         r#"SELECT 1 FROM "{}" WHERE "{}" = ?1 LIMIT 1"#,
         r.target_table, r.target_field
     );
-    let exists: Option<i64> = conn
-        .query_row(&exists_sql, [val], |row| row.get(0))
-        .ok();
+    let exists: Option<i64> = conn.query_row(&exists_sql, [val], |row| row.get(0)).ok();
     if exists.is_none() {
         bail!(
             "{source_table}.{source_field} 引用的目标 {}.{} = {} 不存在！",
@@ -633,30 +1292,29 @@ fn validate_single_ref_value(
         );
     }
 
-    // 校验可选过滤条件，例如 Tool.item_id -> ItemTable.id WHERE kind = Tool
+    // 校验所有过滤条件子句（支持多条件 AND、比较运算符与 IN / NOT IN）
     if let Some(filter) = &r.filter {
-        let check_sql = format!(
-            r#"SELECT "{}" FROM "{}" WHERE "{}" = ?1"#,
-            filter.column, r.target_table, r.target_field
-        );
-        let actual: SqlValue = conn.query_row(&check_sql, [val], |row| row.get(0))?;
-        let matched = match (&filter.expected, &actual) {
-            (FilterValue::Int(exp), SqlValue::Integer(act)) => exp == act,
-            (FilterValue::Text(exp), SqlValue::Text(act)) => exp == act,
-            _ => false,
-        };
-        if !matched {
-            let actual_desc = describe_target_col_value(catalog, &r.target_table, &filter.column, &actual);
-            bail!(
-                "{source_table}.{source_field} 引用了 {}.{} = {}，但目标行不满足过滤条件 '{}'（期望 {}，实际 {} = {}）",
-                r.target_table,
-                r.target_field,
-                format_sql_val(val),
-                filter.raw_expr,
-                filter.display_value,
-                filter.column,
-                actual_desc
+        for clause in &filter.clauses {
+            let check_sql = format!(
+                r#"SELECT "{}" FROM "{}" WHERE "{}" = ?1"#,
+                clause.column, r.target_table, r.target_field
             );
+            let actual: SqlValue = conn.query_row(&check_sql, [val], |row| row.get(0))?;
+            if !evaluate_filter_clause(clause, &actual) {
+                let actual_desc =
+                    describe_target_col_value(catalog, &r.target_table, &clause.column, &actual);
+                bail!(
+                    "{source_table}.{source_field} 引用了 {}.{} = {}，但目标行不满足过滤条件 '{}'（期望 {} {}，实际 {} = {}）",
+                    r.target_table,
+                    r.target_field,
+                    format_sql_val(val),
+                    filter.raw_expr,
+                    clause.column,
+                    clause.expected_summary(),
+                    clause.column,
+                    actual_desc
+                );
+            }
         }
     }
 
@@ -669,14 +1327,12 @@ fn describe_target_col_value(
     col: &str,
     actual: &SqlValue,
 ) -> String {
-    if let Some(t) = catalog.find_table(target_table) {
-        if let Some(f) = t.find_field(col) {
-            if let (FieldKind::Enum(en), SqlValue::Integer(num)) = (&f.kind, actual) {
-                if let Some(name) = en.name_of(*num as i32) {
-                    return format!("{name}({num})");
-                }
-            }
-        }
+    if let Some(t) = catalog.find_table(target_table)
+        && let Some(f) = t.find_field(col)
+        && let (FieldKind::Enum(en), SqlValue::Integer(num)) = (&f.kind, actual)
+        && let Some(name) = en.name_of(*num as i32)
+    {
+        return format!("{name}({num})");
     }
     format_sql_val(actual)
 }
@@ -705,7 +1361,7 @@ fn validate_all_conn(
         bail!("SQLite 外键校验失败:\n- {}", fk_errors.join("\n- "));
     }
 
-    // 2. 逐表校验所有主表与子表的引用非空、过滤条件以及枚举值合法性
+    // 2. 逐表校验所有主表与子表的引用非空、多条件过滤以及枚举值合法性
     for table in &catalog.tables {
         let count: i64 = conn.query_row(
             &format!(r#"SELECT COUNT(*) FROM "{}""#, table.name),
@@ -728,7 +1384,12 @@ fn validate_all_conn(
                         validate_single_ref_value(
                             conn,
                             catalog,
-                            &format!("{}[{}={}]", table.name, table.primary_key_field, format_sql_val(&pk)),
+                            &format!(
+                                "{}[{}={}]",
+                                table.name,
+                                table.primary_key_field,
+                                format_sql_val(&pk)
+                            ),
                             &col.col_name,
                             r,
                             &val,
@@ -777,7 +1438,12 @@ fn validate_all_conn(
                         validate_single_ref_value(
                             conn,
                             catalog,
-                            &format!("{}[{}={}]", table.name, table.primary_key_field, format_sql_val(&pk)),
+                            &format!(
+                                "{}[{}={}]",
+                                table.name,
+                                table.primary_key_field,
+                                format_sql_val(&pk)
+                            ),
                             &format!("{}[{}]", lf.name, seq),
                             r,
                             &val,
@@ -877,6 +1543,7 @@ pub fn query_rows_conn(
     conn: &Connection,
     table: &TableSchema,
     where_clause: Option<&str>,
+    sort_by: Option<(&str, SortDir)>,
 ) -> Result<Vec<JsonValue>> {
     let main_cols = flatten_fields(&table.fields, "", &[]);
     let cols_sql: Vec<String> = main_cols
@@ -885,12 +1552,32 @@ pub fn query_rows_conn(
         .collect();
 
     let mut sql = format!(r#"SELECT {} FROM "{}""#, cols_sql.join(", "), table.name);
-    if let Some(w) = where_clause {
-        if !w.trim().is_empty() {
-            sql.push_str(&format!(" WHERE {w}"));
-        }
+    if let Some(w) = where_clause
+        && !w.trim().is_empty()
+    {
+        sql.push_str(&format!(" WHERE {w}"));
     }
-    sql.push_str(&format!(r#" ORDER BY "{}" ASC"#, table.primary_key_field));
+
+    if let Some((sort_col, dir)) = sort_by {
+        let target = main_cols
+            .iter()
+            .find(|c| c.col_name == sort_col)
+            .ok_or_else(|| anyhow!("表 {} 中不存在可排序列 '{}'", table.name, sort_col))?;
+        if !target.kind.is_sortable() {
+            bail!("表 {} 的列 '{}' 不支持排序", table.name, sort_col);
+        }
+        if sort_col == table.primary_key_field {
+            sql.push_str(&format!(r#" ORDER BY "{sort_col}" {}"#, dir.sql_keyword()));
+        } else {
+            sql.push_str(&format!(
+                r#" ORDER BY "{sort_col}" {}, "{}" ASC"#,
+                dir.sql_keyword(),
+                table.primary_key_field
+            ));
+        }
+    } else {
+        sql.push_str(&format!(r#" ORDER BY "{}" ASC"#, table.primary_key_field));
+    }
 
     let mut stmt = conn
         .prepare(&sql)
@@ -1016,9 +1703,10 @@ fn json_to_sql(
             None | Some(JsonValue::Null) => Ok(SqlValue::Integer(0)),
             Some(v) => Ok(SqlValue::Integer(en.resolve_json(v)? as i64)),
         },
-        LeafKind::Scalar(st) | LeafKind::Ref(RefSchema { scalar_type: st, .. }) => {
-            scalar_json_to_sql(table, field, *st, val)
-        }
+        LeafKind::Scalar(st)
+        | LeafKind::Ref(RefSchema {
+            scalar_type: st, ..
+        }) => scalar_json_to_sql(table, field, *st, val),
     }
 }
 
@@ -1102,18 +1790,18 @@ fn sql_to_json(kind: &LeafKind, val: &SqlValue) -> Result<JsonValue> {
                 Ok(JsonValue::from(n))
             }
         }
-        LeafKind::Scalar(st) | LeafKind::Ref(RefSchema { scalar_type: st, .. }) => match (st, val) {
+        LeafKind::Scalar(st)
+        | LeafKind::Ref(RefSchema {
+            scalar_type: st, ..
+        }) => match (st, val) {
             (ScalarType::Bool, SqlValue::Integer(i)) => Ok(JsonValue::Bool(*i != 0)),
-            (
-                ScalarType::Int32
-                | ScalarType::Int64
-                | ScalarType::Uint32
-                | ScalarType::Uint64,
-                SqlValue::Integer(i),
-            ) => Ok(JsonValue::from(*i)),
-            (ScalarType::Float | ScalarType::Double, SqlValue::Real(f)) => {
-                Ok(JsonValue::from(*f))
+            (ScalarType::Int32 | ScalarType::Int64, SqlValue::Integer(i)) => {
+                Ok(JsonValue::from(*i))
             }
+            (ScalarType::Uint32 | ScalarType::Uint64, SqlValue::Integer(i)) => {
+                Ok(JsonValue::from(*i as u64))
+            }
+            (ScalarType::Float | ScalarType::Double, SqlValue::Real(f)) => Ok(JsonValue::from(*f)),
             (ScalarType::String, SqlValue::Text(s)) => Ok(JsonValue::String(s.clone())),
             (ScalarType::Bytes, SqlValue::Blob(b)) => Ok(JsonValue::Array(
                 b.iter().map(|x| JsonValue::from(*x)).collect(),
@@ -1133,6 +1821,16 @@ fn parse_pk_str(st: ScalarType, raw: &str) -> Result<SqlValue> {
         }
         ScalarType::String => Ok(SqlValue::Text(raw.to_string())),
         _ => bail!("不支持的主键类型: {:?}", st),
+    }
+}
+
+fn format_pk_plain(v: &SqlValue) -> String {
+    match v {
+        SqlValue::Integer(i) => i.to_string(),
+        SqlValue::Text(s) => s.clone(),
+        SqlValue::Real(f) => f.to_string(),
+        SqlValue::Null => String::new(),
+        SqlValue::Blob(b) => format!("<blob {}B>", b.len()),
     }
 }
 

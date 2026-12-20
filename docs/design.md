@@ -9,7 +9,7 @@
 | **表头定义层（Schema）** | `protobuf/*.proto` | 声明表结构、字段类型、枚举、主键、索引、外键引用；同时直接作为前后端的结构体定义唯一真源（SSOT） | 消除表头合并单元格与前后端结构体重复维护；天然 Git Diff 友好 |
 | **内容存储层（Storage）** | `SQLite`（及可追踪的 JSON 种子） | 存储配置表行内容、维护 B-Tree 索引与外键约束、支持 SQL 条件检索与反查 | 解决“无索引搜索困难”与“无外键导致霰弹枪式修改” |
 | **运行时交付层（Export）** | 标准 Protobuf `*.bytes` | 校验通过后按表导出紧凑二进制文件，前后端直接用各自语言的 Protobuf 库加载 | 跨语言零粘合代码、体积小、反序列化快 |
-| **视觉交互层（UI，后续阶段）** | Rust GPU 编辑器 | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill） | 彻底摆脱 Excel 视觉与数据耦合 |
+| **视觉交互层（UI）** | Rust + egui/eframe GPU 编辑器（`src/ui/`） | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill）：目录树、多维表格、对象/枚举库、引用条件构造器 | 彻底摆脱 Excel 视觉与数据耦合；编辑前即校验，失败自动回滚 |
 
 ---
 
@@ -96,3 +96,47 @@ flowchart LR
     BYTES --> BE
     BYTES --> FE
 ```
+
+---
+
+## 6. 可视化编辑器（Rust GPU 多维表格）
+
+入口：`luban-evo ui [--table <TableName>]`；启动参数 `--proto-dir / --tables-proto / --db` 与 CLI 其他命令一致。
+详细操作见 [ui-guide.md](ui-guide.md)。
+
+### 6.1 模块划分（`src/ui/`）
+
+| 模块 | 职责 |
+| :--- | :--- |
+| `app.rs` | 根应用 `LubanEvoApp`：eframe `App::ui`（egui 0.38 新签名），面板编排、状态重载、动作分发、`persist_workspace` 原子落盘/回滚 |
+| `table_view.rs` | 多维表格：粘性表头、列宽拖拽、导出端下拉、基本类型/枚举就地编辑、枚举/基本类型列排序、快速筛选、列宽溢出时水平滚动 |
+| `sidebar.rs` | 目录树（`TableMeta.folder`）：展开/收起/过滤/定位当前表/右键改目录与说明 |
+| `field_form.rs` | 统一字段草稿 `FieldDraft`：新建表/添加字段/定义值对象共用的字段表单与翻译成 `EditableField` |
+| `dialogs.rs` | 新建表向导、添加字段、字段属性、表设置、新增非自增主键行、枚举编辑器、新建值对象、为值对象加字段 |
+| `filter_builder.rs` | 引用条件可视化构造器（`=` `!=` `>` `>=` `<` `<=` `IN` `NOT IN` 多条件 AND + 实时候选数预览） |
+| `inspector.rs` | 右侧行详情抽屉：基础/复杂字段编辑、引用候选下拉、反向引用跳转、删除保护 |
+| `studio.rs` | 对象/枚举库：先定义后使用；对象树层级展示、使用处跳转 |
+| `search.rs` | `Ctrl+K` 全局搜索：SQLite 主键 / name 索引匹配，结果只展示主键 ID 与 name |
+| `theme.rs` | 暖纸白 / 暗石板两套 Palette（egui 0.38 显式 `ThemePreference` 切换并设置表格样式） |
+
+### 6.2 关键数据流
+
+```mermaid
+flowchart LR
+    UI["egui 视图<br/>table_view / dialogs / studio"] --> WS["ProtoWorkspace 草稿"]
+    WS --> STG["validate_and_save<br/>暂存目录编译校验"]
+    STG --> SYNC["SQLite sync_schema<br/>无损加表/加列"]
+    SYNC --> VAL["validate_all<br/>外键/条件/枚举/空引用"]
+    VAL --> OK["提交：catalog/workspace 更新<br/>目录/行数/详情状态刷新"]
+    STG -. 任一步失败 .-> RB["回滚 .proto 与 SQLite 备份<br/>保留弹窗错误提示"]
+    UI --> DB["ConfigDb：upsert_row / delete_row<br/>query_rows_sorted / global_search / find_backlinks"]
+```
+
+### 6.3 关键约定与安全边界
+
+- **导出端（`FieldMeta.export`）**：取值 `c` / `s` / `c,s`，缺省 `c,s`；表头第二行下拉直接写回 proto；`export --scope` / `codegen --scope` 按端裁剪字段（主键永远保留）。
+- **表头索引可搜索**：全局搜索对整数主键走等值 + 文本前缀匹配，对 `name` 走 `LIKE` 索引友好匹配；命中按「主键精确 > 主键模糊/名称」排序；结果只显示主键 ID 与 name（表名只出现在悬停提示）。
+- **排序**：仅基本类型（非 bytes）与枚举列可排；枚举按整数编号排序以保持 `Unknown < White < ...` 的语义顺序；引用/列表列不参与排序。
+- **增量 Schema 编辑**：UI 只做新增（新表、新字段、值对象追加字段、枚举项增改）；不删除/改名已有字段或对象，避免 SQLite 旧列与现有数据被破坏。若新增列导致已有数据校验失败（比如新引用列默认 0 无合法候选），整次保存回滚。
+- **原子性**：`persist_workspace(candidate, migrate_db)` 先暂存校验，成功才写真实 proto；数据库迁移或全库校验失败时恢复 `.proto` 文本与 SQLite 文件，再恢复 workspace/catalog 并重载界面，所有弹窗保留并显示错误。
+- **对象与枚举先定义后使用**：新建表时的枚举/对象字段只能从库里已定义的类型选择；基本类型无需先定义，可直接在表头字段中选择。新增字段到已有值对象会通过 `sync_schema` 无损扩展所有使用该对象的表。

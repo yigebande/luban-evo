@@ -9,6 +9,93 @@ use prost_reflect::{
 };
 use prost_types::FileDescriptorSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExportTarget {
+    Client,
+    Server,
+    #[default]
+    Both,
+}
+
+impl ExportTarget {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Both);
+        }
+        let mut has_c = false;
+        let mut has_s = false;
+        for part in trimmed.split(',') {
+            match part.trim().to_ascii_lowercase().as_str() {
+                "c" | "client" => has_c = true,
+                "s" | "server" => has_s = true,
+                "" => bail!("export 标识 '{raw}' 包含空项，合法值为 'c'、's' 或 'c,s'"),
+                other => {
+                    bail!("非法 export 标识 '{other}'（原值 '{raw}'），仅支持 'c'、's' 或 'c,s'")
+                }
+            }
+        }
+        match (has_c, has_s) {
+            (true, true) => Ok(Self::Both),
+            (true, false) => Ok(Self::Client),
+            (false, true) => Ok(Self::Server),
+            (false, false) => Ok(Self::Both),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Client => "c",
+            Self::Server => "s",
+            Self::Both => "c,s",
+        }
+    }
+
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            Self::Client => "c (仅前端)",
+            Self::Server => "s (仅后端)",
+            Self::Both => "c,s (前后端)",
+        }
+    }
+
+    pub fn includes_client(&self) -> bool {
+        matches!(self, Self::Client | Self::Both)
+    }
+
+    pub fn includes_server(&self) -> bool {
+        matches!(self, Self::Server | Self::Both)
+    }
+
+    pub fn matches_scope(&self, scope: ExportScope) -> bool {
+        match scope {
+            ExportScope::All => true,
+            ExportScope::Client => self.includes_client(),
+            ExportScope::Server => self.includes_server(),
+        }
+    }
+
+    pub const ALL: [Self; 3] = [Self::Both, Self::Client, Self::Server];
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportScope {
+    #[default]
+    All,
+    Client,
+    Server,
+}
+
+impl ExportScope {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Client => "c",
+            Self::Server => "s",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarType {
     Int32,
@@ -23,6 +110,18 @@ pub enum ScalarType {
 }
 
 impl ScalarType {
+    pub const ALL: [Self; 9] = [
+        Self::Int32,
+        Self::Int64,
+        Self::Uint32,
+        Self::Uint64,
+        Self::Float,
+        Self::Double,
+        Self::Bool,
+        Self::String,
+        Self::Bytes,
+    ];
+
     pub fn from_reflect_kind(kind: &Kind) -> Option<Self> {
         match kind {
             Kind::Int32 | Kind::Sint32 | Kind::Sfixed32 => Some(Self::Int32),
@@ -61,6 +160,10 @@ impl ScalarType {
         }
     }
 
+    pub fn is_copy_in_rust(&self) -> bool {
+        !matches!(self, Self::String | Self::Bytes)
+    }
+
     pub fn display_name(&self) -> &'static str {
         match self {
             Self::Int32 => "int32",
@@ -88,11 +191,32 @@ impl ScalarType {
             Self::Int32 | Self::Int64 | Self::Uint32 | Self::Uint64
         )
     }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            Self::Int32 | Self::Int64 | Self::Uint32 | Self::Uint64 | Self::Float | Self::Double
+        )
+    }
+
+    pub fn is_sortable(&self) -> bool {
+        !matches!(self, Self::Bytes)
+    }
+
+    pub fn sql_default_literal(&self) -> &'static str {
+        match self {
+            Self::Int32 | Self::Int64 | Self::Uint32 | Self::Uint64 | Self::Bool => "0",
+            Self::Float | Self::Double => "0.0",
+            Self::String => "''",
+            Self::Bytes => "X''",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterValue {
     Int(i64),
+    Float(f64),
     Text(String),
 }
 
@@ -100,7 +224,85 @@ impl FilterValue {
     pub fn display(&self) -> String {
         match self {
             Self::Int(v) => v.to_string(),
+            Self::Float(v) => v.to_string(),
             Self::Text(s) => format!("'{s}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    In,
+    NotIn,
+}
+
+impl FilterOp {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            Self::Eq => "=",
+            Self::Ne => "!=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::In => "IN",
+            Self::NotIn => "NOT IN",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Eq => "= (等于)",
+            Self::Ne => "!= (不等于)",
+            Self::Gt => "> (大于)",
+            Self::Ge => ">= (大于等于)",
+            Self::Lt => "< (小于)",
+            Self::Le => "<= (小于等于)",
+            Self::In => "IN (属于集合)",
+            Self::NotIn => "NOT IN (排除集合)",
+        }
+    }
+
+    pub fn is_ordering(&self) -> bool {
+        matches!(self, Self::Gt | Self::Ge | Self::Lt | Self::Le)
+    }
+
+    pub fn is_set_op(&self) -> bool {
+        matches!(self, Self::In | Self::NotIn)
+    }
+
+    pub fn allowed_for_kind(kind: &FieldKind) -> &'static [Self] {
+        match kind {
+            FieldKind::Enum(_) => &[
+                Self::Eq,
+                Self::Ne,
+                Self::In,
+                Self::NotIn,
+                Self::Ge,
+                Self::Gt,
+                Self::Le,
+                Self::Lt,
+            ],
+            FieldKind::Scalar(st) if st.is_numeric() => &[
+                Self::Eq,
+                Self::Ne,
+                Self::Ge,
+                Self::Gt,
+                Self::Le,
+                Self::Lt,
+                Self::In,
+                Self::NotIn,
+            ],
+            FieldKind::Scalar(ScalarType::String | ScalarType::Bool) => {
+                &[Self::Eq, Self::Ne, Self::In, Self::NotIn]
+            }
+            _ => &[],
         }
     }
 }
@@ -109,6 +311,10 @@ impl FilterValue {
 pub struct EnumSchema {
     pub name: String,
     pub full_name: String,
+    /// Relative Protobuf type path within package, e.g. `Quality` or `Item.ItemEnum`
+    pub proto_type_name: String,
+    /// Owning message name if nested inside a message, e.g. `Some("Item")`
+    pub owner_message: Option<String>,
     pub variants: Vec<(String, i32)>,
 }
 
@@ -118,9 +324,24 @@ impl EnumSchema {
             .values()
             .map(|v| (v.name().to_string(), v.number()))
             .collect();
+        let parent_file = desc.parent_file();
+        let pkg = parent_file.package_name();
+        let full = desc.full_name().to_string();
+        let proto_type_name = if !pkg.is_empty() {
+            full.strip_prefix(&format!("{pkg}."))
+                .unwrap_or(desc.name())
+                .to_string()
+        } else {
+            full.clone()
+        };
+        let owner_message = proto_type_name
+            .rsplit_once('.')
+            .map(|(owner, _)| owner.to_string());
         Self {
             name: desc.name().to_string(),
-            full_name: desc.full_name().to_string(),
+            full_name: full,
+            proto_type_name,
+            owner_message,
             variants,
         }
     }
@@ -159,10 +380,10 @@ impl EnumSchema {
         if let Some((_, num)) = self.variants.iter().find(|(name, _)| name == raw) {
             return Ok(*num);
         }
-        if let Ok(num) = raw.parse::<i32>() {
-            if self.has_number(num) {
-                return Ok(num);
-            }
+        if let Ok(num) = raw.parse::<i32>()
+            && self.has_number(num)
+        {
+            return Ok(num);
         }
         bail!(
             "枚举 {} 无法解析过滤值 '{}'，合法值: {:?}",
@@ -185,11 +406,33 @@ impl EnumSchema {
 }
 
 #[derive(Debug, Clone)]
-pub struct RefFilter {
+pub struct FilterClause {
     pub column: String,
+    pub op: FilterOp,
+    pub values: Vec<FilterValue>,
+    pub display_values: Vec<String>,
+    pub raw_clause: String,
+}
+
+impl FilterClause {
+    pub fn expected_summary(&self) -> String {
+        if self.op.is_set_op() {
+            format!("{} ({})", self.op.symbol(), self.display_values.join(", "))
+        } else {
+            let v = self
+                .display_values
+                .first()
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            format!("{} {}", self.op.symbol(), v)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RefFilter {
     pub raw_expr: String,
-    pub expected: FilterValue,
-    pub display_value: String,
+    pub clauses: Vec<FilterClause>,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +475,7 @@ pub struct FieldSchema {
     pub primary_key: bool,
     pub auto_increment: bool,
     pub index: bool,
+    pub export: ExportTarget,
     pub desc: String,
     pub kind: FieldKind,
 }
@@ -240,6 +484,7 @@ pub struct FieldSchema {
 pub struct TableSchema {
     pub name: String,
     pub desc: String,
+    pub folder: String,
     pub list_field_name: String,
     pub row_message_name: String,
     pub row_full_name: String,
@@ -254,12 +499,30 @@ impl TableSchema {
     pub fn find_field(&self, name: &str) -> Option<&FieldSchema> {
         self.fields.iter().find(|f| f.name == name)
     }
+
+    pub fn folder_segments(&self) -> Vec<&str> {
+        self.folder
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn has_name_field(&self) -> bool {
+        self.fields
+            .iter()
+            .any(|f| f.name == "name" && matches!(f.kind, FieldKind::Scalar(ScalarType::String)))
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct SchemaCatalog {
     pub package: String,
     pub tables: Vec<TableSchema>,
+    /// All reusable value-object messages defined in schema proto files (whether or not yet used by a table)
+    pub value_objects: Vec<ObjectSchema>,
+    /// All enums defined in schema proto files (top-level + nested inside row/value messages)
+    pub enums: Vec<EnumSchema>,
     pub fds: FileDescriptorSet,
     pub pool: DescriptorPool,
 }
@@ -296,8 +559,10 @@ impl SchemaCatalog {
         // 第一步：收集 tables.proto 中的所有表定义以及对应的行消息全名
         let mut raw_tables = Vec::new();
         let mut table_row_full_names = HashSet::new();
+        let mut table_msg_full_names = HashSet::new();
 
         for msg in tables_file.messages() {
+            table_msg_full_names.insert(msg.full_name().to_string());
             let fields: Vec<FieldDescriptor> = msg.fields().collect();
             if fields.len() != 1 {
                 bail!(
@@ -329,8 +594,14 @@ impl SchemaCatalog {
                     row_desc.full_name()
                 );
             }
-            let table_desc = extract_table_desc(&msg, table_ext.as_ref());
-            raw_tables.push((msg, list_field.name().to_string(), row_desc, table_desc));
+            let (table_desc, table_folder) = extract_table_meta(&msg, table_ext.as_ref());
+            raw_tables.push((
+                msg,
+                list_field.name().to_string(),
+                row_desc,
+                table_desc,
+                table_folder,
+            ));
         }
 
         if raw_tables.is_empty() {
@@ -339,7 +610,7 @@ impl SchemaCatalog {
 
         // 第二步：将每张表的行消息解析为表头对象树
         let mut tables = Vec::with_capacity(raw_tables.len());
-        for (table_msg, list_field_name, row_desc, table_desc) in raw_tables {
+        for (table_msg, list_field_name, row_desc, table_desc, table_folder) in raw_tables {
             let mut visiting = HashSet::new();
             visiting.insert(row_desc.full_name().to_string());
             let mut parsed_fields = parse_message_fields(
@@ -433,6 +704,7 @@ impl SchemaCatalog {
             tables.push(TableSchema {
                 name: table_msg.name().to_string(),
                 desc: table_desc,
+                folder: table_folder,
                 list_field_name,
                 row_message_name: row_desc.name().to_string(),
                 row_full_name: row_desc.full_name().to_string(),
@@ -444,13 +716,57 @@ impl SchemaCatalog {
             });
         }
 
+        // 收集所有可复用的值对象（Object 树）与所有枚举定义
+        let mut value_objects = Vec::new();
+        let mut enums = Vec::new();
+        let mut seen_enums = HashSet::new();
+
+        for file in pool.files() {
+            let fname = file.name();
+            if fname.starts_with("google/protobuf/")
+                || fname.ends_with("luban_evo.proto")
+                || fname == tables_proto
+                || fname.ends_with(&format!("/{tables_proto}"))
+            {
+                continue;
+            }
+            for en in file.enums() {
+                if seen_enums.insert(en.full_name().to_string()) {
+                    enums.push(EnumSchema::from_descriptor(&en));
+                }
+            }
+            for msg in file.messages() {
+                for nested_en in msg.child_enums() {
+                    if seen_enums.insert(nested_en.full_name().to_string()) {
+                        enums.push(EnumSchema::from_descriptor(&nested_en));
+                    }
+                }
+                let full_name = msg.full_name().to_string();
+                if table_row_full_names.contains(&full_name)
+                    || table_msg_full_names.contains(&full_name)
+                {
+                    continue;
+                }
+                let mut visiting = HashSet::new();
+                let obj = parse_nested_object(
+                    &msg,
+                    field_ext.as_ref(),
+                    &table_row_full_names,
+                    &mut visiting,
+                )?;
+                value_objects.push(obj);
+            }
+        }
+
         // 第三步：校验所有外键引用（存在性、类型匹配、一层引用限制、过滤条件解析）以及拓扑排序防循环引用
-        validate_and_resolve_refs(&mut tables)?;
+        validate_and_resolve_refs(&mut tables, &mut value_objects)?;
         let ordered_tables = topological_sort_tables(tables)?;
 
         Ok(Self {
             package,
             tables: ordered_tables,
+            value_objects,
+            enums,
             fds,
             pool,
         })
@@ -460,12 +776,45 @@ impl SchemaCatalog {
         self.tables.iter().find(|t| t.name == name)
     }
 
+    pub fn find_value_object(&self, name: &str) -> Option<&ObjectSchema> {
+        self.value_objects
+            .iter()
+            .find(|o| o.name == name || o.full_name == name)
+    }
+
+    pub fn find_enum(&self, name_or_proto: &str) -> Option<&EnumSchema> {
+        self.enums.iter().find(|e| {
+            e.proto_type_name == name_or_proto
+                || e.name == name_or_proto
+                || e.full_name == name_or_proto
+        })
+    }
+
+    pub fn all_folders(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for t in &self.tables {
+            if !t.folder.is_empty() {
+                let mut cur = String::new();
+                for seg in t.folder_segments() {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    set.insert(cur.clone());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
     pub fn print_tree(&self) -> String {
         let mut out = String::new();
         out.push_str(&format!(
-            "Package: {} ({} tables, topological order)\n",
+            "Package: {} ({} tables, {} value objects, {} enums, topological order)\n",
             self.package,
-            self.tables.len()
+            self.tables.len(),
+            self.value_objects.len(),
+            self.enums.len()
         ));
         for table in &self.tables {
             let pk_label = if table.primary_key_auto_increment {
@@ -473,9 +822,14 @@ impl SchemaCatalog {
             } else {
                 table.primary_key_field.clone()
             };
+            let folder_label = if table.folder.is_empty() {
+                String::new()
+            } else {
+                format!(", folder: {}", table.folder)
+            };
             out.push_str(&format!(
-                "\n[Table] {} (row: {}, pk: {})",
-                table.name, table.row_message_name, pk_label
+                "\n[Table] {} (row: {}, pk: {}{})",
+                table.name, table.row_message_name, pk_label, folder_label
             ));
             if !table.desc.is_empty() {
                 out.push_str(&format!("  -- {}", table.desc));
@@ -501,11 +855,8 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
     if field.index {
         tags.push("INDEX".to_string());
     }
-    let tag_str = if tags.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", tags.join(", "))
-    };
+    tags.push(format!("export:{}", field.export.as_str()));
+    let tag_str = format!(" [{}]", tags.join(", "));
     let desc_str = if field.desc.is_empty() {
         String::new()
     } else {
@@ -526,7 +877,7 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
         FieldKind::Enum(en) => {
             out.push_str(&format!(
                 "{}- {}: enum {}{}{}\n",
-                indent, field.name, en.name, tag_str, desc_str
+                indent, field.name, en.proto_type_name, tag_str, desc_str
             ));
         }
         FieldKind::Ref(r) => {
@@ -570,7 +921,7 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
             ListItemKind::Enum(en) => {
                 out.push_str(&format!(
                     "{}- {}: list<enum {}>{}{}\n",
-                    indent, field.name, en.name, tag_str, desc_str
+                    indent, field.name, en.proto_type_name, tag_str, desc_str
                 ));
             }
             ListItemKind::Ref(r) => {
@@ -608,60 +959,85 @@ struct ParsedFieldMeta {
     primary_key: bool,
     auto_increment: bool,
     index: bool,
+    export: ExportTarget,
     desc: String,
     ref_opt: Option<(String, String, Option<String>)>,
 }
 
-fn extract_table_desc(msg: &MessageDescriptor, ext: Option<&ExtensionDescriptor>) -> String {
+fn normalize_folder_path(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn extract_table_meta(
+    msg: &MessageDescriptor,
+    ext: Option<&ExtensionDescriptor>,
+) -> (String, String) {
     let Some(ext) = ext else {
-        return String::new();
+        return (String::new(), String::new());
     };
     let opts = msg.options();
     if !opts.has_extension(ext) {
-        return String::new();
+        return (String::new(), String::new());
     }
     match opts.get_extension(ext).as_ref() {
-        Value::Message(m) => get_string_field(m, "desc").unwrap_or_default(),
-        _ => String::new(),
+        Value::Message(m) => {
+            let desc = get_string_field(m, "desc").unwrap_or_default();
+            let folder = normalize_folder_path(&get_string_field(m, "folder").unwrap_or_default());
+            (desc, folder)
+        }
+        _ => (String::new(), String::new()),
     }
 }
 
-fn extract_field_meta(field: &FieldDescriptor, ext: Option<&ExtensionDescriptor>) -> ParsedFieldMeta {
+fn extract_field_meta(
+    msg_name: &str,
+    field: &FieldDescriptor,
+    ext: Option<&ExtensionDescriptor>,
+) -> Result<ParsedFieldMeta> {
     let mut meta = ParsedFieldMeta {
         primary_key: false,
         auto_increment: false,
         index: false,
+        export: ExportTarget::Both,
         desc: String::new(),
         ref_opt: None,
     };
     let Some(ext) = ext else {
-        return meta;
+        return Ok(meta);
     };
     let opts = field.options();
     if !opts.has_extension(ext) {
-        return meta;
+        return Ok(meta);
     }
     if let Value::Message(m) = opts.get_extension(ext).as_ref() {
         meta.primary_key = get_bool_field(m, "primary_key").unwrap_or(false);
         meta.auto_increment = get_bool_field(m, "auto_increment").unwrap_or(false);
         meta.index = get_bool_field(m, "index").unwrap_or(false);
         meta.desc = get_string_field(m, "desc").unwrap_or_default();
-        if m.has_field_by_name("ref") {
-            if let Some(val) = m.get_field_by_name("ref") {
-                if let Value::Message(ref_msg) = val.as_ref() {
-                    let table = get_string_field(ref_msg, "table").unwrap_or_default();
-                    let target_field = get_string_field(ref_msg, "field")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "id".to_string());
-                    let filter = get_string_field(ref_msg, "filter").filter(|s| !s.is_empty());
-                    if !table.is_empty() {
-                        meta.ref_opt = Some((table, target_field, filter));
-                    }
-                }
+        if let Some(exp_raw) = get_string_field(m, "export") {
+            meta.export = ExportTarget::parse_str(&exp_raw)
+                .with_context(|| format!("字段 {msg_name}.{} 的 export 配置非法", field.name()))?;
+        }
+        if m.has_field_by_name("ref")
+            && let Some(val) = m.get_field_by_name("ref")
+            && let Value::Message(ref_msg) = val.as_ref()
+        {
+            let table = get_string_field(ref_msg, "table").unwrap_or_default();
+            let target_field = get_string_field(ref_msg, "field")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "id".to_string());
+            let filter = get_string_field(ref_msg, "filter").filter(|s| !s.trim().is_empty());
+            if !table.is_empty() {
+                meta.ref_opt = Some((table, target_field, filter));
             }
         }
     }
-    meta
+    Ok(meta)
 }
 
 fn get_string_field(msg: &DynamicMessage, name: &str) -> Option<String> {
@@ -696,7 +1072,7 @@ fn parse_message_fields(
             );
         }
 
-        let meta = extract_field_meta(&f, field_ext);
+        let meta = extract_field_meta(msg.full_name(), &f, field_ext)?;
 
         if !allow_list && (meta.primary_key || meta.auto_increment) {
             bail!(
@@ -709,7 +1085,7 @@ fn parse_message_fields(
         if f.is_list() {
             if !allow_list {
                 bail!(
-                    "消息 {} 的字段 '{}' 为嵌套列表；当前 demo 仅支持表根层级的 repeated 列表",
+                    "消息 {} 的字段 '{}' 为嵌套列表；当前仅支持表根层级的 repeated 列表",
                     msg.full_name(),
                     f.name()
                 );
@@ -745,7 +1121,12 @@ fn parse_message_fields(
                 }
                 other => {
                     let st = ScalarType::from_reflect_kind(&other).ok_or_else(|| {
-                        anyhow!("不支持的字段类型: {}.{} ({:?})", msg.full_name(), f.name(), other)
+                        anyhow!(
+                            "不支持的字段类型: {}.{} ({:?})",
+                            msg.full_name(),
+                            f.name(),
+                            other
+                        )
                     })?;
                     if let Some((target_table, target_field, raw_filter)) = meta.ref_opt {
                         ListItemKind::Ref(RefSchema {
@@ -767,6 +1148,7 @@ fn parse_message_fields(
                 primary_key: false,
                 auto_increment: false,
                 index: meta.index,
+                export: meta.export,
                 desc: meta.desc,
                 kind: FieldKind::List(Box::new(item_kind)),
             });
@@ -797,7 +1179,12 @@ fn parse_message_fields(
             }
             other => {
                 let st = ScalarType::from_reflect_kind(&other).ok_or_else(|| {
-                    anyhow!("不支持的字段类型: {}.{} ({:?})", msg.full_name(), f.name(), other)
+                    anyhow!(
+                        "不支持的字段类型: {}.{} ({:?})",
+                        msg.full_name(),
+                        f.name(),
+                        other
+                    )
                 })?;
                 if let Some((target_table, target_field, raw_filter)) = meta.ref_opt {
                     FieldKind::Ref(RefSchema {
@@ -819,6 +1206,7 @@ fn parse_message_fields(
             primary_key: meta.primary_key,
             auto_increment: meta.auto_increment,
             index: meta.index,
+            export: meta.export,
             desc: meta.desc,
             kind,
         });
@@ -841,7 +1229,10 @@ fn parse_nested_object(
         );
     }
     if !visiting.insert(full_name.clone()) {
-        bail!("检测到值对象 '{}' 存在循环嵌套，表头对象树必须为有向无环树", full_name);
+        bail!(
+            "检测到值对象 '{}' 存在循环嵌套，表头对象树必须为有向无环树",
+            full_name
+        );
     }
     let fields = parse_message_fields(sub, field_ext, table_row_full_names, visiting, false)?;
     visiting.remove(&full_name);
@@ -853,12 +1244,12 @@ fn parse_nested_object(
     })
 }
 
-fn validate_and_resolve_refs(tables: &mut [TableSchema]) -> Result<()> {
-    // 快照所有表的元数据，供跨表校验使用
-    let table_map: HashMap<String, TableSchema> = tables
-        .iter()
-        .map(|t| (t.name.clone(), t.clone()))
-        .collect();
+fn validate_and_resolve_refs(
+    tables: &mut [TableSchema],
+    value_objects: &mut [ObjectSchema],
+) -> Result<()> {
+    let table_map: HashMap<String, TableSchema> =
+        tables.iter().map(|t| (t.name.clone(), t.clone())).collect();
 
     for table in tables.iter_mut() {
         let table_name = table.name.clone();
@@ -867,27 +1258,34 @@ fn validate_and_resolve_refs(tables: &mut [TableSchema]) -> Result<()> {
         }
     }
 
+    for obj in value_objects.iter_mut() {
+        let obj_name = obj.name.clone();
+        for field in &mut obj.fields {
+            validate_field_refs(&obj_name, field, &table_map)?;
+        }
+    }
+
     Ok(())
 }
 
 fn validate_field_refs(
-    source_table: &str,
+    source_owner: &str,
     field: &mut FieldSchema,
     table_map: &HashMap<String, TableSchema>,
 ) -> Result<()> {
     match &mut field.kind {
-        FieldKind::Ref(r) => resolve_single_ref(source_table, &field.name, r, table_map),
+        FieldKind::Ref(r) => resolve_single_ref(source_owner, &field.name, r, table_map),
         FieldKind::Object(obj) => {
             for sub in &mut obj.fields {
-                validate_field_refs(source_table, sub, table_map)?;
+                validate_field_refs(source_owner, sub, table_map)?;
             }
             Ok(())
         }
         FieldKind::List(item) => match item.as_mut() {
-            ListItemKind::Ref(r) => resolve_single_ref(source_table, &field.name, r, table_map),
+            ListItemKind::Ref(r) => resolve_single_ref(source_owner, &field.name, r, table_map),
             ListItemKind::Object(obj) => {
                 for sub in &mut obj.fields {
-                    validate_field_refs(source_table, sub, table_map)?;
+                    validate_field_refs(source_owner, sub, table_map)?;
                 }
                 Ok(())
             }
@@ -976,86 +1374,392 @@ fn resolve_single_ref(
         );
     }
 
-    // 解析并校验可选过滤条件，例如 "kind = Tool"
     if let Some(raw_expr) = &r.raw_filter {
-        let (col, val_str) = raw_expr.split_once('=').ok_or_else(|| {
-            anyhow!(
-                "{}.{} 的过滤条件 '{}' 格式非法，期望 '字段名 = 值'",
-                source_table,
-                source_field,
-                raw_expr
-            )
-        })?;
-        let col = col.trim();
-        let val_str = val_str.trim().trim_matches('\'').trim_matches('"');
-
-        let filter_field = target_table.find_field(col).ok_or_else(|| {
-            anyhow!(
-                "{}.{} 的过滤条件 '{}' 引用了目标表 {} 中不存在的字段 '{}'",
-                source_table,
-                source_field,
-                raw_expr,
-                r.target_table,
-                col
-            )
-        })?;
-
-        let (expected, display_value) = match &filter_field.kind {
-            FieldKind::Enum(en) => {
-                let num = en.resolve_str(val_str)?;
-                let name = en.name_of(num).unwrap_or(val_str);
-                (FilterValue::Int(num as i64), format!("{}({})", name, num))
-            }
-            FieldKind::Scalar(
-                ScalarType::Int32
-                | ScalarType::Int64
-                | ScalarType::Uint32
-                | ScalarType::Uint64,
-            ) => {
-                let num = val_str.parse::<i64>().with_context(|| {
-                    format!(
-                        "{}.{} 过滤条件 '{}' 中的值 '{}' 不是合法整数",
-                        source_table, source_field, raw_expr, val_str
-                    )
-                })?;
-                (FilterValue::Int(num), num.to_string())
-            }
-            FieldKind::Scalar(ScalarType::Bool) => {
-                let b = match val_str {
-                    "true" | "1" => 1,
-                    "false" | "0" => 0,
-                    _ => bail!(
-                        "{}.{} 过滤条件 '{}' 中的值 '{}' 不是合法布尔值",
-                        source_table,
-                        source_field,
-                        raw_expr,
-                        val_str
-                    ),
-                };
-                (FilterValue::Int(b), val_str.to_string())
-            }
-            FieldKind::Scalar(ScalarType::String) => {
-                (FilterValue::Text(val_str.to_string()), format!("'{val_str}'"))
-            }
-            _ => bail!(
-                "{}.{} 过滤条件 '{}' 中的目标字段 '{}.{}' 不支持过滤",
-                source_table,
-                source_field,
-                raw_expr,
-                r.target_table,
-                col
-            ),
-        };
-
-        r.filter = Some(RefFilter {
-            column: col.to_string(),
-            raw_expr: raw_expr.clone(),
-            expected,
-            display_value,
-        });
+        let parsed = parse_ref_filter(source_table, source_field, target_table, raw_expr)?;
+        r.filter = Some(parsed);
     }
 
     Ok(())
+}
+
+/// 解析多条件 AND 外键过滤表达式，支持 `=`、`!=`、`>`、`>=`、`<`、`<=`、`IN (...)`、`NOT IN (...)`
+pub fn parse_ref_filter(
+    source_table: &str,
+    source_field: &str,
+    target_table: &TableSchema,
+    raw_expr: &str,
+) -> Result<RefFilter> {
+    let raw_clauses = split_and_clauses(raw_expr).with_context(|| {
+        format!("{source_table}.{source_field} 的过滤条件 '{raw_expr}' 语法错误")
+    })?;
+    if raw_clauses.is_empty() {
+        bail!("{source_table}.{source_field} 的过滤条件不能为空");
+    }
+
+    let mut clauses = Vec::with_capacity(raw_clauses.len());
+    for raw_clause in raw_clauses {
+        let clause = parse_single_filter_clause(
+            source_table,
+            source_field,
+            target_table,
+            raw_expr,
+            &raw_clause,
+        )?;
+        clauses.push(clause);
+    }
+
+    Ok(RefFilter {
+        raw_expr: raw_expr.trim().to_string(),
+        clauses,
+    })
+}
+
+fn split_and_clauses(raw: &str) -> Result<Vec<String>> {
+    let chars: Vec<char> = raw.chars().collect();
+    let len = chars.len();
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut paren_depth: usize = 0;
+    let mut i = 0;
+
+    while i < len {
+        let ch = chars[i];
+        if let Some(q) = in_quote {
+            cur.push(ch);
+            if ch == '\\' && i + 1 < len {
+                i += 1;
+                cur.push(chars[i]);
+            } else if ch == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '\'' | '"' => {
+                in_quote = Some(ch);
+                cur.push(ch);
+                i += 1;
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(ch);
+                i += 1;
+            }
+            ')' => {
+                if paren_depth == 0 {
+                    bail!("括号不匹配（多余的 ')'）");
+                }
+                paren_depth -= 1;
+                cur.push(ch);
+                i += 1;
+            }
+            '&' if paren_depth == 0 && i + 1 < len && chars[i + 1] == '&' => {
+                let piece = cur.trim().to_string();
+                if piece.is_empty() {
+                    bail!("'&&' 两侧缺少条件表达式");
+                }
+                clauses.push(piece);
+                cur.clear();
+                i += 2;
+            }
+            _ if paren_depth == 0 => {
+                // 检查独立关键字 AND（前后必须为空白或边界）
+                let prev_is_space = i == 0 || chars[i - 1].is_whitespace();
+                if prev_is_space && i + 3 <= len {
+                    let word: String = chars[i..i + 3].iter().collect();
+                    let next_is_space = i + 3 == len || chars[i + 3].is_whitespace();
+                    if word.eq_ignore_ascii_case("AND") && next_is_space {
+                        let piece = cur.trim().to_string();
+                        if piece.is_empty() {
+                            bail!("'AND' 左侧缺少条件表达式");
+                        }
+                        clauses.push(piece);
+                        cur.clear();
+                        i += 3;
+                        continue;
+                    }
+                }
+                cur.push(ch);
+                i += 1;
+            }
+            _ => {
+                cur.push(ch);
+                i += 1;
+            }
+        }
+    }
+
+    if in_quote.is_some() {
+        bail!("引号未闭合");
+    }
+    if paren_depth != 0 {
+        bail!("括号未闭合");
+    }
+
+    let last = cur.trim().to_string();
+    if !last.is_empty() {
+        clauses.push(last);
+    } else if !clauses.is_empty() {
+        bail!("过滤表达式末尾存在悬空的 AND/&&");
+    }
+
+    Ok(clauses)
+}
+
+fn parse_single_filter_clause(
+    source_table: &str,
+    source_field: &str,
+    target_table: &TableSchema,
+    full_expr: &str,
+    clause: &str,
+) -> Result<FilterClause> {
+    let (col, op, rhs) = split_clause_op(clause).ok_or_else(|| {
+        anyhow!(
+            "{}.{} 的过滤条件 '{}'（子句 '{}'）格式非法，支持 =、!=、>、>=、<、<=、IN (...)、NOT IN (...)",
+            source_table,
+            source_field,
+            full_expr,
+            clause
+        )
+    })?;
+
+    let filter_field = target_table.find_field(&col).ok_or_else(|| {
+        anyhow!(
+            "{}.{} 的过滤条件 '{}' 引用了目标表 {} 中不存在的字段 '{}'",
+            source_table,
+            source_field,
+            full_expr,
+            target_table.name,
+            col
+        )
+    })?;
+
+    let allowed_ops = FilterOp::allowed_for_kind(&filter_field.kind);
+    if !allowed_ops.contains(&op) {
+        bail!(
+            "{}.{} 过滤条件 '{}' 中的字段 '{}.{}' 不支持运算符 '{}'",
+            source_table,
+            source_field,
+            full_expr,
+            target_table.name,
+            col,
+            op.symbol()
+        );
+    }
+
+    let raw_items: Vec<String> = if op.is_set_op() {
+        parse_paren_list(&rhs).with_context(|| {
+            format!(
+                "{}.{} 过滤条件 '{}' 中 '{}' 右侧需要形如 '(v1, v2)' 的非空列表",
+                source_table,
+                source_field,
+                full_expr,
+                op.symbol()
+            )
+        })?
+    } else {
+        let v = unquote_value(&rhs);
+        if v.is_empty() && !matches!(filter_field.kind, FieldKind::Scalar(ScalarType::String)) {
+            bail!(
+                "{}.{} 过滤条件 '{}'（子句 '{}'）缺少比较值",
+                source_table,
+                source_field,
+                full_expr,
+                clause
+            );
+        }
+        vec![v]
+    };
+
+    let mut values = Vec::with_capacity(raw_items.len());
+    let mut display_values = Vec::with_capacity(raw_items.len());
+
+    for item in raw_items {
+        let (val, disp) = resolve_filter_literal(
+            source_table,
+            source_field,
+            &target_table.name,
+            filter_field,
+            full_expr,
+            &item,
+        )?;
+        values.push(val);
+        display_values.push(disp);
+    }
+
+    Ok(FilterClause {
+        column: col,
+        op,
+        values,
+        display_values,
+        raw_clause: clause.trim().to_string(),
+    })
+}
+
+fn split_clause_op(clause: &str) -> Option<(String, FilterOp, String)> {
+    let trimmed = clause.trim();
+    // 1. 先检查列名前缀后的关键字运算符：NOT IN / IN
+    let ident_len = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    if ident_len == 0 {
+        return None;
+    }
+    let col = trimmed[..ident_len].to_string();
+    let rest = trimmed[ident_len..].trim_start();
+
+    // 符号运算符（长运算符优先）
+    for (sym, op) in [
+        ("!=", FilterOp::Ne),
+        ("<>", FilterOp::Ne),
+        (">=", FilterOp::Ge),
+        ("<=", FilterOp::Le),
+        ("==", FilterOp::Eq),
+        ("=", FilterOp::Eq),
+        (">", FilterOp::Gt),
+        ("<", FilterOp::Lt),
+    ] {
+        if let Some(rhs) = rest.strip_prefix(sym) {
+            return Some((col, op, rhs.trim().to_string()));
+        }
+    }
+
+    // 关键字运算符 NOT IN / IN
+    let upper = rest.to_ascii_uppercase();
+    if upper.starts_with("NOT") {
+        let after_not = rest[3..].trim_start();
+        if after_not.len() >= 2 && after_not[..2].eq_ignore_ascii_case("IN") {
+            let after_in = &after_not[2..];
+            if after_in.is_empty()
+                || after_in.starts_with(char::is_whitespace)
+                || after_in.starts_with('(')
+            {
+                return Some((col, FilterOp::NotIn, after_in.trim().to_string()));
+            }
+        }
+    } else if upper.starts_with("IN") {
+        let after_in = &rest[2..];
+        if after_in.is_empty()
+            || after_in.starts_with(char::is_whitespace)
+            || after_in.starts_with('(')
+        {
+            return Some((col, FilterOp::In, after_in.trim().to_string()));
+        }
+    }
+
+    None
+}
+
+fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
+    let t = rhs.trim();
+    if !t.starts_with('(') || !t.ends_with(')') {
+        bail!("缺少括号包裹的值列表: '{rhs}'");
+    }
+    let inner = &t[1..t.len() - 1];
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+
+    for ch in inner.chars() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => in_quote = Some(ch),
+            ',' => {
+                let v = cur.trim().to_string();
+                if v.is_empty() {
+                    bail!("列表中存在空元素: '{rhs}'");
+                }
+                items.push(v);
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if in_quote.is_some() {
+        bail!("列表中引号未闭合: '{rhs}'");
+    }
+    let last = cur.trim().to_string();
+    if !last.is_empty() {
+        items.push(last);
+    }
+    if items.is_empty() {
+        bail!("IN / NOT IN 列表不能为空");
+    }
+    Ok(items)
+}
+
+fn unquote_value(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
+    {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn resolve_filter_literal(
+    source_table: &str,
+    source_field: &str,
+    target_table_name: &str,
+    filter_field: &FieldSchema,
+    raw_expr: &str,
+    val_str: &str,
+) -> Result<(FilterValue, String)> {
+    match &filter_field.kind {
+        FieldKind::Enum(en) => {
+            let num = en.resolve_str(val_str)?;
+            let name = en.name_of(num).unwrap_or(val_str);
+            Ok((FilterValue::Int(num as i64), format!("{name}({num})")))
+        }
+        FieldKind::Scalar(
+            ScalarType::Int32 | ScalarType::Int64 | ScalarType::Uint32 | ScalarType::Uint64,
+        ) => {
+            let num = val_str.parse::<i64>().with_context(|| {
+                format!(
+                    "{source_table}.{source_field} 过滤条件 '{raw_expr}' 中的值 '{val_str}' 不是合法整数"
+                )
+            })?;
+            Ok((FilterValue::Int(num), num.to_string()))
+        }
+        FieldKind::Scalar(ScalarType::Float | ScalarType::Double) => {
+            let num = val_str.parse::<f64>().with_context(|| {
+                format!(
+                    "{source_table}.{source_field} 过滤条件 '{raw_expr}' 中的值 '{val_str}' 不是合法浮点数"
+                )
+            })?;
+            Ok((FilterValue::Float(num), num.to_string()))
+        }
+        FieldKind::Scalar(ScalarType::Bool) => {
+            let b = match val_str.to_ascii_lowercase().as_str() {
+                "true" | "1" => 1,
+                "false" | "0" => 0,
+                _ => bail!(
+                    "{source_table}.{source_field} 过滤条件 '{raw_expr}' 中的值 '{val_str}' 不是合法布尔值"
+                ),
+            };
+            Ok((FilterValue::Int(b), val_str.to_string()))
+        }
+        FieldKind::Scalar(ScalarType::String) => Ok((
+            FilterValue::Text(val_str.to_string()),
+            format!("'{val_str}'"),
+        )),
+        _ => bail!(
+            "{source_table}.{source_field} 过滤条件 '{raw_expr}' 中的目标字段 '{target_table_name}.{}' 不支持过滤",
+            filter_field.name
+        ),
+    }
 }
 
 fn collect_table_deps(fields: &[FieldSchema], deps: &mut BTreeSet<String>) {
