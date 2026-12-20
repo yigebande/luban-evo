@@ -1,0 +1,2182 @@
+//! 表头字段表单、引用条件构造器与所有配置弹窗（GPUI 视图 / 浮层）。
+
+use gpui_kit::component::Sizable;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::proto_writer::EditableField;
+use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog, TableSchema};
+
+use super::app::{LubanEvoApp, Palette, export_colors};
+use super::field_form::{FieldDraft, FieldTypeChoice, describe_editable_type};
+use super::filter_builder::{FilterClauseDraft, FilterDraft, default_value_for_field};
+use super::overlays::{backdrop, modal_card, overlay_header};
+use super::table_view::row_pk_json;
+
+pub enum Dialog {
+    NewTable(NewTableState),
+    TableMeta(TableMetaState),
+    NewRow(NewRowState),
+    AddField(AddFieldState),
+    AddObjectField(AddObjectFieldState),
+    NewEnum(EnumFormState),
+    NewObject(NewObjectState),
+}
+
+pub struct NewTableState {
+    pub name: Entity<InputState>,
+    pub row_name: Entity<InputState>,
+    pub list_field: Entity<InputState>,
+    pub folder: Entity<InputState>,
+    pub desc: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+pub struct TableMetaState {
+    pub table_name: String,
+    pub folder: Entity<InputState>,
+    pub desc: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+pub struct NewRowState {
+    pub table_name: String,
+    pub pk_input: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+pub struct AddFieldState {
+    pub table_name: String,
+    pub form: Entity<FieldForm>,
+    pub error: Option<String>,
+}
+
+pub struct AddObjectFieldState {
+    pub object_name: String,
+    pub form: Entity<FieldForm>,
+    pub error: Option<String>,
+}
+
+pub struct NewObjectState {
+    pub name: Entity<InputState>,
+    pub fields: Vec<EditableField>,
+    pub form: Option<Entity<FieldForm>>,
+    pub error: Option<String>,
+}
+
+pub struct EnumFormState {
+    pub original: Option<String>,
+    pub owner_message: Option<String>,
+    pub name: Entity<InputState>,
+    pub variants: Vec<(Entity<InputState>, Entity<InputState>)>,
+    pub error: Option<String>,
+}
+
+fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
+    let b = Button::new(id).small().compact().label(label);
+    if selected { b.primary() } else { b.ghost() }
+}
+
+fn field_label(text: &str, p: &Palette) -> Div {
+    div()
+        .text_color(p.text2)
+        .text_size(px(11.5))
+        .flex_none()
+        .child(text.to_string())
+}
+
+// =========================================================================
+// FieldForm：可复用的表头字段表单实体
+// =========================================================================
+
+pub struct FieldForm {
+    pub number: u32,
+    pub allow_pk: bool,
+    pub source_table: Option<String>,
+    pub catalog: SchemaCatalog,
+    pub palette: Palette,
+    pub draft: FieldDraft,
+    pub name_input: Entity<InputState>,
+    pub desc_input: Entity<InputState>,
+    pub clause_editor: Option<ClauseEditor>,
+    pub error: Option<String>,
+}
+
+pub struct ClauseEditor {
+    pub column: String,
+    pub op: FilterOp,
+    pub single_value: String,
+    pub multi_values: Vec<String>,
+    pub value_input: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+impl ClauseEditor {
+    fn new(window: &mut Window, cx: &mut Context<FieldForm>, target: &TableSchema) -> Option<Self> {
+        let field = target
+            .fields
+            .iter()
+            .find(|f| matches!(f.kind, FieldKind::Enum(_)))
+            .or_else(|| {
+                target
+                    .fields
+                    .iter()
+                    .find(|f| !FilterOp::allowed_for_kind(&f.kind).is_empty())
+            })?;
+        let column = field.name.clone();
+        let op = FilterOp::allowed_for_kind(&field.kind)[0];
+        let single_value = default_value_for_field(field);
+        let input_seed = single_value.clone();
+        let value_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(input_seed)
+                .placeholder("值")
+        });
+        Some(Self {
+            column,
+            op,
+            single_value,
+            multi_values: Vec::new(),
+            value_input,
+            error: None,
+        })
+    }
+}
+
+impl FieldForm {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        number: u32,
+        allow_pk: bool,
+        catalog: SchemaCatalog,
+        palette: Palette,
+        source_table: Option<String>,
+    ) -> Self {
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("字段名，如 quality")
+                .default_value("")
+        });
+        let desc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("给策划看的字段含义 / 单位 / 默认值说明")
+                .default_value("")
+        });
+        let mut draft = FieldDraft::new(number);
+        draft.normalize(&catalog);
+        Self {
+            number,
+            allow_pk,
+            source_table,
+            catalog,
+            palette,
+            draft,
+            name_input,
+            desc_input,
+            clause_editor: None,
+            error: None,
+        }
+    }
+
+    pub fn to_editable(&self, catalog: &SchemaCatalog, cx: &App) -> Result<EditableField, String> {
+        let mut d = self.draft.clone();
+        d.name = self.name_input.read(cx).value().to_string();
+        d.desc = self.desc_input.read(cx).value().to_string();
+        d.to_editable(self.allow_pk, catalog)
+    }
+
+    fn target_table(&self) -> Option<TableSchema> {
+        self.catalog.find_table(&self.draft.ref_table).cloned()
+    }
+
+    fn set_type(&mut self, choice: FieldTypeChoice) {
+        self.draft.type_choice = choice;
+        self.draft.normalize(&self.catalog);
+        self.error = None;
+    }
+
+    fn set_ref_target(&mut self, name: &str) {
+        self.draft.ref_table = name.to_string();
+        self.draft.filter = FilterDraft::default();
+        self.draft.normalize(&self.catalog);
+        self.clause_editor = None;
+        self.error = None;
+    }
+
+    fn clause_set_column(&mut self, column: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.target_table() else {
+            return;
+        };
+        let Some(field) = target.find_field(column) else {
+            return;
+        };
+        let allowed = FilterOp::allowed_for_kind(&field.kind);
+        let op = allowed.first().copied().unwrap_or(FilterOp::Eq);
+        let value = default_value_for_field(field);
+        if let Some(ed) = self.clause_editor.as_mut() {
+            ed.column = column.to_string();
+            ed.op = op;
+            ed.single_value = value.clone();
+            ed.multi_values.clear();
+            ed.error = None;
+            ed.value_input
+                .update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+        }
+    }
+
+    fn clause_set_op(&mut self, op: FilterOp) {
+        if let Some(ed) = self.clause_editor.as_mut() {
+            ed.op = op;
+            ed.error = None;
+        }
+    }
+
+    fn toggle_multi(&mut self, value: &str) {
+        if let Some(ed) = self.clause_editor.as_mut() {
+            if let Some(i) = ed.multi_values.iter().position(|v| v == value) {
+                ed.multi_values.remove(i);
+            } else {
+                ed.multi_values.push(value.to_string());
+            }
+        }
+    }
+
+    fn confirm_clause(&mut self, cx: &mut Context<Self>) {
+        let Some(ed) = self.clause_editor.as_ref() else {
+            return;
+        };
+        let Some(target) = self.catalog.find_table(&self.draft.ref_table).cloned() else {
+            return;
+        };
+        let Some(field) = target.find_field(&ed.column).cloned() else {
+            return;
+        };
+        let op = ed.op;
+        let raw_value = ed.value_input.read(cx).value().to_string();
+        let is_bool = matches!(field.kind, FieldKind::Scalar(ScalarType::Bool));
+        let is_enum = matches!(field.kind, FieldKind::Enum(_));
+        let is_string = matches!(field.kind, FieldKind::Scalar(ScalarType::String));
+
+        let clause = if op.is_set_op() {
+            let values: Vec<String> = if is_enum || is_bool {
+                ed.multi_values.clone()
+            } else {
+                raw_value
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            };
+            if values.is_empty() {
+                if let Some(ed) = self.clause_editor.as_mut() {
+                    ed.error = Some("请至少选择一个值（IN / NOT IN 需要集合值）".to_string());
+                }
+                return;
+            }
+            FilterClauseDraft {
+                column: ed.column.clone(),
+                op,
+                single_value: String::new(),
+                multi_values: values,
+            }
+        } else {
+            let single = if is_enum || is_bool {
+                ed.single_value.clone()
+            } else if is_string {
+                raw_value.clone()
+            } else {
+                raw_value.trim().to_string()
+            };
+            if single.trim().is_empty() && !is_string {
+                if let Some(ed) = self.clause_editor.as_mut() {
+                    ed.error = Some("比较值不能为空".to_string());
+                }
+                return;
+            }
+            FilterClauseDraft {
+                column: ed.column.clone(),
+                op,
+                single_value: single,
+                multi_values: Vec::new(),
+            }
+        };
+        self.draft.filter.clauses.push(clause);
+        self.clause_editor = None;
+        self.error = None;
+    }
+
+    fn render_clause_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let Some(target) = self.target_table() else {
+            return div().into_any_element();
+        };
+        let Some(ed_snapshot) = self.clause_editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let column = ed_snapshot.column.clone();
+        let op = ed_snapshot.op;
+        let single_value = ed_snapshot.single_value.clone();
+        let multi_values = ed_snapshot.multi_values.clone();
+        let value_input = ed_snapshot.value_input.clone();
+        let error = ed_snapshot.error.clone();
+
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded(px(6.))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.accent)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.accent_text)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(format!("添加引用条件 · {}（条件之间为 AND）", target.name)),
+            );
+
+        // 目标字段
+        let mut field_chips = div().flex().flex_wrap().gap_1().items_center();
+        for f in &target.fields {
+            if FilterOp::allowed_for_kind(&f.kind).is_empty() {
+                continue;
+            }
+            let fname = f.name.clone();
+            let label = match &f.kind {
+                FieldKind::Enum(en) => format!("{} · {}", f.name, en.name),
+                FieldKind::Scalar(st) => format!("{} · {}", f.name, st.display_name()),
+                _ => f.name.clone(),
+            };
+            field_chips = field_chips.child(
+                chip(
+                    SharedString::from(format!("cl-col-{}", f.name)),
+                    label,
+                    column == f.name,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.clause_set_column(&fname, window, cx);
+                    cx.notify();
+                })),
+            );
+        }
+        col = col.child(field_chips);
+
+        // 运算符
+        let Some(field) = target.find_field(&column).cloned() else {
+            return col.into_any_element();
+        };
+        let allowed = FilterOp::allowed_for_kind(&field.kind);
+        let mut op_chips = div().flex().flex_wrap().gap_1().items_center();
+        for &allowed_op in allowed {
+            let label = match allowed_op {
+                FilterOp::Eq => "=",
+                FilterOp::Ne => "≠",
+                FilterOp::Gt => ">",
+                FilterOp::Ge => "≥",
+                FilterOp::Lt => "<",
+                FilterOp::Le => "≤",
+                FilterOp::In => "IN",
+                FilterOp::NotIn => "NOT IN",
+            };
+            op_chips = op_chips.child(
+                chip(
+                    SharedString::from(format!("cl-op-{}", allowed_op.symbol())),
+                    label,
+                    op == allowed_op,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.clause_set_op(allowed_op);
+                    cx.notify();
+                })),
+            );
+        }
+        col = col.child(op_chips);
+
+        // 值
+        match &field.kind {
+            FieldKind::Enum(en) => {
+                let mut chips = div().flex().flex_wrap().gap_1().items_center();
+                for (vname, num) in &en.variants {
+                    let selected = if op.is_set_op() {
+                        multi_values.iter().any(|v| v == vname)
+                    } else {
+                        single_value == *vname
+                    };
+                    let v = vname.clone();
+                    chips = chips.child(
+                        chip(
+                            SharedString::from(format!("cl-enum-{}-{}", column, vname)),
+                            format!("{} ({})", vname, num),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(ed) = this.clause_editor.as_mut() {
+                                if ed.op.is_set_op() {
+                                    // 多选切换
+                                }
+                                ed.single_value = v.clone();
+                            }
+                            if this
+                                .clause_editor
+                                .as_ref()
+                                .is_some_and(|e| e.op.is_set_op())
+                            {
+                                this.toggle_multi(&v);
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+                col = col.child(chips);
+            }
+            FieldKind::Scalar(ScalarType::Bool) => {
+                let mut chips = div().flex().gap_1();
+                for b in ["true", "false"] {
+                    let selected = if op.is_set_op() {
+                        multi_values.iter().any(|v| v == b)
+                    } else {
+                        single_value == b
+                    };
+                    let v = b.to_string();
+                    chips = chips.child(
+                        chip(SharedString::from(format!("cl-bool-{b}")), b, selected).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if this
+                                    .clause_editor
+                                    .as_ref()
+                                    .is_some_and(|e| e.op.is_set_op())
+                                {
+                                    this.toggle_multi(&v);
+                                } else if let Some(ed) = this.clause_editor.as_mut() {
+                                    ed.single_value = v.clone();
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    );
+                }
+                col = col.child(chips);
+            }
+            _ => {
+                let hint = if op.is_set_op() {
+                    "集合值用逗号分隔，如 10, 20, 30"
+                } else {
+                    "输入比较值"
+                };
+                let _ = hint;
+                col = col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Input::new(&value_input).small().w(px(270.)))
+                        .child(div().text_color(p.muted).text_size(px(10.5)).child(
+                            if op.is_set_op() {
+                                "多个值用逗号分隔"
+                            } else {
+                                "严格按字段类型比较"
+                            },
+                        )),
+                );
+            }
+        }
+
+        if let Some(err) = error {
+            col = col.child(div().text_color(p.danger).text_size(px(11.)).child(err));
+        }
+        col.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("clause-add-confirm")
+                        .primary()
+                        .small()
+                        .label("添加条件")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_clause(cx);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("clause-add-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clause_editor = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .into_any_element()
+    }
+}
+
+impl Render for FieldForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let draft = self.draft.clone();
+        let choices: &[FieldTypeChoice] = if self.allow_pk {
+            &FieldTypeChoice::TABLE_CHOICES
+        } else {
+            &FieldTypeChoice::OBJECT_CHOICES
+        };
+
+        // 第一行：字段名 + 类型选择
+        let mut type_chips = div().flex().flex_row().flex_wrap().gap_1().items_center();
+        for choice in choices {
+            let selected = draft.type_choice == *choice;
+            type_chips = type_chips.child(
+                chip(
+                    SharedString::from(format!("ff-type-{}", choice.label())),
+                    choice.label(),
+                    selected,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_type(*choice);
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(field_label("字段名", &p))
+                    .child(Input::new(&self.name_input).small().w(px(190.)))
+                    .child(div().w(px(8.)))
+                    .child(field_label("导出端", &p))
+                    .children(ExportTarget::ALL.map(|target| {
+                        chip(
+                            SharedString::from(format!("ff-export-{}", target.as_str())),
+                            target.as_str(),
+                            draft.export == target,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.export = target;
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(field_label("类型", &p))
+                    .child(type_chips),
+            );
+
+        // 类型相关的配置区
+        match draft.type_choice {
+            FieldTypeChoice::Scalar | FieldTypeChoice::ListScalar => {
+                let mut chips = div().flex().flex_wrap().gap_1().items_center();
+                for st in ScalarType::ALL {
+                    let selected = draft.scalar == st;
+                    let st_copy = st;
+                    chips = chips.child(
+                        chip(
+                            SharedString::from(format!("ff-scalar-{}", st.display_name())),
+                            st.display_name(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.scalar = st_copy;
+                            this.draft.normalize(&this.catalog);
+                            cx.notify();
+                        })),
+                    );
+                }
+                root = root.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(field_label("基本类型", &p))
+                        .child(chips),
+                );
+            }
+            FieldTypeChoice::Enum | FieldTypeChoice::ListEnum => {
+                let mut chips = div().flex().flex_wrap().gap_1().items_center();
+                for en in &self.catalog.enums {
+                    let selected = draft.enum_type == en.proto_type_name;
+                    let name = en.proto_type_name.clone();
+                    chips = chips.child(
+                        chip(
+                            SharedString::from(format!("ff-enum-{}", en.proto_type_name)),
+                            en.proto_type_name.clone(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.enum_type = name.clone();
+                            cx.notify();
+                        })),
+                    );
+                }
+                if self.catalog.enums.is_empty() {
+                    chips = chips.child(
+                        div()
+                            .text_color(p.warn)
+                            .text_size(px(11.5))
+                            .child("尚无枚举，请先到左侧「对象 / 枚举库」定义。"),
+                    );
+                }
+                root = root.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(field_label("复用枚举", &p))
+                        .child(chips),
+                );
+            }
+            FieldTypeChoice::Ref | FieldTypeChoice::ListRef => {
+                let targets: Vec<String> = self
+                    .catalog
+                    .tables
+                    .iter()
+                    .filter(|t| Some(t.name.as_str()) != self.source_table.as_deref())
+                    .map(|t| t.name.clone())
+                    .collect();
+                let mut chips = div().flex().flex_wrap().gap_1().items_center();
+                for t in targets {
+                    let selected = draft.ref_table == t;
+                    let t_copy = t.clone();
+                    chips = chips.child(
+                        chip(
+                            SharedString::from(format!("ff-reftable-{t}")),
+                            t.clone(),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_ref_target(&t_copy);
+                            cx.notify();
+                        })),
+                    );
+                }
+                root = root.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(field_label("引用目标表", &p))
+                        .child(chips),
+                );
+                if let Some(target) = self.target_table() {
+                    root =
+                        root.child(div().text_color(p.text2).text_size(px(11.5)).child(format!(
+                            "→ {}.{}  ({})",
+                            target.name,
+                            target.primary_key_field,
+                            target.primary_key_type.display_name()
+                        )));
+
+                    let mut cl = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_label("引用条件（AND）", &p));
+                    let clauses = self.draft.filter.clauses.clone();
+                    if clauses.is_empty() {
+                        cl = cl.child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(px(11.))
+                                .child("无过滤条件：允许引用目标表的全部行。"),
+                        );
+                    } else {
+                        let mut row = div().flex().flex_wrap().gap_1().items_center();
+                        for (idx, c) in clauses.iter().enumerate() {
+                            let text = if c.op.is_set_op() {
+                                format!(
+                                    "{} {} ({})",
+                                    c.column,
+                                    c.op.symbol(),
+                                    c.multi_values.join(", ")
+                                )
+                            } else {
+                                format!("{} {} {}", c.column, c.op.symbol(), c.single_value)
+                            };
+                            row =
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(4.))
+                                        .bg(p.accent_soft)
+                                        .text_color(p.accent_text)
+                                        .text_size(px(11.))
+                                        .child(text)
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "ff-clause-rm-{idx}"
+                                            )))
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .label("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if idx < this.draft.filter.clauses.len() {
+                                                    this.draft.filter.clauses.remove(idx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                        ),
+                                );
+                        }
+                        cl = cl.child(row);
+                        let expr = self.draft.filter.to_filter_expr(&target);
+                        if !expr.is_empty() {
+                            cl = cl.child(
+                                div()
+                                    .text_color(p.muted)
+                                    .text_size(px(10.5))
+                                    .child(format!("表达式：{}", expr)),
+                            );
+                        }
+                    }
+                    if self.clause_editor.is_some() {
+                        let editor = self.render_clause_editor(cx);
+                        cl = cl.child(editor);
+                    } else {
+                        let target_name = target.name.clone();
+                        cl = cl.child(
+                            Button::new("ff-add-clause")
+                                .outline()
+                                .small()
+                                .label("＋ 添加条件")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some(t) =
+                                        this.catalog.find_table(&this.draft.ref_table).cloned()
+                                    else {
+                                        return;
+                                    };
+                                    let _ = &target_name;
+                                    this.clause_editor = ClauseEditor::new(window, cx, &t);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    root = root.child(cl);
+                }
+            }
+            FieldTypeChoice::Object | FieldTypeChoice::ListObject => {
+                let mut chips = div().flex().flex_wrap().gap_1().items_center();
+                for obj in &self.catalog.value_objects {
+                    let selected = draft.object_name == obj.name;
+                    let name = obj.name.clone();
+                    chips = chips.child(
+                        chip(
+                            SharedString::from(format!("ff-object-{}", obj.name)),
+                            format!("{} · {} 字段", obj.name, obj.fields.len()),
+                            selected,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.object_name = name.clone();
+                            cx.notify();
+                        })),
+                    );
+                }
+                if self.catalog.value_objects.is_empty() {
+                    chips = chips.child(
+                        div()
+                            .text_color(p.warn)
+                            .text_size(px(11.5))
+                            .child("尚无自定义对象，请先到「对象 / 枚举库」定义值对象。"),
+                    );
+                }
+                root = root.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_2()
+                        .child(field_label("复用对象", &p))
+                        .child(chips),
+                );
+            }
+        }
+
+        // 索引 / 主键 / 说明
+        let mut options = div().flex().flex_row().items_center().flex_wrap().gap_2();
+        if self.allow_pk {
+            let can_pk = matches!(draft.type_choice, FieldTypeChoice::Scalar)
+                && draft.scalar.is_pk_capable();
+            if can_pk {
+                options = options.child(chip("ff-pk", "主键", draft.primary_key).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.draft.primary_key = !this.draft.primary_key;
+                        if !this.draft.primary_key {
+                            this.draft.auto_increment = false;
+                        }
+                        cx.notify();
+                    }),
+                ));
+            }
+            if draft.primary_key
+                && draft.scalar.is_integer()
+                && matches!(draft.type_choice, FieldTypeChoice::Scalar)
+            {
+                options = options.child(
+                    chip("ff-autoinc", "整数自增", draft.auto_increment).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.draft.auto_increment = !this.draft.auto_increment;
+                            cx.notify();
+                        },
+                    )),
+                );
+            }
+        }
+        options = options.child(
+            chip("ff-index", "创建索引", draft.index).on_click(cx.listener(|this, _, _, cx| {
+                this.draft.index = !this.draft.index;
+                cx.notify();
+            })),
+        );
+        options = options
+            .child(field_label("说明", &p))
+            .child(Input::new(&self.desc_input).small().w(px(340.)));
+        root = root.child(options);
+
+        if let Some(err) = &self.error {
+            root = root.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        root
+    }
+}
+
+// =========================================================================
+// 打开弹窗
+// =========================================================================
+
+pub(crate) fn open_new_table_dialog(
+    app: &mut LubanEvoApp,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("如 EquipmentTable"));
+    let row_name = cx.new(|cx| InputState::new(window, cx).placeholder("如 Equipment"));
+    let list_field = cx.new(|cx| InputState::new(window, cx).placeholder("如 equipments"));
+    let folder =
+        cx.new(|cx| InputState::new(window, cx).placeholder("如 核心/装备（用 / 分多级）"));
+    let desc = cx.new(|cx| InputState::new(window, cx).placeholder("给策划与程序看的表用途说明"));
+    app.dialog = Some(Dialog::NewTable(NewTableState {
+        name,
+        row_name,
+        list_field,
+        folder,
+        desc,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_table_meta_dialog(
+    app: &mut LubanEvoApp,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(t) = app.active_table_schema() else {
+        return;
+    };
+    let folder = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(t.folder.clone())
+            .placeholder("如 核心/道具")
+    });
+    let desc = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(t.desc.clone())
+            .placeholder("表用途说明")
+    });
+    app.dialog = Some(Dialog::TableMeta(TableMetaState {
+        table_name: t.name,
+        folder,
+        desc,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_new_row_dialog(
+    app: &mut LubanEvoApp,
+    table_name: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let pk_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入主键值"));
+    app.dialog = Some(Dialog::NewRow(NewRowState {
+        table_name: table_name.to_string(),
+        pk_input,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_add_field_dialog(
+    app: &mut LubanEvoApp,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(table) = app.active_table_schema() else {
+        return;
+    };
+    let number = table.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
+    let catalog = app.catalog.clone();
+    let palette = app.palette;
+    let source = Some(table.name.clone());
+    let form = cx.new(|cx| FieldForm::new(window, cx, number, false, catalog, palette, source));
+    app.dialog = Some(Dialog::AddField(AddFieldState {
+        table_name: table.name,
+        form,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_add_object_field_dialog(
+    app: &mut LubanEvoApp,
+    object_name: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(obj) = app.catalog.find_value_object(object_name) else {
+        return;
+    };
+    let number = obj.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
+    let catalog = app.catalog.clone();
+    let palette = app.palette;
+    let form = cx.new(|cx| FieldForm::new(window, cx, number, false, catalog, palette, None));
+    app.dialog = Some(Dialog::AddObjectField(AddObjectFieldState {
+        object_name: obj.name.clone(),
+        form,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_new_object_dialog(
+    app: &mut LubanEvoApp,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("如 Reward、TaskCondition"));
+    app.dialog = Some(Dialog::NewObject(NewObjectState {
+        name,
+        fields: Vec::new(),
+        form: None,
+        error: None,
+    }));
+    cx.notify();
+}
+
+fn enum_variant_inputs(
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+    name: &str,
+    number: &str,
+) -> (Entity<InputState>, Entity<InputState>) {
+    let name_value = name.to_string();
+    let number_value = number.to_string();
+    let name_input = {
+        let value = name_value.clone();
+        let window = &mut *window;
+        cx.new(move |cx| {
+            InputState::new(window, cx)
+                .default_value(value)
+                .placeholder("枚举项名")
+        })
+    };
+    let number_input = {
+        let value = number_value.clone();
+        let window = &mut *window;
+        cx.new(move |cx| {
+            InputState::new(window, cx)
+                .default_value(value)
+                .placeholder("整数")
+        })
+    };
+    (name_input, number_input)
+}
+
+pub(crate) fn open_new_enum_dialog(
+    app: &mut LubanEvoApp,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let name = cx.new(|cx| InputState::new(window, cx).placeholder("如 Rarity"));
+    let variant = enum_variant_inputs(window, cx, "Unknown", "0");
+    app.dialog = Some(Dialog::NewEnum(EnumFormState {
+        original: None,
+        owner_message: None,
+        name,
+        variants: vec![variant],
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_edit_enum_dialog(
+    app: &mut LubanEvoApp,
+    proto_name: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(en) = app
+        .catalog
+        .enums
+        .iter()
+        .find(|e| e.proto_type_name == proto_name)
+        .cloned()
+    else {
+        return;
+    };
+    let name = cx.new(|cx| InputState::new(window, cx).default_value(en.name.clone()));
+    let mut variants = Vec::new();
+    for (n, v) in &en.variants {
+        variants.push(enum_variant_inputs(window, cx, n, &v.to_string()));
+    }
+    app.dialog = Some(Dialog::NewEnum(EnumFormState {
+        original: Some(en.proto_type_name.clone()),
+        owner_message: en.owner_message.clone(),
+        name,
+        variants,
+        error: None,
+    }));
+    cx.notify();
+}
+
+// =========================================================================
+// 渲染弹窗
+// =========================================================================
+
+impl LubanEvoApp {
+    pub(crate) fn render_dialog(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let dialog = self.dialog.take()?;
+        let p = self.palette;
+        let card = match &dialog {
+            Dialog::NewTable(d) => self.render_new_table_dialog(d, p, cx),
+            Dialog::TableMeta(d) => self.render_table_meta_dialog(d, p, cx),
+            Dialog::NewRow(d) => self.render_new_row_dialog(d, p, cx),
+            Dialog::AddField(d) => self.render_add_field_dialog(d, p, cx),
+            Dialog::AddObjectField(d) => self.render_add_object_field_dialog(d, p, cx),
+            Dialog::NewEnum(d) => self.render_enum_dialog(d, p, cx),
+            Dialog::NewObject(d) => self.render_new_object_dialog(d, p, cx),
+        };
+        self.dialog = Some(dialog);
+        Some(backdrop("dialog-backdrop", p, cx, card))
+    }
+
+    fn render_new_table_dialog(
+        &mut self,
+        d: &NewTableState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let input_row = |label: &str, input: AnyElement, label2: Option<(&str, AnyElement)>| {
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .child(
+                    div()
+                        .w(px(76.))
+                        .flex_none()
+                        .text_color(p.text2)
+                        .text_size(px(12.))
+                        .child(label.to_string()),
+                )
+                .child(input);
+            if let Some((l2, i2)) = label2 {
+                row = row
+                    .child(
+                        div()
+                            .w(px(68.))
+                            .flex_none()
+                            .text_color(p.text2)
+                            .text_size(px(12.))
+                            .child(l2.to_string()),
+                    )
+                    .child(i2);
+            }
+            row
+        };
+        let mut body = div().flex().flex_col().gap_2().p_4()
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("创建表并写入 protobuf/tables.proto + SQLite。表默认自带自增整数主键 id；其它表头字段在创建后通过表格工具栏「＋ 添加字段」按需追加（基本类型直接选，枚举 / 对象复用库中定义）。"))
+            .child(input_row("表名", Input::new(&d.name).small().w(px(230.)).into_any_element(), Some(("行结构名", Input::new(&d.row_name).small().w(px(230.)).into_any_element()))))
+            .child(input_row("列表字段名", Input::new(&d.list_field).small().w(px(230.)).into_any_element(), Some(("所在目录", Input::new(&d.folder).small().w(px(230.)).into_any_element()))))
+            .child(input_row("表说明", Input::new(&d.desc).small().w_full().into_any_element(), None));
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("new-table-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("new-table-save")
+                        .primary()
+                        .small()
+                        .label("创建配置表")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_new_table(cx))),
+                ),
+        );
+        modal_card("dialog-new-table", 820., p, cx)
+            .child(overlay_header(
+                "新建配置表",
+                "表名 / 行结构名 / 列表字段名使用 Protobuf 标识符；创建即原子校验并落盘",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_table_meta_dialog(
+        &mut self,
+        d: &TableMetaState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(11.5))
+                    .child("修改表说明与侧边栏所在目录。目录支持多级，用 / 分隔；留空表示未分组。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(64.)).text_color(p.text2).child("所在目录"))
+                    .child(Input::new(&d.folder).small().w(px(340.))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(64.)).text_color(p.text2).child("表说明"))
+                    .child(Input::new(&d.desc).small().w(px(420.))),
+            );
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("table-meta-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("table-meta-save")
+                        .primary()
+                        .small()
+                        .label("保存")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_table_meta(cx))),
+                ),
+        );
+        modal_card("dialog-table-meta", 560., p, cx)
+            .child(overlay_header(
+                format!("表设置 · {}", d.table_name),
+                "修改目录与说明会立即写回 tables.proto 的 TableMeta 选项",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_new_row_dialog(
+        &mut self,
+        d: &NewRowState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pk = self
+            .catalog
+            .find_table(&d.table_name)
+            .map(|t| {
+                format!(
+                    "{} ({})",
+                    t.primary_key_field,
+                    t.primary_key_type.display_name()
+                )
+            })
+            .unwrap_or_default();
+        let mut body = div().flex().flex_col().gap_2().p_4()
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("该表主键未开启自增，请先填写主键值。其余字段按表头生成默认值，创建后可在右侧抽屉继续修改。"))
+            .child(div().flex().items_center().gap_2().child(div().text_color(p.text2).child(format!("主键 {pk}"))).child(Input::new(&d.pk_input).small().w(px(260.))));
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("new-row-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("new-row-save")
+                        .primary()
+                        .small()
+                        .label("创建行")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_new_row(cx))),
+                ),
+        );
+        modal_card("dialog-new-row", 520., p, cx)
+            .child(overlay_header(
+                format!("新增行 · {}", d.table_name),
+                "手动主键",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_add_field_dialog(
+        &mut self,
+        d: &AddFieldState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_2().p_4()
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("新列会追加到当前行结构末尾，并立即写入 protobuf 与 SQLite（无损 ADD COLUMN）。导出端默认 c,s。"))
+            .child(d.form.clone());
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("add-field-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("add-field-save")
+                        .primary()
+                        .small()
+                        .label("保存字段")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_add_field(cx))),
+                ),
+        );
+        modal_card("dialog-add-field", 860., p, cx)
+            .child(overlay_header(
+                format!("添加字段 · {}", d.table_name),
+                "复杂表头先在「对象 / 枚举库」定义；基本类型可直接在这里选择",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_add_object_field_dialog(
+        &mut self,
+        d: &AddObjectFieldState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_2().p_4()
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("该字段会追加到值对象定义；所有使用它的表头同步展开新列。若已有数据不满足新列约束，保存会被拦截并回滚。"))
+            .child(d.form.clone());
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("add-obj-field-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("add-obj-field-save")
+                        .primary()
+                        .small()
+                        .label("保存字段")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_add_object_field(cx))),
+                ),
+        );
+        modal_card("dialog-add-object-field", 860., p, cx)
+            .child(overlay_header(
+                format!("添加对象字段 · {}", d.object_name),
+                "向可复用的对象树追加字段",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_enum_dialog(
+        &mut self,
+        d: &EnumFormState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = match &d.original {
+            Some(n) => format!("编辑枚举 · {n}"),
+            None => "新建枚举".to_string(),
+        };
+        let locked = d.original.is_some();
+        let mut body = div().flex().flex_col().gap_2().p_4()
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("枚举项名需为合法 proto 标识符（英文字母开头，仅字母/数字/下划线）；必须有一项编号为 0（默认值），编号不可重复。"));
+        if let Some(owner) = &d.owner_message {
+            body = body.child(
+                div()
+                    .text_color(p.text2)
+                    .text_size(px(11.5))
+                    .child(format!("该枚举嵌套定义在消息 {owner} 中。")),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_color(p.text2).child("枚举名"))
+                .child(Input::new(&d.name).small().w(px(280.)).disabled(locked)),
+        );
+        let mut list = div()
+            .id("enum-form-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(300.))
+            .overflow_y_scroll();
+        for (idx, (n, num)) in d.variants.iter().enumerate() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(format!("{}", idx + 1)),
+                    )
+                    .child(Input::new(n).small().w(px(230.)))
+                    .child(div().text_color(p.muted).child("="))
+                    .child(Input::new(num).small().w(px(76.)))
+                    .when(d.variants.len() > 1, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("enum-rm-{idx}")))
+                                .ghost()
+                                .small()
+                                .compact()
+                                .label("×")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(Dialog::NewEnum(d)) = this.dialog.as_mut() {
+                                        if idx < d.variants.len() && d.variants.len() > 1 {
+                                            d.variants.remove(idx);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
+        }
+        body = body
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_color(p.text2).child("枚举项"))
+                    .child(list),
+            )
+            .child(
+                Button::new("enum-add-variant")
+                    .outline()
+                    .small()
+                    .label("＋ 添加枚举项")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let next = match this.dialog.as_ref() {
+                            Some(Dialog::NewEnum(d)) => {
+                                d.variants
+                                    .iter()
+                                    .filter_map(|(_, num)| {
+                                        num.read(cx).value().trim().parse::<i32>().ok()
+                                    })
+                                    .max()
+                                    .unwrap_or(-1)
+                                    + 1
+                            }
+                            _ => return,
+                        };
+                        if let Some(Dialog::NewEnum(d)) = this.dialog.as_mut() {
+                            d.variants
+                                .push(enum_variant_inputs(window, cx, "", &next.to_string()));
+                        }
+                        cx.notify();
+                    })),
+            );
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("enum-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("enum-save")
+                        .primary()
+                        .small()
+                        .label("保存枚举")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_enum(cx))),
+                ),
+        );
+        modal_card("dialog-enum", 620., p, cx)
+            .child(overlay_header(
+                title,
+                "保存前会编译校验并全库验证；若删除了仍在使用的枚举项会自动回滚",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_new_object_dialog(
+        &mut self,
+        d: &NewObjectState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_2().p_4()
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("值对象是一组可复用的字段（如 Reward { item_id, count }）。对象内部字段不能是主键、也不能是列表。创建后可在「添加字段」时选择「自定义对象」或「列表 · 自定义对象」。"))
+            .child(div().flex().items_center().gap_2().child(div().text_color(p.text2).child("对象名")).child(Input::new(&d.name).small().w(px(280.))));
+        let mut fields_col = div().flex().flex_col().gap_1();
+        for (idx, f) in d.fields.iter().enumerate() {
+            let (ebg, efg) = export_colors(&p, f.export);
+            fields_col = fields_col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(format!("{:>2}", f.number)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(12.))
+                            .child(f.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.5))
+                            .text_color(p.text2)
+                            .child(describe_editable_type(&f.field_type)),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .rounded(px(3.))
+                            .bg(ebg)
+                            .text_color(efg)
+                            .text_size(px(10.))
+                            .child(f.export.as_str()),
+                    )
+                    .when(!f.desc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(px(10.5))
+                                .child(f.desc.clone()),
+                        )
+                    })
+                    .child(
+                        div().ml_auto().child(
+                            Button::new(SharedString::from(format!("newobj-rm-{idx}")))
+                                .ghost()
+                                .small()
+                                .compact()
+                                .label("移除")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(Dialog::NewObject(d)) = this.dialog.as_mut() {
+                                        if idx < d.fields.len() {
+                                            d.fields.remove(idx);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(p.text2)
+                        .child(format!("对象字段 · {} 个", d.fields.len())),
+                )
+                .child(fields_col),
+        );
+        if let Some(form) = &d.form {
+            body = body.child(
+                div()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.accent)
+                    .child(form.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                Button::new("newobj-field-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(Dialog::NewObject(d)) = this.dialog.as_mut() {
+                                            d.form = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("newobj-field-ok")
+                                    .primary()
+                                    .small()
+                                    .label("保存字段")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.save_new_object_field(cx)
+                                        }),
+                                    ),
+                            ),
+                    ),
+            );
+        } else {
+            body = body.child(
+                Button::new("newobj-add-field")
+                    .outline()
+                    .small()
+                    .label("＋ 添加字段")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_object_field_form(window, cx)
+                    })),
+            );
+        }
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("newobj-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("newobj-save")
+                        .primary()
+                        .small()
+                        .label("创建值对象")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_new_object(cx))),
+                ),
+        );
+        modal_card("dialog-new-object", 860., p, cx)
+            .child(overlay_header("新建值对象", "定义可复用的表头对象树", p))
+            .child(body)
+            .into_any_element()
+    }
+
+    // ---------------------------------------------------------------------
+    // 保存动作（所有写操作走 persist_workspace 原子落盘）
+    // ---------------------------------------------------------------------
+
+    fn open_new_object_field_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::NewObject(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let number = d.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
+        let catalog = self.catalog.clone();
+        let palette = self.palette;
+        let form = cx.new(|cx| FieldForm::new(window, cx, number, false, catalog, palette, None));
+        if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
+            d.form = Some(form);
+            d.error = None;
+        }
+        cx.notify();
+    }
+
+    fn save_new_object_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::NewObject(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let Some(form) = d.form.clone() else { return };
+        let result = form.read(cx).to_editable(&self.catalog, cx);
+        match result {
+            Ok(field) => {
+                if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
+                    d.fields.push(field);
+                    d.form = None;
+                    d.error = None;
+                }
+            }
+            Err(err) => {
+                if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_new_object(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::NewObject(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let name = d.name.read(cx).value().trim().to_string();
+        let fields = d.fields.clone();
+        let mut error: Option<String> = None;
+        let result: anyhow::Result<()> = (|| {
+            if let Err(err) = crate::proto_writer::validate_proto_type_name(&name, "值对象名称")
+            {
+                return Err(err);
+            }
+            if fields.is_empty() {
+                anyhow::bail!("值对象至少需要一个字段");
+            }
+            if self.catalog.value_objects.iter().any(|o| o.name == name) {
+                anyhow::bail!(
+                    "已存在同名值对象 '{name}'。如需扩展它，请在对象详情页使用「添加字段」。"
+                );
+            }
+            if self
+                .catalog
+                .tables
+                .iter()
+                .any(|t| t.name == name || t.row_message_name == name)
+            {
+                anyhow::bail!("名称 '{name}' 已被配置表使用，请换一个名字");
+            }
+            let mut ws = self.workspace.clone();
+            ws.upsert_value_object(name.clone(), fields.clone())?;
+            self.persist_workspace(ws, true)
+        })();
+        if let Err(err) = result {
+            error = Some(format!("{err:#}"));
+        }
+        if let Some(err) = error {
+            if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
+                d.error = Some(err);
+            }
+            cx.notify();
+            return;
+        }
+        self.dialog = None;
+        self.view = super::app::MainView::Studio;
+        self.studio_selected = Some(super::app::StudioSelection::Object(name.clone()));
+        self.set_toast(
+            false,
+            format!("已创建值对象 {name}，现在可以在表头中复用它了。"),
+        );
+        cx.notify();
+    }
+
+    fn save_enum(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::NewEnum(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let name = d.name.read(cx).value().trim().to_string();
+        let original = d.original.clone();
+        let owner = d.owner_message.clone();
+        let mut variants: Vec<(String, i32)> = Vec::new();
+        let mut error: Option<String> = None;
+        let mut seen_names = std::collections::HashSet::new();
+        let mut seen_nums = std::collections::HashSet::new();
+        for (i, (n, num)) in d.variants.iter().enumerate() {
+            let vname = n.read(cx).value().trim().to_string();
+            if let Err(e) = crate::proto_writer::validate_proto_type_name(
+                &vname,
+                &format!("第 {} 个枚举项名称", i + 1),
+            ) {
+                error = Some(format!("{e}"));
+                break;
+            }
+            if !seen_names.insert(vname.clone()) {
+                error = Some(format!("枚举项名称 '{vname}' 重复"));
+                break;
+            }
+            let num_raw = num.read(cx).value().trim().to_string();
+            match num_raw.parse::<i32>() {
+                Ok(n) if seen_nums.insert(n) => variants.push((vname, n)),
+                Ok(n) => {
+                    error = Some(format!("枚举编号 {n} 重复（不支持 enum alias）"));
+                    break;
+                }
+                Err(_) => {
+                    error = Some(format!("枚举项 {vname} 的编号 '{num_raw}' 不是有效整数"));
+                    break;
+                }
+            }
+        }
+        if error.is_none() {
+            if let Err(e) = crate::proto_writer::validate_proto_type_name(&name, "枚举名") {
+                error = Some(format!("{e}"));
+            } else if original.is_none() && self.catalog.find_enum(&name).is_some() {
+                error = Some(format!(
+                    "已存在名为 '{name}' 的枚举；请从左侧选择它再编辑，或换一个名字"
+                ));
+            } else if !seen_nums.contains(&0) {
+                error = Some("proto3 要求枚举必须包含编号为 0 的默认项".to_string());
+            }
+        }
+        if let Some(err) = error {
+            if let Some(Dialog::NewEnum(d)) = self.dialog.as_mut() {
+                d.error = Some(err);
+            }
+            cx.notify();
+            return;
+        }
+        let proto_name = match &owner {
+            Some(o) => format!("{o}.{name}"),
+            None => name.clone(),
+        };
+        let editable = crate::proto_writer::EditableEnum {
+            name: name.clone(),
+            owner_message: owner.clone(),
+            variants,
+        };
+        let mut ws = self.workspace.clone();
+        let save_result: anyhow::Result<()> = (|| {
+            match (&original, &owner) {
+                (Some(_), Some(o)) => {
+                    let msg = ws
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.name == *o)
+                        .ok_or_else(|| anyhow::anyhow!("未找到嵌套枚举所属消息 {o}"))?;
+                    let slot = msg
+                        .nested_enums
+                        .iter_mut()
+                        .find(|e| e.name == editable.name)
+                        .ok_or_else(|| anyhow::anyhow!("未找到嵌套枚举 {proto_name}"))?;
+                    *slot = editable;
+                }
+                _ => {
+                    ws.upsert_top_enum(editable)?;
+                }
+            }
+            self.persist_workspace(ws, true)
+        })();
+        if let Err(err) = save_result {
+            if let Some(Dialog::NewEnum(d)) = self.dialog.as_mut() {
+                d.error = Some(format!("{err:#}"));
+            }
+            cx.notify();
+            return;
+        }
+        self.dialog = None;
+        self.studio_selected = Some(super::app::StudioSelection::Enum(proto_name.clone()));
+        self.set_toast(false, format!("已保存枚举 {proto_name}。"));
+        cx.notify();
+    }
+
+    fn save_new_table(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let table_name = d.name.read(cx).value().trim().to_string();
+        let row_name = d.row_name.read(cx).value().trim().to_string();
+        let list_field = d.list_field.read(cx).value().trim().to_string();
+        let folder = normalize_folder(&d.folder.read(cx).value());
+        let desc = d.desc.read(cx).value().trim().to_string();
+        let mut error: Option<String> = None;
+        let result: anyhow::Result<()> = (|| {
+            if table_name.is_empty() {
+                anyhow::bail!("请填写表名，例如 EquipmentTable");
+            }
+            if row_name.is_empty() {
+                anyhow::bail!("请填写行结构名，例如 Equipment");
+            }
+            if list_field.is_empty() {
+                anyhow::bail!("请填写列表字段名，例如 equipments");
+            }
+            let pk = EditableField {
+                name: "id".to_string(),
+                number: 1,
+                primary_key: true,
+                auto_increment: true,
+                index: false,
+                export: ExportTarget::Both,
+                desc: "主键 ID".to_string(),
+                field_type: crate::proto_writer::EditableFieldType::Scalar(ScalarType::Int32),
+            };
+            let table = crate::proto_writer::EditableTable {
+                name: table_name.clone(),
+                desc,
+                folder,
+                list_field_name: list_field,
+                row_message_name: row_name,
+            };
+            let mut ws = self.workspace.clone();
+            ws.add_table(table, vec![pk])?;
+            self.persist_workspace(ws, true)
+        })();
+        if let Err(err) = result {
+            error = Some(format!("{err:#}"));
+        }
+        if let Some(err) = error {
+            if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
+                d.error = Some(err);
+            }
+            cx.notify();
+            return;
+        }
+        self.dialog = None;
+        self.active_table = Some(table_name.clone());
+        self.view = super::app::MainView::Table;
+        self.sort = None;
+        self.quick_filter.clear();
+        self.selected_pk = None;
+        self.inspector_open = false;
+        self.overlay = None;
+        self.locate_sidebar_table(&table_name);
+        self.reload_table();
+        self.set_toast(
+            false,
+            format!("已创建配置表 {table_name}（默认主键 id）；请用「＋ 添加字段」继续设计表头。"),
+        );
+        cx.notify();
+    }
+
+    fn save_table_meta(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::TableMeta(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let table_name = d.table_name.clone();
+        let folder = normalize_folder(&d.folder.read(cx).value());
+        let desc = d.desc.read(cx).value().trim().to_string();
+        let mut ws = self.workspace.clone();
+        let result: anyhow::Result<()> = (|| {
+            ws.update_table_meta(&table_name, folder, desc)?;
+            self.persist_workspace(ws, false)
+        })();
+        match result {
+            Ok(()) => {
+                self.dialog = None;
+                self.locate_sidebar_table(&table_name);
+                self.set_toast(false, format!("已更新 {table_name} 的表说明与目录。"));
+            }
+            Err(err) => {
+                if let Some(Dialog::TableMeta(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_new_row(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::NewRow(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let table_name = d.table_name.clone();
+        let raw = d.pk_input.read(cx).value().trim().to_string();
+        let Some(table) = self.catalog.find_table(&table_name).cloned() else {
+            return;
+        };
+        let Some(pk_json) = row_pk_json(&table, &raw) else {
+            if let Some(Dialog::NewRow(d)) = self.dialog.as_mut() {
+                d.error = Some(format!(
+                    "主键值 '{raw}' 不是合法的 {}",
+                    table.primary_key_type.display_name()
+                ));
+            }
+            cx.notify();
+            return;
+        };
+        match self.insert_default_row(&table, Some(pk_json), cx) {
+            Ok(pk) => {
+                self.dialog = None;
+                self.set_toast(false, format!("已新增行 #{pk}"));
+            }
+            Err(err) => {
+                if let Some(Dialog::NewRow(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_add_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::AddField(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let table_name = d.table_name.clone();
+        let form = d.form.clone();
+        let result = form.read(cx).to_editable(&self.catalog, cx);
+        let field = match result {
+            Ok(f) => f,
+            Err(err) => {
+                if let Some(Dialog::AddField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let mut ws = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            ws.add_field_to_table(&table_name, field.clone())?;
+            self.persist_workspace(ws, true)
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                self.set_toast(false, format!("已为 {table_name} 添加字段 {}", field.name));
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(Dialog::AddField(d)) = self.dialog.as_mut() {
+                    d.error = Some(msg.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(msg);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_add_object_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::AddObjectField(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let object_name = d.object_name.clone();
+        let form = d.form.clone();
+        let result = form.read(cx).to_editable(&self.catalog, cx);
+        let field = match result {
+            Ok(f) => f,
+            Err(err) => {
+                if let Some(Dialog::AddObjectField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let mut ws = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            let obj = ws
+                .messages
+                .iter_mut()
+                .find(|m| m.name == object_name && !m.is_table_row)
+                .ok_or_else(|| anyhow::anyhow!("未找到值对象 {object_name}"))?;
+            if obj.fields.iter().any(|f| f.name == field.name) {
+                anyhow::bail!("值对象 {object_name} 已存在同名字段 '{}'", field.name);
+            }
+            obj.fields.push(field.clone());
+            self.persist_workspace(ws, true)
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                self.set_toast(
+                    false,
+                    format!("已为值对象 {object_name} 添加字段 {}", field.name),
+                );
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(Dialog::AddObjectField(d)) = self.dialog.as_mut() {
+                    d.error = Some(msg.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(msg);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn normalize_folder(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}

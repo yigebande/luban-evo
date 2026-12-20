@@ -1,27 +1,23 @@
-//! luban-evo 的可视化多维配置表编辑器（Rust + egui/eframe 即时模式 GPU 渲染）。
+//! luban-evo 可视化多维配置表编辑器 —— Rust GPUI 实现（参考 DBX 的紧凑数据库客户端界面）。
 //!
 //! 入口：`luban-evo ui [--table <TableName>]`。
-//! 设计遵循 `.agents/skills/wugan-design/SKILL.md` 的“无感设计”五原则：
-//! - 体力：纯键盘 Ctrl+K 全局搜索、表头一点即排序、双击就地编辑；
-//! - 身份：外键显示 `#id 名称`、枚举显示枚举名胶囊、引用条件提前过滤候选项；
-//! - 思考：目录定位、面包屑、反向引用跳转、对象/枚举先定义后复用；
-//! - 使用：写入前实时校验，保存失败自动回滚，导出端一眼可见并可下拉修改；
-//! - 皮肤：暖纸白 / 暗石板两套低噪音配色，细线分隔、克制反馈。
+//! 视觉与交互遵循 `.agents/skills/wugan-design/SKILL.md` 的五原则：克制的暗色数据工作台，
+//! 左侧库树、中间高密度数据网格、右侧属性抽屉，表头内直接修改导出端。
 
 pub mod app;
-pub mod dialogs;
+pub mod dialog;
 pub mod field_form;
 pub mod filter_builder;
-pub mod inspector;
-pub mod search;
-pub mod sidebar;
-pub mod studio;
+pub mod overlays;
 pub mod table_view;
-pub mod theme;
+pub mod views;
 
 use std::path::PathBuf;
 
-use anyhow::Context;
+use gpui_kit::component::input::InputState;
+use gpui_kit::*;
+
+use app::LubanEvoApp;
 
 #[derive(Debug, Clone)]
 pub struct EditorConfig {
@@ -30,32 +26,62 @@ pub struct EditorConfig {
     pub db_path: PathBuf,
 }
 
-/// 启动原生桌面编辑器窗口（egui + eframe，默认使用系统 GPU 渲染）。
+/// 启动原生 GPUI 桌面窗口。
 pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow::Result<()> {
-    let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_title("luban-evo · 多维配置表")
-        .with_inner_size([1480.0, 920.0])
-        .with_min_inner_size([1120.0, 700.0]);
-    viewport = viewport.with_app_id("luban-evo");
+    // 启动前快速失败：schema 或 SQLite 不可用时就给出清晰错误，而不是打开空窗口。
+    let catalog = crate::schema::SchemaCatalog::load(&config.proto_dir, &config.tables_proto)?;
+    let _ = crate::storage::ConfigDb::open(&config.db_path)?;
+    drop(catalog);
 
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
+    let payload = std::rc::Rc::new(std::cell::RefCell::new(Some((config, initial_table))));
 
-    eframe::run_native(
-        "luban-evo",
-        options,
-        Box::new(move |cc| {
-            let app = app::LubanEvoApp::new(cc, config, initial_table).map_err(|err| {
-                let boxed: Box<dyn std::error::Error + Send + Sync> =
-                    format!("初始化可视化编辑器失败: {err:#}").into();
-                boxed
-            })?;
-            Ok(Box::new(app))
-        }),
-    )
-    .map_err(|err| anyhow::anyhow!("启动可视化编辑器失败: {err}"))
-    .context("luban-evo ui 退出异常")?;
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+
+            let Some((config, initial_table)) = payload.borrow_mut().take() else {
+                return;
+            };
+            let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("luban-evo · 多维配置表".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let task = gpui_kit::open_window(options, cx, move |window, cx| {
+                let sidebar_filter_input =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("筛选表、说明或目录…"));
+                let quick_filter_input = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("按主键 ID 或 name 筛选当前表…")
+                });
+                let search_input = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder("输入主键 ID 或名称 (name) 全局搜索…")
+                });
+                cx.new(|cx| {
+                    match LubanEvoApp::new(
+                        cx,
+                        config,
+                        initial_table,
+                        sidebar_filter_input,
+                        quick_filter_input,
+                        search_input,
+                    ) {
+                        Ok(app) => app,
+                        Err(err) => {
+                            eprintln!("luban-evo 初始化失败：{err:#}");
+                            std::process::exit(1);
+                        }
+                    }
+                })
+            });
+            task.detach_and_log_err(cx);
+            cx.activate(true);
+        });
+
     Ok(())
 }

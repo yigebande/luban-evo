@@ -2,13 +2,13 @@
 name = "luban-evo"
 version = "0.1.0"
 edition = "2024"
-description = "Protobuf-schema + SQLite-storage + Rust visual multidimensional table configuration toolchain"
+license = "MIT"
+description = "Protobuf-schema + SQLite-storage + Rust GPUI visual multidimensional table configuration toolchain"
 
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
-eframe = "0.38.1"
-egui_extras = "0.38.1"
+gpui-kit = "1"
 prost = "0.13"
 prost-build = "0.13"
 prost-reflect = "0.14"

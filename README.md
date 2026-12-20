@@ -1,9 +1,9 @@
 # luban-evo
 
-> 基于 **Protobuf 表头 + SQLite 存储 + Rust 多维配置表编辑器** 的游戏配置工具链。
+> 基于 **Protobuf 表头 + SQLite 存储 + Rust GPUI 多维配置表编辑器** 的游戏配置工具链。
 > 灵感来自 [luban](https://www.datable.cn/)，目标是把表头定义、数据存储与可视化交互彻底解耦。
 
-> **技术栈说明**：`AGENTS.md` 指定的视觉交互层目标技术栈是 **Rust GPUI**；当前 `src/ui/` 的落地实现为 **egui/eframe**，尚未迁移到 GPUI。
+> **视觉交互层**：用 **Rust GPUI** 重写（依赖 `gpui-kit 1.0`，其底层为 `gpui 0.3.0` + `gpui-component`），界面参考 [DBX](https://github.com/t8y2/dbx) 的紧凑数据库客户端风格：暗色优先、左侧库树、高密度数据网格、右侧属性抽屉。
 
 ![luban-evo 可视化多维配置表](docs/images/ui-table.webp)
 
@@ -14,12 +14,12 @@
 - **外键引用与反向引用**：引用可选目标表并加条件（例如 `Tool.item_id -> ItemTable.id` 且 `kind = Tool`），支持反查“谁引用了我”；
 - **索引搜索**：按主键 ID 或 name 跨全库搜索（`Ctrl+K`，结果只展示主键 ID 与 name），基本类型 / 枚举列支持升降序排序；
 - **导出端可见可控**：每个表头都有 `c` / `s` / `c,s` 导出端下拉框（默认 `c,s`），导出 `.bytes` 与生成前后端代码时按端裁剪；
-- **可视化表头设计**：目录树、对象/枚举库（先定义后使用）、新建表向导、可视化引用条件构造器；
+- **可视化表头设计**：目录树、对象/枚举库（先定义后使用）、新建表 / 添加字段弹窗、可视化引用条件构造器；
 - **安全编辑**：表头变更先编译校验再原子落盘；SQLite 无损同步失败或数据校验不通过时自动回滚。
 
 ## 快速开始
 
-需要 Rust stable 工具链（当前使用 edition 2024）。
+需要 Rust stable 工具链（当前使用 edition 2024）。首次编译 GPUI 依赖会花费几分钟，之后增量编译很快。
 
 ```powershell
 # 1. 校验 proto 表头
@@ -29,7 +29,7 @@ cargo run -- schema check
 cargo run -- init --reset
 cargo run -- import data/seed.json
 
-# 3. 启动可视化多维配置表编辑器（当前实现：egui/eframe）
+# 3. 启动可视化多维配置表编辑器（Rust GPUI）
 cargo run -- ui
 cargo run -- ui --table ItemTable
 
@@ -48,11 +48,11 @@ cargo run -- codegen --lang ts --out examples/frontend_ts/generated
 | :--- | :--- | :--- |
 | ![主界面](docs/images/ui-table.webp) | ![详情抽屉](docs/images/ui-inspector.webp) | ![对象/枚举库](docs/images/ui-studio.webp) |
 
-- 左侧目录：多级文件夹展开/收起、筛选、定位当前表、右键改目录与说明；
-- 中间多维表格：粘性表头、列宽拖拽、基本类型/枚举就地编辑、列排序、快速筛选、宽表水平滚动；
-- 右侧详情抽屉：引用字段智能下拉（候选项已按条件过滤）、对象/列表编辑、反向引用跳转、删除保护；
+- 左侧目录：多级文件夹展开/收起/筛选、定位当前表（折叠其它目录聚焦当前路径）、新建表；
+- 中间多维表格：粘性表头、基本类型/枚举就地编辑、列排序、快速筛选、宽表水平滚动；
+- 右侧详情抽屉：引用字段智能选择器（候选项已按条件过滤）、枚举/列表编辑、反向引用跳转、删除保护；
 - 对象/枚举库：自定义值对象与枚举先定义后复用，并显示哪些配置表在使用；
-- 新建表 / 添加字段：基本类型直接选，枚举/对象/引用复用已定义类型；引用条件可视化构造（`=`、`!=`、`>`、`>=`、`<`、`<=`、`IN`、`NOT IN`，多条件 AND + 实时匹配行数预览）。
+- 新建表 / 添加字段：新建表默认带自增主键 `id`，其余表头字段在「添加字段」中设置；基本类型直接选，枚举/对象/引用复用已定义类型；引用条件可视化构造（`=`、`!=`、`>`、`>=`、`<`、`<=`、`IN`、`NOT IN`，多条件 AND）。
 
 完整操作说明、设计约定与已知边界见 **[docs/ui-guide.md](docs/ui-guide.md)**。
 
@@ -66,7 +66,7 @@ src/storage.rs   SQLite 建表/外键/索引、排序、全局搜索、反查
 src/exporter.rs  全库校验 + 动态 Protobuf .bytes 导出（可按导出端裁剪）
 src/codegen.rs   Rust / TypeScript 强类型结构体与加载器生成
 src/proto_writer.rs  可视化编辑器使用的 ProtoWorkspace（表头结构化编辑与原子落盘）
-src/ui/          Rust 可视化编辑器（当前 egui/eframe 实现；目标技术栈 Rust GPUI）：多维表格、对象/枚举库、引用条件构造器等
+src/ui/          Rust GPUI 可视化编辑器：app / views / dialog / overlays / field_form / filter_builder / table_view 等模块
 docs/            设计文档、快速上手与 UI 使用指南
 memory/          每轮开发沉淀的架构决策、踩坑与待办
 examples/        Rust (prost) 与 TypeScript (protobufjs) 消费示例
@@ -106,6 +106,10 @@ cargo test
 
 ## 已知边界
 
-- 可视化编辑器的表头编辑是增量式的：暂不支持字段/表/对象/枚举改名或删除（值对象仅支持追加字段）；
+- 可视化编辑器的表头编辑是增量式的：暂不支持字段/表/值对象/枚举类型的改名或删除（枚举项可增改，值对象仅支持追加字段）；
 - UI 暂未提供 Undo/Redo 栈（保存失败有完整的自动回滚）；
 - 桌面原生 GUI（Windows / macOS / Linux），暂无 Web 版。
+
+## License
+
+[MIT](LICENSE) © 2026 Yigebande

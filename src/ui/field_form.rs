@@ -1,15 +1,11 @@
-//! 可复用的表头字段编辑器：新建表、为已有表加列、定义可复用值对象时共享同一套表单与校验。
-
-use eframe::egui::{self, RichText, Ui};
+//! 表头字段草稿模型（与具体 UI 框架无关）：新建表、添加字段、定义值对象共用。
 
 use crate::proto_writer::{EditableField, EditableFieldType};
 use crate::schema::{
     ExportTarget, FieldKind, FieldSchema, ListItemKind, ScalarType, SchemaCatalog,
 };
-use crate::storage::ConfigDb;
 
-use super::filter_builder::{FilterDraft, render_filter_builder};
-use super::theme::Palette;
+use super::filter_builder::FilterDraft;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldTypeChoice {
@@ -65,7 +61,6 @@ impl FieldTypeChoice {
 /// 字段草稿：在真正写入 proto 前允许用户反复调整（不会污染真实表头）。
 #[derive(Debug, Clone)]
 pub struct FieldDraft {
-    /// 0 表示尚未分配；由调用方在新增时设置为下一个空闲 tag。
     pub number: u32,
     pub name: String,
     pub type_choice: FieldTypeChoice,
@@ -280,7 +275,9 @@ impl FieldDraft {
             FieldTypeChoice::ListScalar => EditableFieldType::ListScalar(draft.scalar),
             FieldTypeChoice::ListEnum => {
                 if draft.enum_type.is_empty() {
-                    return Err("尚未选择枚举。请先在「对象/枚举库」定义枚举。".into());
+                    return Err(
+                        "尚未选择枚举。请先在「对象/枚举库」定义枚举，再回到这里选择。".into(),
+                    );
                 }
                 EditableFieldType::ListEnum(draft.enum_type.clone())
             }
@@ -347,340 +344,6 @@ impl FieldDraft {
     }
 }
 
-/// 渲染字段编辑器表单。`source_table` 用于在“为已有表添加字段”时排除自我引用。
-/// 返回 false 仅表示没有发生变化（调用方可忽略）。
-#[allow(clippy::too_many_arguments)]
-pub fn render_field_draft(
-    ui: &mut Ui,
-    palette: &Palette,
-    catalog: &SchemaCatalog,
-    db: &ConfigDb,
-    draft: &mut FieldDraft,
-    id_salt: &str,
-    allow_pk: bool,
-    source_table: Option<&str>,
-) -> bool {
-    draft.normalize(catalog);
-    let mut changed = false;
-
-    ui.horizontal_wrapped(|ui| {
-        ui.label(
-            RichText::new("字段名")
-                .color(palette.text_secondary)
-                .size(12.5),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut draft.name)
-                    .desired_width(150.0)
-                    .hint_text("如 quality"),
-            )
-            .changed()
-        {
-            draft.error = None;
-            changed = true;
-        }
-        ui.label(
-            RichText::new("类型")
-                .color(palette.text_secondary)
-                .size(12.5),
-        );
-        egui::ComboBox::from_id_salt(format!("{id_salt}_type_choice"))
-            .width(142.0)
-            .selected_text(draft.type_choice.label())
-            .show_ui(ui, |ui| {
-                let choices: &[FieldTypeChoice] = if allow_pk {
-                    &FieldTypeChoice::TABLE_CHOICES
-                } else {
-                    &FieldTypeChoice::OBJECT_CHOICES
-                };
-                for choice in choices {
-                    if ui
-                        .selectable_value(&mut draft.type_choice, *choice, choice.label())
-                        .changed()
-                    {
-                        draft.error = None;
-                        changed = true;
-                    }
-                }
-            });
-        ui.label(
-            RichText::new("导出端")
-                .color(palette.text_secondary)
-                .size(12.5),
-        );
-        egui::ComboBox::from_id_salt(format!("{id_salt}_export"))
-            .width(112.0)
-            .selected_text(RichText::new(draft.export.display_label()).size(12.0))
-            .show_ui(ui, |ui| {
-                for target in ExportTarget::ALL {
-                    ui.selectable_value(&mut draft.export, target, target.display_label())
-                        .on_hover_text("c = 前端 / s = 后端 / c,s = 前后端同步导出（默认）");
-                }
-            });
-    });
-
-    // 类型切换后自动兜底到第一个可用选项，保证下拉框永远显示真实有效的值。
-    draft.normalize(catalog);
-
-    match draft.type_choice {
-        FieldTypeChoice::Scalar | FieldTypeChoice::ListScalar => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("基本类型")
-                        .color(palette.text_secondary)
-                        .size(12.5),
-                );
-                egui::ComboBox::from_id_salt(format!("{id_salt}_scalar"))
-                    .width(120.0)
-                    .selected_text(draft.scalar.display_name())
-                    .show_ui(ui, |ui| {
-                        for st in ScalarType::ALL {
-                            ui.selectable_value(&mut draft.scalar, st, st.display_name());
-                        }
-                    });
-                if matches!(draft.type_choice, FieldTypeChoice::ListScalar) {
-                    ui.label(
-                        RichText::new("repeated 标量列表")
-                            .color(palette.text_muted)
-                            .size(11.5),
-                    );
-                }
-            });
-        }
-        FieldTypeChoice::Enum | FieldTypeChoice::ListEnum => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("复用枚举")
-                        .color(palette.text_secondary)
-                        .size(12.5),
-                );
-                if catalog.enums.is_empty() {
-                    ui.label(
-                        RichText::new("尚无枚举。请先到左侧「对象/枚举库」定义枚举，再回来选择。")
-                            .color(palette.warn)
-                            .size(12.0),
-                    );
-                } else {
-                    egui::ComboBox::from_id_salt(format!("{id_salt}_enum"))
-                        .width(220.0)
-                        .selected_text(if draft.enum_type.is_empty() {
-                            "（请选择）".to_string()
-                        } else {
-                            draft.enum_type.clone()
-                        })
-                        .show_ui(ui, |ui| {
-                            for en in &catalog.enums {
-                                let label = if en.owner_message.is_some() {
-                                    format!(
-                                        "{}  · 嵌套于 {}",
-                                        en.proto_type_name,
-                                        en.owner_message.as_deref().unwrap_or("")
-                                    )
-                                } else {
-                                    en.proto_type_name.clone()
-                                };
-                                ui.selectable_value(
-                                    &mut draft.enum_type,
-                                    en.proto_type_name.clone(),
-                                    label,
-                                );
-                            }
-                        });
-                    if let Some(en) = catalog
-                        .enums
-                        .iter()
-                        .find(|e| e.proto_type_name == draft.enum_type)
-                    {
-                        let preview: Vec<String> = en
-                            .variants
-                            .iter()
-                            .take(6)
-                            .map(|(n, v)| format!("{n}={v}"))
-                            .collect();
-                        ui.label(
-                            RichText::new(preview.join("  "))
-                                .monospace()
-                                .size(11.0)
-                                .color(palette.text_muted),
-                        );
-                    }
-                }
-            });
-        }
-        FieldTypeChoice::Ref | FieldTypeChoice::ListRef => {
-            let targets: Vec<String> = catalog
-                .tables
-                .iter()
-                .filter(|t| Some(t.name.as_str()) != source_table)
-                .map(|t| t.name.clone())
-                .collect();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("引用目标表")
-                        .color(palette.text_secondary)
-                        .size(12.5),
-                );
-                if targets.is_empty() {
-                    ui.label(
-                        RichText::new("没有可引用的其他配置表")
-                            .color(palette.warn)
-                            .size(12.0),
-                    );
-                } else {
-                    if !targets.contains(&draft.ref_table) {
-                        draft.ref_table = targets[0].clone();
-                        draft.filter = FilterDraft::default();
-                        draft.normalize(catalog);
-                    }
-                    let mut changed_target = false;
-                    egui::ComboBox::from_id_salt(format!("{id_salt}_ref_table"))
-                        .width(180.0)
-                        .selected_text(&draft.ref_table)
-                        .show_ui(ui, |ui| {
-                            for target in &targets {
-                                if ui
-                                    .selectable_value(&mut draft.ref_table, target.clone(), target)
-                                    .changed()
-                                {
-                                    changed_target = true;
-                                }
-                            }
-                        });
-                    if changed_target {
-                        draft.filter = FilterDraft::default();
-                        draft.normalize(catalog);
-                        changed = true;
-                    }
-                    if let Some(target) = catalog.find_table(&draft.ref_table) {
-                        draft.ref_field = target.primary_key_field.clone();
-                        draft.ref_scalar = target.primary_key_type;
-                        ui.label(
-                            RichText::new(format!(
-                                "→ {}.{}  ({})",
-                                target.name,
-                                target.primary_key_field,
-                                target.primary_key_type.display_name()
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(palette.accent_text),
-                        );
-                    }
-                }
-            });
-            if let Some(target) = catalog.find_table(&draft.ref_table) {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("引用条件（下拉候选项只保留满足条件的行）")
-                        .color(palette.text_secondary)
-                        .size(12.0),
-                );
-                render_filter_builder(
-                    ui,
-                    palette,
-                    catalog,
-                    db,
-                    &target.name,
-                    &mut draft.filter,
-                    &format!("{id_salt}_ref_filter"),
-                );
-            }
-        }
-        FieldTypeChoice::Object | FieldTypeChoice::ListObject => {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("复用对象")
-                        .color(palette.text_secondary)
-                        .size(12.5),
-                );
-                if catalog.value_objects.is_empty() {
-                    ui.label(
-                        RichText::new(
-                            "尚无自定义对象。请先到左侧「对象/枚举库」定义可复用的对象树。",
-                        )
-                        .color(palette.warn)
-                        .size(12.0),
-                    );
-                } else {
-                    egui::ComboBox::from_id_salt(format!("{id_salt}_object"))
-                        .width(220.0)
-                        .selected_text(if draft.object_name.is_empty() {
-                            "（请选择）".to_string()
-                        } else {
-                            draft.object_name.clone()
-                        })
-                        .show_ui(ui, |ui| {
-                            for obj in &catalog.value_objects {
-                                if ui
-                                    .selectable_value(
-                                        &mut draft.object_name,
-                                        obj.name.clone(),
-                                        format!("{}  · {} 个字段", obj.name, obj.fields.len()),
-                                    )
-                                    .changed()
-                                {
-                                    draft.error = None;
-                                    changed = true;
-                                }
-                            }
-                        });
-                }
-            });
-        }
-    }
-
-    ui.horizontal_wrapped(|ui| {
-        if ui.checkbox(&mut draft.index, "创建索引").changed() {
-            changed = true;
-        }
-        if allow_pk {
-            let can_pk = matches!(draft.type_choice, FieldTypeChoice::Scalar)
-                && draft.scalar.is_pk_capable();
-            if can_pk {
-                if ui.checkbox(&mut draft.primary_key, "主键").changed() {
-                    if !draft.primary_key {
-                        draft.auto_increment = false;
-                    }
-                    changed = true;
-                }
-            }
-            let can_auto = draft.primary_key
-                && can_pk
-                && matches!(draft.type_choice, FieldTypeChoice::Scalar)
-                && draft.scalar.is_integer();
-            if can_auto {
-                ui.checkbox(&mut draft.auto_increment, "整数自增")
-                    .on_hover_text("仅整数主键可用；删除后不复用旧 ID（SQLite AUTOINCREMENT）");
-            } else {
-                draft.auto_increment = false;
-            }
-        }
-        ui.label(
-            RichText::new("说明")
-                .color(palette.text_secondary)
-                .size(12.5),
-        );
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut draft.desc)
-                    .desired_width((ui.available_width() - 4.0).max(140.0))
-                    .hint_text("给策划看的字段含义 / 单位 / 默认值说明"),
-            )
-            .changed()
-        {
-            changed = true;
-        }
-    });
-
-    if let Some(err) = &draft.error {
-        ui.colored_label(palette.danger, RichText::new(err).size(12.0));
-    }
-
-    draft.normalize(catalog);
-    changed
-}
-
 /// 把 `EditableField` 的类型描述为一行人类可读文本（用于字段清单 / 对象树预览）。
 pub fn describe_editable_type(ft: &EditableFieldType) -> String {
     match ft {
@@ -739,10 +402,10 @@ pub fn describe_schema_type(kind: &FieldKind) -> String {
                 r.target_table,
                 r.target_field
             );
-            if let Some(raw) = &r.raw_filter {
-                if !raw.trim().is_empty() {
-                    s.push_str(&format!("  WHERE {}", raw.trim()));
-                }
+            if let Some(raw) = r.raw_filter.as_ref()
+                && !raw.trim().is_empty()
+            {
+                s.push_str(&format!("  WHERE {}", raw.trim()));
             }
             s
         }
@@ -757,10 +420,10 @@ pub fn describe_schema_type(kind: &FieldKind) -> String {
                     r.target_table,
                     r.target_field
                 );
-                if let Some(raw) = &r.raw_filter {
-                    if !raw.trim().is_empty() {
-                        s.push_str(&format!("  WHERE {}", raw.trim()));
-                    }
+                if let Some(raw) = r.raw_filter.as_ref()
+                    && !raw.trim().is_empty()
+                {
+                    s.push_str(&format!("  WHERE {}", raw.trim()));
                 }
                 s
             }
@@ -769,7 +432,7 @@ pub fn describe_schema_type(kind: &FieldKind) -> String {
     }
 }
 
-/// 供其他 UI 模块读取字段的 RefSchema（只读），方便构造 FilterDraft。
+/// 只读读取字段的引用过滤表达式（Ref / ListRef）。
 pub fn ref_filter_raw(field: &FieldSchema) -> Option<String> {
     match &field.kind {
         FieldKind::Ref(r) => r.raw_filter.clone(),
@@ -778,5 +441,18 @@ pub fn ref_filter_raw(field: &FieldSchema) -> Option<String> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+pub fn default_scalar_json(st: ScalarType) -> serde_json::Value {
+    use serde_json::Value as JsonValue;
+    match st {
+        ScalarType::Int32 | ScalarType::Int64 | ScalarType::Uint32 | ScalarType::Uint64 => {
+            JsonValue::from(0)
+        }
+        ScalarType::Float | ScalarType::Double => JsonValue::from(0.0),
+        ScalarType::Bool => JsonValue::Bool(false),
+        ScalarType::String => JsonValue::String(String::new()),
+        ScalarType::Bytes => JsonValue::Array(Vec::new()),
     }
 }

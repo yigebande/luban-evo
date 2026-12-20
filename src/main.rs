@@ -95,7 +95,7 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
     },
-    /// 启动可视化多维配置表编辑器（当前 egui/eframe 实现；目标技术栈 Rust GPUI）
+    /// 启动可视化多维配置表编辑器（Rust GPUI；参考 DBX 的紧凑数据库客户端界面）
     Ui {
         /// 启动后直接打开的表名（默认打开表定义顺序中的第一张表）
         #[arg(long)]

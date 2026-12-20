@@ -4,4 +4,5 @@
 
 - [2026-12-20：表头 Proto 定义、SQLite 存储与 .bytes 导出最小闭环 Demo](./2026-12-20-proto-sqlite-demo.md)
 - [2026-12-20：全表独立主键约束与自增主键（auto_increment）](./2026-12-20-independent-autoincrement-pk.md)
-- [2026-12-21：可视化多维配置表编辑器（当前 egui 实现；目标技术栈 Rust GPUI）：目录树、对象/枚举库、引用条件、导出端、索引搜索](./2026-12-21-visual-table-editor.md)
+- [2026-12-21：可视化多维配置表编辑器（首版 egui 实现，已迁移至 GPUI）：目录树、对象/枚举库、引用条件、导出端、索引搜索](./2026-12-21-visual-table-editor.md)
+- [2026-12-21：视觉交互层迁移到 Rust GPUI（gpui-kit 1.0）+ MIT License；参考 DBX 重写界面](./2026-12-21-gpui-rewrite.md)

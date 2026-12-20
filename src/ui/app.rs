@@ -1,12 +1,14 @@
-//! 可视化编辑器根应用：把 Schema（proto 表头）、SQLite 表内容与对象树/枚举库编织成
-//! 一张可编辑的多维表格。所有写操作都走 “校验 → 落盘/落库 → 失败回滚” 的原子路径。
+//! GPUI 可视化配置表编辑器的根应用：状态、数据重载、写入与回滚、主界面布局。
+//! 视觉参考 DBX：高信息密度、暗色优先、克制的蓝色强调、紧凑树 + 数据网格 + 属性抽屉。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 
-use anyhow::anyhow;
-use eframe::egui::{self, Align, Frame, Key, Layout, Margin, RichText, Stroke, Ui};
+use gpui_kit::component::Sizable;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::exporter::export_all_bytes_scoped;
@@ -14,39 +16,161 @@ use crate::proto_writer::ProtoWorkspace;
 use crate::schema::{
     ExportScope, ExportTarget, FieldKind, ListItemKind, ScalarType, SchemaCatalog, TableSchema,
 };
-use crate::storage::{ConfigDb, GlobalSearchHit, LeafKind, SortDir};
+use crate::storage::{BacklinkHit, ConfigDb, GlobalSearchHit, LeafKind, SortDir};
 
 use super::EditorConfig;
-use super::dialogs::Dialogs;
-use super::inspector::{
-    InspectorAction, default_scalar_json, json_val_plain, render_row_inspector,
-};
-use super::search::{GlobalSearchState, render_global_search};
-use super::sidebar::{SidebarAction, SidebarState, render_sidebar};
-use super::studio::{StudioAction, StudioState, render_studio};
+use super::dialog::Dialog;
+use super::field_form::default_scalar_json;
+use super::overlays::{EnumPicker, ExportMenu, Overlay, RefPicker};
 use super::table_view::{
-    CellEdit, EditKind, GridColumn, SortSpec, TableAction, TableViewState, build_grid_columns,
-    get_json_path, render_table_view, row_pk_display, set_json_path,
+    GridColumn, GridKind, SortSpec, build_grid_columns, get_json_path, json_val_plain,
+    row_pk_display, set_json_path,
 };
-use super::theme::{self, Palette};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    pub bg: Hsla,
+    pub sidebar: Hsla,
+    pub panel: Hsla,
+    pub topbar: Hsla,
+    pub header: Hsla,
+    pub row_alt: Hsla,
+    pub hover: Hsla,
+    pub selected: Hsla,
+    pub border: Hsla,
+    pub border_strong: Hsla,
+    pub text: Hsla,
+    pub text2: Hsla,
+    pub muted: Hsla,
+    pub accent: Hsla,
+    pub accent_soft: Hsla,
+    pub accent_text: Hsla,
+    pub success: Hsla,
+    pub success_soft: Hsla,
+    pub warn: Hsla,
+    pub warn_soft: Hsla,
+    pub danger: Hsla,
+    pub danger_soft: Hsla,
+    pub export_c: Hsla,
+    pub export_s: Hsla,
+    pub export_both: Hsla,
+}
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        // 暗石板 —— 参考 DBX 深色主题：低对比背景层次 + 蓝色强调
+        Palette {
+            dark: true,
+            bg: c(0x0f131a),
+            sidebar: c(0x11161f),
+            panel: c(0x141a24),
+            topbar: c(0x11161f),
+            header: c(0x18202c),
+            row_alt: c(0x121822),
+            hover: c(0x1c2635),
+            selected: c(0x1c3350),
+            border: c(0x232d3d),
+            border_strong: c(0x35445b),
+            text: c(0xe6edf5),
+            text2: c(0x9fb0c4),
+            muted: c(0x6f8197),
+            accent: c(0x3b82f6),
+            accent_soft: c(0x1b2c45),
+            accent_text: c(0x7db4ff),
+            success: c(0x3fcf8e),
+            success_soft: c(0x163a2c),
+            warn: c(0xf0b455),
+            warn_soft: c(0x46351b),
+            danger: c(0xf87171),
+            danger_soft: c(0x462126),
+            export_c: c(0x67b7f7),
+            export_s: c(0xf0b455),
+            export_both: c(0x9eacc0),
+        }
+    } else {
+        Palette {
+            dark: false,
+            bg: c(0xf5f7fa),
+            sidebar: c(0xf0f3f7),
+            panel: c(0xffffff),
+            topbar: c(0xffffff),
+            header: c(0xf3f6fa),
+            row_alt: c(0xfafbfd),
+            hover: c(0xedf3fb),
+            selected: c(0xdcebff),
+            border: c(0xdde4ec),
+            border_strong: c(0xbdc9d8),
+            text: c(0x182334),
+            text2: c(0x52637a),
+            muted: c(0x7e8fa5),
+            accent: c(0x2563eb),
+            accent_soft: c(0xe4eeff),
+            accent_text: c(0x1d4ed8),
+            success: c(0x138a5b),
+            success_soft: c(0xe0f4eb),
+            warn: c(0xaa6510),
+            warn_soft: c(0xfff0d5),
+            danger: c(0xcf3d3d),
+            danger_soft: c(0xfde8e8),
+            export_c: c(0x1e6fb8),
+            export_s: c(0xa2600c),
+            export_both: c(0x566579),
+        }
+    }
+}
+
+pub fn export_colors(p: &Palette, target: ExportTarget) -> (Hsla, Hsla) {
+    match target {
+        ExportTarget::Client => (p.accent_soft, p.export_c),
+        ExportTarget::Server => (p.warn_soft, p.export_s),
+        ExportTarget::Both => (
+            if p.dark { c(0x202938) } else { c(0xe9eef6) },
+            p.export_both,
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MainView {
     Table,
     Studio,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToastKind {
-    Info,
-    Success,
-    Error,
+#[derive(Clone, PartialEq, Eq)]
+pub enum StudioSelection {
+    Object(String),
+    Enum(String),
 }
 
-pub(crate) struct Toast {
+pub struct SearchState {
+    pub open: bool,
+    pub hits: Vec<GlobalSearchHit>,
+    pub selected: usize,
+    pub confirm_requested: bool,
+}
+
+pub struct SidebarState {
+    pub expanded: HashSet<String>,
+    pub filter: String,
+    pub highlight: Option<(String, u8)>,
+}
+
+pub struct Toast {
     pub text: String,
-    pub kind: ToastKind,
-    pub expires_at: Instant,
+    pub error: bool,
+}
+
+pub struct CellEdit {
+    pub pk: String,
+    pub col_name: String,
+    pub path: Vec<String>,
+    pub scalar: ScalarType,
+    pub input: Entity<InputState>,
 }
 
 pub struct LubanEvoApp {
@@ -59,33 +183,43 @@ pub struct LubanEvoApp {
     pub(crate) view: MainView,
     pub(crate) active_table: Option<String>,
     pub(crate) sidebar: SidebarState,
-    pub(crate) table: TableViewState,
+    pub(crate) sidebar_filter_input: Entity<InputState>,
+    pub(crate) quick_filter_input: Entity<InputState>,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) search: SearchState,
+    pub(crate) rows: Vec<JsonValue>,
+    pub(crate) total_rows: usize,
     pub(crate) grid_columns: Vec<GridColumn>,
-    pub(crate) search: GlobalSearchState,
-    pub(crate) inspector_open: bool,
-    pub(crate) studio: StudioState,
-    pub(crate) dialogs: Dialogs,
+    pub(crate) display_names: BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) backlinks: Vec<BacklinkHit>,
     pub(crate) row_counts: BTreeMap<String, usize>,
+    pub(crate) sort: Option<SortSpec>,
+    pub(crate) quick_filter: String,
+    pub(crate) selected_pk: Option<String>,
+    pub(crate) inspector_open: bool,
+    pub(crate) focus_field: Option<String>,
+    pub(crate) editing: Option<CellEdit>,
+    pub(crate) studio_selected: Option<StudioSelection>,
+    pub(crate) overlay: Option<Overlay>,
+    pub(crate) dialog: Option<Dialog>,
     pub(crate) export_scope: ExportScope,
     pub(crate) toast: Option<Toast>,
+    pub(crate) _subs: Vec<Subscription>,
 }
 
 impl LubanEvoApp {
     pub fn new(
-        cc: &eframe::CreationContext<'_>,
+        cx: &mut Context<Self>,
         config: EditorConfig,
         initial_table: Option<String>,
+        sidebar_filter_input: Entity<InputState>,
+        quick_filter_input: Entity<InputState>,
+        search_input: Entity<InputState>,
     ) -> anyhow::Result<Self> {
-        theme::setup_fonts(&cc.egui_ctx);
-
         let catalog = SchemaCatalog::load(&config.proto_dir, &config.tables_proto)?;
         let mut db = ConfigDb::open(&config.db_path)?;
-        // 首次启动或 proto 新增表/列时，无损对齐 SQLite 结构（不删除已有列）。
         db.sync_schema(&catalog)?;
         let workspace = ProtoWorkspace::from_catalog(&catalog);
-
-        let palette = Palette::daylight();
-        theme::apply_theme(&cc.egui_ctx, &palette);
 
         let requested_missing = initial_table
             .as_deref()
@@ -102,73 +236,98 @@ impl LubanEvoApp {
             catalog,
             workspace,
             db,
-            dark: false,
-            palette,
+            dark: true,
+            palette: palette(true),
             view: MainView::Table,
             active_table,
-            sidebar: SidebarState::new(),
-            table: TableViewState::default(),
+            sidebar: SidebarState {
+                expanded: HashSet::new(),
+                filter: String::new(),
+                highlight: None,
+            },
+            sidebar_filter_input,
+            quick_filter_input,
+            search_input,
+            search: SearchState {
+                open: false,
+                hits: Vec::new(),
+                selected: 0,
+                confirm_requested: false,
+            },
+            rows: Vec::new(),
+            total_rows: 0,
             grid_columns: Vec::new(),
-            search: GlobalSearchState::default(),
-            inspector_open: false,
-            studio: StudioState::default(),
-            dialogs: Dialogs::default(),
+            display_names: BTreeMap::new(),
+            backlinks: Vec::new(),
             row_counts: BTreeMap::new(),
+            sort: None,
+            quick_filter: String::new(),
+            selected_pk: None,
+            inspector_open: false,
+            focus_field: None,
+            editing: None,
+            studio_selected: None,
+            overlay: None,
+            dialog: None,
             export_scope: ExportScope::All,
             toast: None,
+            _subs: Vec::new(),
         };
 
+        // 首屏默认展开全部目录（与 DBX 一样，打开就能看到库里的表）
+        app.sidebar.expanded = all_folder_paths(&app.catalog);
         app.reload_row_counts();
         if app.active_table.is_some() {
             app.reload_table();
         } else {
             app.view = MainView::Studio;
         }
-        app.sidebar.ensure_initialized(&app.catalog);
-        app.studio.ensure_valid(&app.catalog);
+        app.ensure_studio_selection();
+
+        // 订阅三个常驻输入框
+        let search_sub = cx.subscribe(&app.search_input, |this, _state, event, cx| match event {
+            InputEvent::Change => {
+                this.refresh_global_search(cx);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                this.search.confirm_requested = true;
+                cx.notify();
+            }
+            _ => {}
+        });
+        let quick_sub = cx.subscribe(&app.quick_filter_input, |this, state, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.quick_filter = state.read(cx).value().to_string();
+                this.reload_table();
+                cx.notify();
+            }
+        });
+        let sidebar_sub = cx.subscribe(&app.sidebar_filter_input, |this, state, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.sidebar.filter = state.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        app._subs.extend([search_sub, quick_sub, sidebar_sub]);
 
         if requested_missing {
             app.set_toast(
-                ToastKind::Info,
-                format!("未找到请求的表 {}，已打开默认表。", missing_name),
+                true,
+                format!("未找到请求的表 {missing_name}，已打开默认表。"),
             );
         }
-
-        // 启动时做一次只读校验提示；不阻塞进入编辑器。
-        let startup_check = app.db.validate_all(&app.catalog);
-        if let Err(err) = startup_check {
-            app.set_toast(ToastKind::Error, format!("启动校验发现数据问题：{err:#}"));
+        if let Err(err) = app.db.validate_all(&app.catalog) {
+            app.set_toast(true, format!("启动校验发现数据问题：{err:#}"));
         }
-
         Ok(app)
     }
 
-    // ---------------------------------------------------------------------
-    // 状态与数据重载
-    // ---------------------------------------------------------------------
-
-    pub(crate) fn set_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        let secs = match kind {
-            ToastKind::Error => 9,
-            ToastKind::Success => 4,
-            ToastKind::Info => 5,
-        };
+    pub(crate) fn set_toast(&mut self, error: bool, text: impl Into<String>) {
         self.toast = Some(Toast {
             text: text.into(),
-            kind,
-            expires_at: Instant::now() + Duration::from_secs(secs),
+            error,
         });
-    }
-
-    fn expire_toast(&mut self, ctx: &egui::Context) {
-        let now = Instant::now();
-        if let Some(t) = &self.toast {
-            if now >= t.expires_at {
-                self.toast = None;
-            } else {
-                ctx.request_repaint_after(t.expires_at.saturating_duration_since(now));
-            }
-        }
     }
 
     pub(crate) fn reload_row_counts(&mut self) {
@@ -182,40 +341,32 @@ impl LubanEvoApp {
         self.row_counts = counts;
     }
 
-    /// 重载当前表：排序（SQLite ORDER BY）→ 当前表快速筛选（主键 ID / name）→ 外键名字映射与反向引用。
     pub(crate) fn reload_table(&mut self) {
-        self.table.editing = None;
-
+        self.editing = None;
         let Some(name) = self.active_table.clone() else {
-            self.table.rows.clear();
-            self.table.total_rows = 0;
-            self.table.display_names.clear();
-            self.table.backlinks.clear();
+            self.rows.clear();
+            self.total_rows = 0;
+            self.display_names.clear();
+            self.backlinks.clear();
             self.grid_columns.clear();
             return;
         };
         let Some(table) = self.catalog.find_table(&name).cloned() else {
-            self.table.rows.clear();
-            self.table.total_rows = 0;
+            self.rows.clear();
+            self.total_rows = 0;
             self.grid_columns.clear();
             return;
         };
-
         let columns = build_grid_columns(&table);
-        if let Some(sort) = &self.table.sort {
-            let valid = columns
+        if let Some(sort) = &self.sort {
+            if !columns
                 .iter()
-                .any(|c| c.col_name == sort.col_name && c.sortable);
-            if !valid {
-                self.table.sort = None;
+                .any(|c| c.col_name == sort.col_name && c.sortable)
+            {
+                self.sort = None;
             }
         }
-
-        let sort_arg = self
-            .table
-            .sort
-            .as_ref()
-            .map(|s| (s.col_name.clone(), s.dir));
+        let sort_arg = self.sort.as_ref().map(|s| (s.col_name.clone(), s.dir));
         let mut rows = match self.db.query_rows_sorted(
             &self.catalog,
             &name,
@@ -224,15 +375,14 @@ impl LubanEvoApp {
         ) {
             Ok(rows) => rows,
             Err(_) => {
-                self.table.sort = None;
+                self.sort = None;
                 self.db
                     .query_rows_sorted(&self.catalog, &name, None, None)
                     .unwrap_or_default()
             }
         };
         let total_rows = rows.len();
-
-        let quick = self.table.quick_filter.trim().to_lowercase();
+        let quick = self.quick_filter.trim().to_lowercase();
         if !quick.is_empty() {
             rows.retain(|row| {
                 let pk_text = row_pk_display(&table, row).to_lowercase();
@@ -244,10 +394,9 @@ impl LubanEvoApp {
                 pk_text.contains(&quick) || name_match
             });
         }
-        self.table.rows = rows;
-        self.table.total_rows = total_rows;
+        self.rows = rows;
+        self.total_rows = total_rows;
 
-        // 外键显示名称映射：每张有 name 或作为引用目标的表都缓存 pk -> 名称。
         let mut display_names = BTreeMap::new();
         for t in &self.catalog.tables {
             let referenced = self
@@ -261,19 +410,15 @@ impl LubanEvoApp {
                 }
             }
         }
-        self.table.display_names = display_names;
+        self.display_names = display_names;
 
-        if let Some(sel) = self.table.selected_pk.clone() {
-            let still_visible = self
-                .table
-                .rows
-                .iter()
-                .any(|r| row_pk_display(&table, r) == sel);
+        if let Some(sel) = self.selected_pk.clone() {
+            let still_visible = self.rows.iter().any(|r| row_pk_display(&table, r) == sel);
             if !still_visible {
-                self.table.selected_pk = None;
-                self.table.focus_field = None;
+                self.selected_pk = None;
+                self.focus_field = None;
                 self.inspector_open = false;
-                self.table.backlinks.clear();
+                self.backlinks.clear();
             }
         }
         self.refresh_backlinks();
@@ -282,16 +427,437 @@ impl LubanEvoApp {
     }
 
     pub(crate) fn refresh_backlinks(&mut self) {
-        self.table.backlinks.clear();
-        if let (Some(name), Some(pk)) = (self.active_table.clone(), self.table.selected_pk.clone())
-            && let Ok(hits) = self.db.find_backlinks(&self.catalog, &name, &pk)
-        {
-            self.table.backlinks = hits;
+        self.backlinks.clear();
+        if let (Some(name), Some(pk)) = (self.active_table.clone(), self.selected_pk.clone()) {
+            if let Ok(hits) = self.db.find_backlinks(&self.catalog, &name, &pk) {
+                self.backlinks = hits;
+            }
         }
     }
 
-    /// 保存候选工作区：先做 staging 编译 → 写入 proto →（可选）SQLite 同步与全库校验。
-    /// 任一步失败时恢复真实的 .proto 文件与 SQLite 备份，保证界面状态与磁盘一致。
+    pub(crate) fn active_table_schema(&self) -> Option<TableSchema> {
+        self.active_table
+            .as_ref()
+            .and_then(|n| self.catalog.find_table(n))
+            .cloned()
+    }
+
+    pub(crate) fn refresh_global_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_input.read(cx).value().to_string();
+        if q.trim().is_empty() {
+            self.search.hits.clear();
+            self.search.selected = 0;
+            return;
+        }
+        match self.db.global_search(&self.catalog, &q, 40) {
+            Ok(hits) => self.search.hits = hits,
+            Err(err) => {
+                self.search.hits.clear();
+                self.set_toast(true, format!("搜索失败：{err:#}"));
+            }
+        }
+        self.search.selected = 0;
+    }
+
+    pub(crate) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.open = true;
+        self.search.hits.clear();
+        self.search.selected = 0;
+        self.search_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.search_input
+            .update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
+        self.search.open = false;
+        self.search.hits.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn choose_search_hit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.confirm_requested = false;
+        if let Some(hit) = self.search.hits.get(self.search.selected).cloned() {
+            self.search.open = false;
+            self.jump_to_row(&hit.table_name, &hit.pk_display, window, cx);
+        }
+    }
+
+    pub(crate) fn jump_to_row(
+        &mut self,
+        table_name: &str,
+        pk_display: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog.find_table(table_name).is_none() {
+            self.set_toast(true, format!("找不到目标表 {table_name}"));
+            return;
+        }
+        self.view = MainView::Table;
+        self.active_table = Some(table_name.to_string());
+        self.sort = None;
+        self.quick_filter.clear();
+        self.quick_filter_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.selected_pk = Some(pk_display.to_string());
+        self.focus_field = None;
+        self.inspector_open = true;
+        self.search.open = false;
+        self.locate_sidebar_table(table_name);
+        self.reload_table();
+        if self.selected_pk.is_none() {
+            self.set_toast(
+                true,
+                format!("在 {table_name} 中未找到主键为 {pk_display} 的行"),
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn locate_sidebar_table(&mut self, table_name: &str) {
+        if let Some(tbl) = self.catalog.find_table(table_name) {
+            // 只保留当前表的祖先目录展开：在长列表中天然把当前文件“定位”出来
+            self.sidebar.expanded.clear();
+            let mut cur = String::new();
+            for seg in tbl.folder_segments() {
+                if !cur.is_empty() {
+                    cur.push('/');
+                }
+                cur.push_str(seg);
+                self.sidebar.expanded.insert(cur.clone());
+            }
+            if !tbl.folder.is_empty() {
+                self.sidebar.expanded.insert(tbl.folder.clone());
+            }
+            self.sidebar.highlight = Some((table_name.to_string(), 1));
+        }
+    }
+
+    pub(crate) fn activate_table(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.catalog.find_table(name).is_none() {
+            return;
+        }
+        self.view = MainView::Table;
+        self.active_table = Some(name.to_string());
+        self.sort = None;
+        self.quick_filter.clear();
+        self.quick_filter_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.selected_pk = None;
+        self.focus_field = None;
+        self.editing = None;
+        self.inspector_open = false;
+        self.overlay = None;
+        self.reload_table();
+        cx.notify();
+    }
+
+    pub(crate) fn select_row(
+        &mut self,
+        pk: String,
+        focus_field: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_pk.as_deref() != Some(pk.as_str()) {
+            self.editing = None;
+            self.backlinks.clear();
+        }
+        self.selected_pk = Some(pk);
+        self.focus_field = focus_field;
+        self.inspector_open = true;
+        self.refresh_backlinks();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sort(&mut self, col_name: &str, cx: &mut Context<Self>) {
+        let Some(col) = self
+            .grid_columns
+            .iter()
+            .find(|c| c.col_name == col_name && c.sortable)
+        else {
+            return;
+        };
+        let col_name = col.col_name.clone();
+        let next = match &self.sort {
+            Some(s) if s.col_name == col_name => match s.dir {
+                SortDir::Asc => Some(SortSpec {
+                    col_name,
+                    dir: SortDir::Desc,
+                }),
+                SortDir::Desc => None,
+            },
+            _ => Some(SortSpec {
+                col_name,
+                dir: SortDir::Asc,
+            }),
+        };
+        self.sort = next;
+        self.editing = None;
+        self.reload_table();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_cell_value(
+        &mut self,
+        pk: &str,
+        path: &[String],
+        value: JsonValue,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(name) = self.active_table.clone() else {
+            return false;
+        };
+        let Some(table) = self.catalog.find_table(&name).cloned() else {
+            return false;
+        };
+        let Some(mut row) = self
+            .rows
+            .iter()
+            .find(|r| row_pk_display(&table, r) == pk)
+            .cloned()
+        else {
+            return false;
+        };
+        if !set_json_path(&mut row, path, value) {
+            self.set_toast(true, "无法定位要修改的字段路径。");
+            return false;
+        }
+        match self.db.upsert_row(&self.catalog, &name, &row) {
+            Ok(_) => {
+                self.editing = None;
+                self.reload_table();
+                self.selected_pk = Some(pk.to_string());
+                self.refresh_backlinks();
+                self.set_toast(false, format!("已写入 {} 并通过全库校验。", path.join(".")));
+                cx.notify();
+                true
+            }
+            Err(err) => {
+                self.set_toast(true, format!("写入失败：{err:#}"));
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn start_cell_edit(
+        &mut self,
+        pk: &str,
+        col_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(table) = self.active_table_schema() else {
+            return;
+        };
+        let Some(col) = self
+            .grid_columns
+            .iter()
+            .find(|c| c.col_name == col_name)
+            .cloned()
+        else {
+            return;
+        };
+        if col.primary_key {
+            return;
+        }
+        let Some(row) = self
+            .rows
+            .iter()
+            .find(|r| row_pk_display(&table, r) == pk)
+            .cloned()
+        else {
+            return;
+        };
+        let value = get_json_path(&row, &col.path)
+            .cloned()
+            .unwrap_or(JsonValue::Null);
+        let Some(GridKind::Leaf(LeafKind::Scalar(st))) = Some(&col.kind) else {
+            return;
+        };
+        if *st == ScalarType::Bytes {
+            self.set_toast(true, "bytes 字段暂不支持在表格内编辑。");
+            return;
+        }
+        if *st == ScalarType::Bool {
+            let next = !value.as_bool().unwrap_or(false);
+            self.commit_cell_value(pk, &col.path, JsonValue::Bool(next), cx);
+            return;
+        }
+        let buffer = json_val_plain(&value);
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(buffer));
+        let sub = cx.subscribe(&input, |this, state, event, cx| match event {
+            InputEvent::PressEnter { .. } => {
+                this.commit_inline_edit(cx);
+            }
+            InputEvent::Blur => {
+                this.commit_inline_edit(cx);
+            }
+            _ => {
+                let _ = state;
+            }
+        });
+        self._subs.push(sub);
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.editing = Some(CellEdit {
+            pk: pk.to_string(),
+            col_name: col.col_name.clone(),
+            path: col.path.clone(),
+            scalar: *st,
+            input,
+        });
+        self.selected_pk = Some(pk.to_string());
+        self.focus_field = None;
+        self.refresh_backlinks();
+        cx.notify();
+    }
+
+    pub(crate) fn commit_inline_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.editing.as_ref() else {
+            return;
+        };
+        let raw = edit.input.read(cx).value().to_string();
+        let Some(value) = super::table_view::parse_scalar_str(edit.scalar, &raw) else {
+            self.set_toast(
+                true,
+                format!("无法解析为 {}：{}", edit.scalar.display_name(), raw.trim()),
+            );
+            return;
+        };
+        let pk = edit.pk.clone();
+        let path = edit.path.clone();
+        self.commit_cell_value(&pk, &path, value, cx);
+    }
+
+    pub(crate) fn open_enum_picker(
+        &mut self,
+        pk: &str,
+        col: &GridColumn,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(table) = self.active_table_schema() else {
+            return;
+        };
+        let Some(GridKind::Leaf(LeafKind::Enum(en))) = Some(&col.kind) else {
+            return;
+        };
+        let row = self.rows.iter().find(|r| row_pk_display(&table, r) == pk);
+        let current = row
+            .and_then(|r| get_json_path(r, &col.path))
+            .map(json_val_plain)
+            .unwrap_or_default();
+        self.overlay = Some(Overlay::Enum(EnumPicker {
+            table_name: table.name.clone(),
+            pk: pk.to_string(),
+            path: col.path.clone(),
+            field_label: col.label.clone(),
+            variants: en.variants.clone(),
+            current,
+        }));
+        self.selected_pk = Some(pk.to_string());
+        self.refresh_backlinks();
+        cx.notify();
+    }
+
+    pub(crate) fn open_ref_picker(
+        &mut self,
+        pk: &str,
+        path: &[String],
+        field_label: &str,
+        target_table: &str,
+        target_field: &str,
+        filter: &crate::schema::RefSchema,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(table) = self.active_table_schema() else {
+            return;
+        };
+        let row = self.rows.iter().find(|r| row_pk_display(&table, r) == pk);
+        let current = row
+            .and_then(|r| get_json_path(r, path))
+            .map(json_val_plain)
+            .unwrap_or_default();
+        let candidates = self
+            .db
+            .query_ref_candidates(&self.catalog, filter)
+            .unwrap_or_default();
+        self.overlay = Some(Overlay::Ref(RefPicker {
+            table_name: table.name.clone(),
+            pk: pk.to_string(),
+            path: path.to_vec(),
+            field_label: field_label.to_string(),
+            target_table: target_table.to_string(),
+            target_field: target_field.to_string(),
+            filter_text: filter.raw_filter.clone(),
+            candidates,
+            current,
+        }));
+        let _ = window;
+        self.selected_pk = Some(pk.to_string());
+        self.refresh_backlinks();
+        cx.notify();
+    }
+
+    pub(crate) fn open_export_menu(
+        &mut self,
+        table_name: &str,
+        path: Vec<String>,
+        label: String,
+        current: ExportTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = Some(Overlay::Export(ExportMenu {
+            table_name: table_name.to_string(),
+            path,
+            label,
+            current,
+        }));
+        cx.notify();
+    }
+
+    pub(crate) fn set_field_export(
+        &mut self,
+        table_name: &str,
+        path: &[String],
+        export: ExportTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let mut ws = self.workspace.clone();
+        if let Err(err) = ws.update_field_export_by_path(table_name, path, export) {
+            self.set_toast(true, format!("修改导出端失败：{err:#}"));
+            self.overlay = None;
+            cx.notify();
+            return;
+        }
+        match self.persist_workspace(ws, false) {
+            Ok(()) => {
+                self.overlay = None;
+                self.set_toast(
+                    false,
+                    format!(
+                        "已将 {} 的导出端设为 {}（已写回 proto）。",
+                        path.join("."),
+                        export.as_str()
+                    ),
+                );
+            }
+            Err(err) => {
+                self.overlay = None;
+                self.set_toast(true, format!("保存失败：{err:#}"));
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn persist_workspace(
         &mut self,
         candidate: ProtoWorkspace,
@@ -334,10 +900,10 @@ impl LubanEvoApp {
                     let _ = std::fs::write(&tables_path, bytes);
                 }
                 if let Some(bytes) = &old_db_bytes {
-                    // 先释放旧连接，写回备份后再重新打开。
-                    let placeholder = ConfigDb::open_in_memory()?;
-                    let old_conn = std::mem::replace(&mut self.db, placeholder);
-                    drop(old_conn);
+                    if let Ok(placeholder) = ConfigDb::open_in_memory() {
+                        let old_conn = std::mem::replace(&mut self.db, placeholder);
+                        drop(old_conn);
+                    }
                     let _ = std::fs::write(&self.config.db_path, bytes);
                     if let Ok(db) = ConfigDb::open(&self.config.db_path) {
                         self.db = db;
@@ -359,494 +925,49 @@ impl LubanEvoApp {
             .is_some_and(|n| self.catalog.find_table(n).is_none());
         if active_missing || self.active_table.is_none() {
             self.active_table = self.catalog.tables.first().map(|t| t.name.clone());
-            self.table.selected_pk = None;
+            self.selected_pk = None;
             self.inspector_open = false;
         }
-        self.studio.ensure_valid(&self.catalog);
-        self.sidebar.ensure_initialized(&self.catalog);
+        self.ensure_studio_selection();
+        if let Some(table_name) = self.active_table.clone() {
+            self.sidebar.expanded = all_folder_paths(&self.catalog);
+            let _ = table_name;
+        }
         self.reload_table();
+        self.overlay = None;
     }
 
-    /// 切换到一张表（重置筛选、排序、选中与详情状态）。
-    pub(crate) fn activate_table(&mut self, name: &str) {
-        if self.catalog.find_table(name).is_none() {
-            return;
-        }
-        self.view = MainView::Table;
-        self.active_table = Some(name.to_string());
-        self.table.sort = None;
-        self.table.quick_filter.clear();
-        self.table.selected_pk = None;
-        self.table.editing = None;
-        self.table.focus_field = None;
-        self.table.scroll_to_pk = None;
-        self.inspector_open = false;
-        self.reload_table();
-    }
-
-    // ---------------------------------------------------------------------
-    // eframe 根 UI
-    // ---------------------------------------------------------------------
-
-    fn render_top_bar(&mut self, ui: &mut Ui) {
-        let palette = self.palette;
-        let mut validate_clicked = false;
-        let mut export_clicked = false;
-        let mut search_clicked = false;
-        let mut theme_clicked = false;
-
-        let breadcrumb = match self.view {
-            MainView::Studio => "对象 / 枚举库".to_string(),
-            MainView::Table => match self
-                .active_table
-                .as_deref()
-                .and_then(|n| self.catalog.find_table(n))
-            {
-                Some(t) => {
-                    let mut parts: Vec<String> =
-                        t.folder_segments().iter().map(|s| s.to_string()).collect();
-                    parts.push(t.name.clone());
-                    parts.join("  /  ")
-                }
-                None => "配置表".to_string(),
-            },
+    pub(crate) fn ensure_studio_selection(&mut self) {
+        let valid = match &self.studio_selected {
+            Some(StudioSelection::Object(name)) => {
+                self.catalog.value_objects.iter().any(|o| o.name == *name)
+            }
+            Some(StudioSelection::Enum(proto_name)) => self
+                .catalog
+                .enums
+                .iter()
+                .any(|e| e.proto_type_name == *proto_name),
+            None => false,
         };
-
-        egui::Panel::top("luban_topbar")
-            .frame(
-                Frame::new()
-                    .fill(palette.bg_topbar)
-                    .inner_margin(Margin::symmetric(16, 8)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("luban-evo")
-                            .strong()
-                            .size(16.5)
-                            .color(palette.accent_text),
-                    );
-                    ui.label(RichText::new("/").color(palette.text_muted).size(12.0));
-                    ui.label(
-                        RichText::new(breadcrumb)
-                            .size(12.5)
-                            .color(palette.text_secondary),
-                    );
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let theme_label = if self.dark {
-                            "☀ 亮色"
-                        } else {
-                            "☾ 暗色"
-                        };
-                        if ui
-                            .button(RichText::new(theme_label).size(12.0))
-                            .on_hover_text("切换暖纸白 / 暗石板主题")
-                            .clicked()
-                        {
-                            theme_clicked = true;
-                        }
-                        if ui
-                            .button(RichText::new("校验").size(12.0))
-                            .on_hover_text("全库校验：外键 / 引用条件 / 枚举 / 空引用")
-                            .clicked()
-                        {
-                            validate_clicked = true;
-                        }
-                        if ui
-                            .button(RichText::new("导出 .bytes").size(12.0))
-                            .on_hover_text("按当前导出端范围生成 Protobuf 二进制文件到 build/bytes")
-                            .clicked()
-                        {
-                            export_clicked = true;
-                        }
-                        egui::ComboBox::from_id_salt("luban_export_scope")
-                            .width(108.0)
-                            .selected_text(RichText::new(scope_short(self.export_scope)).size(12.0))
-                            .show_ui(ui, |ui| {
-                                for scope in
-                                    [ExportScope::All, ExportScope::Client, ExportScope::Server]
-                                {
-                                    ui.selectable_value(
-                                        &mut self.export_scope,
-                                        scope,
-                                        scope_long(scope),
-                                    );
-                                }
-                            })
-                            .response
-                            .on_hover_text(
-                                "导出范围：全部字段 / 前端 c / 后端 s（与表头导出端下拉联动）",
-                            );
-                        let search_btn = egui::Button::new(
-                            RichText::new("全局搜索  Ctrl K")
-                                .size(12.0)
-                                .color(palette.text_secondary),
-                        )
-                        .fill(palette.bg_canvas)
-                        .stroke(Stroke::new(1.0, palette.border_hairline));
-                        if ui
-                            .add(search_btn)
-                            .on_hover_text(
-                                "按主键 ID 或 name 跨全表索引搜索；结果只展示主键 ID 与 name",
-                            )
-                            .clicked()
-                        {
-                            search_clicked = true;
-                        }
-                    });
-                });
-            });
-
-        if search_clicked {
-            self.search.open_palette();
-        }
-        if validate_clicked {
-            self.validate_db();
-        }
-        if export_clicked {
-            self.export_bytes();
-        }
-        if theme_clicked {
-            self.dark = !self.dark;
-            self.palette = if self.dark {
-                Palette::midnight()
-            } else {
-                Palette::daylight()
-            };
-            theme::apply_theme(ui.ctx(), &self.palette);
-        }
-    }
-
-    fn render_status_bar(&mut self, ui: &mut Ui) {
-        let palette = self.palette;
-        egui::Panel::bottom("luban_statusbar")
-            .frame(
-                Frame::new()
-                    .fill(palette.bg_topbar)
-                    .inner_margin(Margin::symmetric(16, 5)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if let Some(t) = &self.toast {
-                        let color = match t.kind {
-                            ToastKind::Success => palette.success,
-                            ToastKind::Error => palette.danger,
-                            ToastKind::Info => palette.text_secondary,
-                        };
-                        ui.label(RichText::new(&t.text).size(11.5).color(color));
-                    } else {
-                        ui.label(
-                            RichText::new(format!(
-                                "就绪 · SQLite {}",
-                                self.config.db_path.display()
-                            ))
-                            .size(11.0)
-                            .color(palette.text_muted),
-                        );
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Ctrl+K 全局搜索 · 双击基本类型/枚举格就地编辑 · 表头下拉修改导出端",
-                            )
-                            .size(10.5)
-                            .color(palette.text_muted),
-                        );
-                    });
-                });
-            });
-    }
-
-    fn render_inspector_panel(&mut self, ui: &mut Ui) {
-        if self.view != MainView::Table || !self.inspector_open {
-            return;
-        }
-        let Some(name) = self.active_table.clone() else {
-            return;
-        };
-        let Some(pk) = self.table.selected_pk.clone() else {
-            return;
-        };
-        let Some(table) = self.catalog.find_table(&name).cloned() else {
-            return;
-        };
-        let Some(row) = self
-            .table
-            .rows
-            .iter()
-            .find(|r| row_pk_display(&table, r) == pk)
-            .cloned()
-        else {
-            self.inspector_open = false;
-            return;
-        };
-
-        let palette = self.palette;
-        let mut action: Option<InspectorAction> = None;
-        {
-            let catalog = &self.catalog;
-            let db = &self.db;
-            let display_names = &self.table.display_names;
-            let backlinks = &self.table.backlinks;
-            let focus_field = self.table.focus_field.as_deref();
-            egui::Panel::right("luban_inspector")
-                .default_size(382.0)
-                .min_size(330.0)
-                .max_size(620.0)
-                .resizable(true)
-                .frame(
-                    Frame::new()
-                        .fill(palette.bg_canvas)
-                        .inner_margin(Margin::symmetric(12, 10)),
-                )
-                .show(ui, |ui| {
-                    action = render_row_inspector(
-                        ui,
-                        &palette,
-                        catalog,
-                        db,
-                        &table,
-                        &row,
-                        display_names,
-                        backlinks,
-                        focus_field,
-                    );
+        if !valid {
+            self.studio_selected = self
+                .catalog
+                .value_objects
+                .first()
+                .map(|o| StudioSelection::Object(o.name.clone()))
+                .or_else(|| {
+                    self.catalog
+                        .enums
+                        .first()
+                        .map(|e| StudioSelection::Enum(e.proto_type_name.clone()))
                 });
         }
-        if let Some(action) = action {
-            self.handle_inspector_action(action);
-        }
     }
 
     // ---------------------------------------------------------------------
-    // 动作处理：表视图 / 详情 / 侧边栏 / 工作室 / 全局搜索
+    // 行 / 默认值 / 校验 / 导出
     // ---------------------------------------------------------------------
 
-    fn handle_table_actions(&mut self, actions: Vec<TableAction>) {
-        for action in actions {
-            match action {
-                TableAction::SelectRow {
-                    pk_display,
-                    focus_field,
-                } => {
-                    self.select_row(pk_display, focus_field);
-                }
-                TableAction::StartEdit {
-                    pk_display,
-                    col_name,
-                } => self.start_cell_edit(&pk_display, &col_name),
-                TableAction::CommitCell {
-                    pk_display,
-                    path,
-                    value,
-                } => self.commit_cell_edit(&pk_display, &path, value),
-                TableAction::CancelCellEdit => {
-                    self.table.editing = None;
-                }
-                TableAction::ToggleSort { col_name } => self.toggle_sort(&col_name),
-                TableAction::QuickFilterChanged => {
-                    self.table.editing = None;
-                    self.reload_table();
-                }
-                TableAction::AddRow => self.add_row(),
-                TableAction::OpenAddField => {
-                    if let Some(name) = self.active_table.clone() {
-                        self.open_add_field_dialog(&name);
-                    }
-                }
-                TableAction::EditTableMeta => {
-                    if let Some(name) = self.active_table.clone() {
-                        self.open_table_meta_dialog(&name);
-                    }
-                }
-                TableAction::EditField { path } => {
-                    if path.len() == 1
-                        && let Some(name) = self.active_table.clone()
-                    {
-                        self.open_edit_field_dialog(&name, &path[0]);
-                    }
-                }
-                TableAction::SetExport { path, export } => self.set_field_export(&path, export),
-            }
-        }
-    }
-
-    fn handle_sidebar_action(&mut self, action: SidebarAction) {
-        match action {
-            SidebarAction::SelectTable(name) => self.activate_table(&name),
-            SidebarAction::OpenNewTable => self.open_new_table_dialog(),
-            SidebarAction::OpenObjectStudio => {
-                self.view = MainView::Studio;
-                self.studio.ensure_valid(&self.catalog);
-            }
-            SidebarAction::EditTableMeta(name) => self.open_table_meta_dialog(&name),
-        }
-    }
-
-    fn handle_studio_action(&mut self, action: StudioAction) {
-        match action {
-            StudioAction::Select(sel) => self.studio.selected = Some(sel),
-            StudioAction::NewEnum => self.open_new_enum_dialog(),
-            StudioAction::NewObject => self.open_new_object_dialog(),
-            StudioAction::EditEnum(proto_name) => self.open_edit_enum_dialog(&proto_name),
-            StudioAction::AddObjectField(name) => self.open_add_object_field_dialog(&name),
-            StudioAction::OpenTable(name) => self.activate_table(&name),
-        }
-    }
-
-    fn handle_search_hit(&mut self, hit: GlobalSearchHit) {
-        self.jump_to_row(&hit.table_name, &hit.pk_display);
-    }
-
-    fn select_row(&mut self, pk_display: String, focus_field: Option<String>) {
-        if self.table.selected_pk.as_deref() != Some(pk_display.as_str()) {
-            self.table.editing = None;
-            self.table.backlinks.clear();
-        }
-        self.table.selected_pk = Some(pk_display);
-        self.table.focus_field = focus_field;
-        self.inspector_open = true;
-        self.refresh_backlinks();
-    }
-
-    fn start_cell_edit(&mut self, pk_display: &str, col_name: &str) {
-        let Some(name) = self.active_table.clone() else {
-            return;
-        };
-        let Some(table) = self.catalog.find_table(&name).cloned() else {
-            return;
-        };
-        let Some(row) = self
-            .table
-            .rows
-            .iter()
-            .find(|r| row_pk_display(&table, r) == pk_display)
-            .cloned()
-        else {
-            return;
-        };
-        let Some(col) = self.grid_columns.iter().find(|c| c.col_name == col_name) else {
-            return;
-        };
-        if col.primary_key {
-            return;
-        }
-        let kind = match &col.kind {
-            super::table_view::GridKind::Leaf(LeafKind::Scalar(st)) if *st != ScalarType::Bytes => {
-                EditKind::Scalar(*st)
-            }
-            super::table_view::GridKind::Leaf(LeafKind::Enum(en)) => EditKind::Enum(en.clone()),
-            _ => return,
-        };
-        let value = get_json_path(&row, &col.path)
-            .cloned()
-            .unwrap_or(JsonValue::Null);
-        let buffer = match &kind {
-            EditKind::Enum(_) => value.as_str().unwrap_or("").to_string(),
-            EditKind::Scalar(_) => json_val_plain(&value),
-        };
-        self.table.editing = Some(CellEdit {
-            pk_display: pk_display.to_string(),
-            col_name: col_name.to_string(),
-            path: col.path.clone(),
-            kind,
-            buffer,
-            error: None,
-            needs_focus: true,
-        });
-        self.table.selected_pk = Some(pk_display.to_string());
-        self.table.focus_field = None;
-        self.refresh_backlinks();
-    }
-
-    fn commit_cell_edit(&mut self, pk_display: &str, path: &[String], value: JsonValue) {
-        let Some(name) = self.active_table.clone() else {
-            return;
-        };
-        let Some(table) = self.catalog.find_table(&name).cloned() else {
-            return;
-        };
-        let Some(mut row) = self
-            .table
-            .rows
-            .iter()
-            .find(|r| row_pk_display(&table, r) == pk_display)
-            .cloned()
-        else {
-            self.table.editing = None;
-            return;
-        };
-        if !set_json_path(&mut row, path, value) {
-            self.set_toast(ToastKind::Error, "无法定位要修改的字段路径。");
-            return;
-        }
-        match self.db.upsert_row(&self.catalog, &name, &row) {
-            Ok(_) => {
-                self.table.editing = None;
-                self.reload_table();
-                self.table.selected_pk = Some(pk_display.to_string());
-                self.refresh_backlinks();
-                self.set_toast(
-                    ToastKind::Success,
-                    format!("已写入 {} 并通过全库校验。", path.join(".")),
-                );
-            }
-            Err(err) => {
-                if let Some(edit) = self.table.editing.as_mut() {
-                    edit.error = Some(format!("写入失败：{err:#}"));
-                    edit.needs_focus = true;
-                }
-                self.set_toast(ToastKind::Error, format!("写入失败：{err:#}"));
-            }
-        }
-    }
-
-    fn toggle_sort(&mut self, col_name: &str) {
-        let Some(col) = self
-            .grid_columns
-            .iter()
-            .find(|c| c.col_name == col_name && c.sortable)
-        else {
-            return;
-        };
-        let col_name = col.col_name.clone();
-        let next = match &self.table.sort {
-            Some(s) if s.col_name == col_name => match s.dir {
-                SortDir::Asc => Some(SortSpec {
-                    col_name,
-                    dir: SortDir::Desc,
-                }),
-                SortDir::Desc => None,
-            },
-            _ => Some(SortSpec {
-                col_name,
-                dir: SortDir::Asc,
-            }),
-        };
-        self.table.sort = next;
-        self.table.editing = None;
-        self.reload_table();
-    }
-
-    fn add_row(&mut self) {
-        let Some(name) = self.active_table.clone() else {
-            return;
-        };
-        let Some(table) = self.catalog.find_table(&name).cloned() else {
-            return;
-        };
-        if table.primary_key_auto_increment {
-            match self.insert_default_row(&table, None) {
-                Ok(pk) => self.set_toast(ToastKind::Success, format!("已新增行 #{pk}（自增主键）")),
-                Err(err) => self.set_toast(ToastKind::Error, format!("新增行失败：{err:#}")),
-            }
-        } else {
-            self.open_new_row_dialog(&name);
-        }
-    }
-
-    /// 按表头为一行填充默认值；引用字段自动取第一个满足过滤条件的候选（没有则明确报错）。
     pub(crate) fn build_default_row(
         &self,
         table: &TableSchema,
@@ -876,7 +997,7 @@ impl LubanEvoApp {
         Ok(JsonValue::Object(map))
     }
 
-    fn default_json_for_field(
+    pub(crate) fn default_json_for_field(
         &self,
         field_label: &str,
         kind: &FieldKind,
@@ -898,7 +1019,7 @@ impl LubanEvoApp {
                     .next()
                     .map(|c| c.pk_json)
                     .ok_or_else(|| {
-                        anyhow!(
+                        anyhow::anyhow!(
                             "字段 `{field_label}` 是必填引用（→ {}.{}），但目标表没有满足过滤条件的候选行；请先创建目标表数据。",
                             r.target_table,
                             r.target_field
@@ -922,153 +1043,65 @@ impl LubanEvoApp {
         }
     }
 
-    /// 插入一行默认值（自增主键传 None；非自增主键传 Some(pk)）。成功后选中并滚动到新行。
     pub(crate) fn insert_default_row(
         &mut self,
         table: &TableSchema,
         pk_override: Option<JsonValue>,
+        cx: &mut Context<Self>,
     ) -> anyhow::Result<String> {
         let row = self.build_default_row(table, pk_override)?;
         let pk_json = self.db.upsert_row(&self.catalog, &table.name, &row)?;
         let pk_display = json_val_plain(&pk_json);
-        self.table.quick_filter.clear();
+        self.quick_filter.clear();
         self.reload_table();
-        self.table.selected_pk = Some(pk_display.clone());
-        self.table.focus_field = None;
-        self.table.scroll_to_pk = Some(pk_display.clone());
+        self.selected_pk = Some(pk_display.clone());
+        self.focus_field = None;
         self.inspector_open = true;
         self.refresh_backlinks();
+        cx.notify();
         Ok(pk_display)
     }
 
-    fn jump_to_row(&mut self, table_name: &str, pk_display: &str) {
-        if self.catalog.find_table(table_name).is_none() {
-            self.set_toast(ToastKind::Error, format!("找不到目标表 {table_name}"));
-            return;
-        }
-        self.view = MainView::Table;
-        self.active_table = Some(table_name.to_string());
-        self.table.sort = None;
-        self.table.quick_filter.clear();
-        self.table.editing = None;
-        self.table.selected_pk = Some(pk_display.to_string());
-        self.table.focus_field = None;
-        self.table.scroll_to_pk = Some(pk_display.to_string());
-        self.inspector_open = true;
-        self.sidebar.locate_table(&self.catalog, table_name);
-        self.reload_table();
-        if self.table.selected_pk.is_none() {
-            self.set_toast(
-                ToastKind::Error,
-                format!("在 {} 中未找到主键为 {pk_display} 的行", table_name),
-            );
-        }
-        if let Some(name) = self.active_table.clone()
-            && let Some(table) = self.catalog.find_table(&name).cloned()
-            && let Some(row) = self
-                .table
-                .rows
-                .iter()
-                .find(|r| row_pk_display(&table, r) == pk_display)
-        {
-            let _ = row; // 选中与滚动已由 reload_table / scroll_to_pk 完成
-        }
-    }
-
-    fn handle_inspector_action(&mut self, action: InspectorAction) {
-        let Some(name) = self.active_table.clone() else {
+    pub(crate) fn add_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.active_table_schema() else {
             return;
         };
-        match action {
-            InspectorAction::CommitRow(row) => {
-                match self.db.upsert_row(&self.catalog, &name, &row) {
-                    Ok(_) => {
-                        self.reload_table();
-                        self.refresh_backlinks();
-                        self.set_toast(ToastKind::Success, "已保存行修改并同步校验。");
-                    }
-                    Err(err) => {
-                        self.set_toast(ToastKind::Error, format!("保存失败：{err:#}"));
-                    }
-                }
+        if table.primary_key_auto_increment {
+            match self.insert_default_row(&table, None, cx) {
+                Ok(pk) => self.set_toast(false, format!("已新增行 #{pk}（自增主键）")),
+                Err(err) => self.set_toast(true, format!("新增行失败：{err:#}")),
             }
-            InspectorAction::JumpToRow {
-                table_name,
-                pk_display,
-            } => self.jump_to_row(&table_name, &pk_display),
-            InspectorAction::DeleteRow(pk) => match self.db.delete_row(&self.catalog, &name, &pk) {
-                Ok(n) => {
-                    self.table.selected_pk = None;
-                    self.table.focus_field = None;
-                    self.inspector_open = false;
-                    self.reload_table();
-                    self.set_toast(
-                        ToastKind::Success,
-                        format!("已从 {name} 删除 {n} 行（主键 {pk}）。"),
-                    );
-                }
-                Err(err) => {
-                    self.set_toast(ToastKind::Error, format!("删除失败：{err:#}"));
-                }
-            },
-            InspectorAction::Close => {
-                self.inspector_open = false;
-                self.table.focus_field = None;
-            }
+            cx.notify();
+        } else {
+            super::dialog::open_new_row_dialog(self, &table.name, window, cx);
         }
     }
 
-    fn set_field_export(&mut self, path: &[String], export: ExportTarget) {
-        let Some(name) = self.active_table.clone() else {
-            return;
-        };
-        let mut ws = self.workspace.clone();
-        if let Err(err) = ws.update_field_export_by_path(&name, path, export) {
-            self.set_toast(ToastKind::Error, format!("修改导出端失败：{err:#}"));
-            return;
-        }
-        match self.persist_workspace(ws, false) {
-            Ok(()) => self.set_toast(
-                ToastKind::Success,
-                format!(
-                    "已将 {} 的导出端设为 {}（已写回 proto）。",
-                    path.join("."),
-                    export.as_str()
-                ),
-            ),
-            Err(err) => self.set_toast(ToastKind::Error, format!("保存失败：{err:#}")),
-        }
-    }
-
-    fn validate_db(&mut self) {
+    pub(crate) fn validate_db(&mut self, cx: &mut Context<Self>) {
         match self.db.validate_all(&self.catalog) {
-            Ok(report) => {
+            Ok(_) => {
                 let rows: usize = self.row_counts.values().sum();
-                let extra = if report.is_empty() {
-                    String::new()
-                } else {
-                    format!("（{} 条提示）", report.len())
-                };
                 self.set_toast(
-                    ToastKind::Success,
+                    false,
                     format!(
-                        "全库校验通过 · {} 张表 · {} 行数据{extra}",
+                        "全库校验通过 · {} 张表 · {} 行数据",
                         self.catalog.tables.len(),
                         rows
                     ),
                 );
             }
-            Err(err) => self.set_toast(ToastKind::Error, format!("校验失败：{err:#}")),
+            Err(err) => self.set_toast(true, format!("校验失败：{err:#}")),
         }
+        cx.notify();
     }
 
-    fn export_bytes(&mut self) {
+    pub(crate) fn export_bytes(&mut self, cx: &mut Context<Self>) {
         let out_dir = PathBuf::from("build/bytes");
         match export_all_bytes_scoped(&self.db, &self.catalog, &out_dir, self.export_scope) {
             Ok(manifest) => {
                 let bytes: usize = manifest.tables.iter().map(|t| t.byte_size).sum();
                 self.set_toast(
-                    ToastKind::Success,
+                    false,
                     format!(
                         "已导出 {} 张表（范围 {}，{} 字节）→ {}",
                         manifest.tables.len(),
@@ -1078,168 +1111,91 @@ impl LubanEvoApp {
                     ),
                 );
             }
-            Err(err) => self.set_toast(ToastKind::Error, format!("导出失败：{err:#}")),
+            Err(err) => self.set_toast(true, format!("导出失败：{err:#}")),
         }
+        cx.notify();
     }
-}
 
-impl eframe::App for LubanEvoApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-
-        // 纯键盘全局搜索入口
-        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::K)) {
-            self.search.open_palette();
-        }
-        self.expire_toast(&ctx);
-
-        self.render_top_bar(ui);
-        self.render_status_bar(ui);
-
-        let palette = self.palette;
-
-        // 左侧：目录 + 当前文件定位
-        let mut sidebar_action: Option<SidebarAction> = None;
-        {
-            let catalog = &self.catalog;
-            let row_counts = &self.row_counts;
-            let active = if self.view == MainView::Table {
-                self.active_table.as_deref()
+    pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        self.palette = palette(self.dark);
+        gpui_kit::component::Theme::change(
+            if self.dark {
+                gpui_kit::component::ThemeMode::Dark
             } else {
-                None
-            };
-            let studio_active = self.view == MainView::Studio;
-            let sidebar_state = &mut self.sidebar;
-            egui::Panel::left("luban_sidebar")
-                .default_size(264.0)
-                .min_size(228.0)
-                .max_size(380.0)
-                .resizable(true)
-                .frame(
-                    Frame::new()
-                        .fill(palette.bg_sidebar)
-                        .inner_margin(Margin::symmetric(12, 10)),
-                )
-                .show(ui, |ui| {
-                    sidebar_action = render_sidebar(
-                        ui,
-                        &palette,
-                        catalog,
-                        row_counts,
-                        active,
-                        studio_active,
-                        sidebar_state,
-                    );
-                });
-        }
-        if let Some(action) = sidebar_action {
-            self.handle_sidebar_action(action);
-        }
+                gpui_kit::component::ThemeMode::Light
+            },
+            None,
+            cx,
+        );
+        cx.notify();
+    }
 
-        // 右侧：选中行的详情抽屉（含复杂字段编辑与反向引用）
-        self.render_inspector_panel(ui);
+    // ---------------------------------------------------------------------
+    // 全局键盘快捷键
+    // ---------------------------------------------------------------------
 
-        // 中央：多维表格 或 对象/枚举库
-        let mut table_actions: Vec<TableAction> = Vec::new();
-        let mut studio_action: Option<StudioAction> = None;
-        {
-            let catalog = &self.catalog;
-            let table_state = &mut self.table;
-            let grid_columns = &self.grid_columns;
-            let studio_state = &mut self.studio;
-            let view = self.view;
-            let active_table = self.active_table.clone();
-            egui::CentralPanel::default()
-                .frame(
-                    Frame::new()
-                        .fill(palette.bg_canvas)
-                        .inner_margin(Margin::symmetric(16, 12)),
-                )
-                .show(ui, |ui| match view {
-                    MainView::Table => {
-                        if let Some(name) = active_table
-                            && let Some(table) = catalog.find_table(&name).cloned()
-                        {
-                            render_table_view(
-                                ui,
-                                &palette,
-                                catalog,
-                                &table,
-                                grid_columns,
-                                table_state,
-                                &mut table_actions,
-                            );
-                        } else {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(80.0);
-                                ui.label(
-                                    RichText::new("还没有配置表")
-                                        .strong()
-                                        .size(18.0)
-                                        .color(palette.text_primary),
-                                );
-                                ui.label(
-                                    RichText::new("点击左侧「+ 新建表」开始设计第一张表。")
-                                        .color(palette.text_muted)
-                                        .size(12.5),
-                                );
-                            });
-                        }
-                    }
-                    MainView::Studio => {
-                        studio_action = render_studio(ui, &palette, catalog, studio_state);
-                    }
-                });
+    pub(crate) fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.to_lowercase();
+        let mods = event.keystroke.modifiers;
+        if (mods.control || mods.platform) && key == "k" {
+            self.open_search(window, cx);
+            return;
         }
-        if !table_actions.is_empty() {
-            self.handle_table_actions(table_actions);
+        if key == "escape" {
+            if self.overlay.is_some() {
+                self.overlay = None;
+                cx.notify();
+            } else if self.dialog.is_some() {
+                self.dialog = None;
+                cx.notify();
+            } else if self.search.open {
+                self.close_search(cx);
+            } else if self.editing.is_some() {
+                self.editing = None;
+                cx.notify();
+            }
+            return;
         }
-        if let Some(action) = studio_action {
-            self.handle_studio_action(action);
-        }
-
-        // Ctrl+K 全局搜索（模态框覆盖在面板上方）
-        if self.search.open {
-            let palette = self.palette;
-            let chosen =
-                render_global_search(&ctx, &palette, &self.catalog, &self.db, &mut self.search);
-            if let Some(hit) = chosen {
-                self.handle_search_hit(hit);
+        if self.search.open && !self.search.hits.is_empty() {
+            if key == "down" {
+                self.search.selected = (self.search.selected + 1).min(self.search.hits.len() - 1);
+                cx.notify();
+            } else if key == "up" {
+                self.search.selected = self.search.selected.saturating_sub(1);
+                cx.notify();
             }
         }
-
-        // 所有编辑表头 / 新建表 / 枚举编辑器等弹窗
-        self.render_dialogs(&ctx);
     }
 }
 
-// -------------------------------------------------------------------------
-// 作用域与表头辅助函数
-// -------------------------------------------------------------------------
-
-fn scope_short(scope: ExportScope) -> &'static str {
-    match scope {
-        ExportScope::All => "导出：全部",
-        ExportScope::Client => "导出：前端 c",
-        ExportScope::Server => "导出：后端 s",
+pub fn all_folder_paths(catalog: &SchemaCatalog) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for t in &catalog.tables {
+        let mut cur = String::new();
+        for seg in t.folder_segments() {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            set.insert(cur.clone());
+        }
     }
+    set
 }
 
-fn scope_long(scope: ExportScope) -> &'static str {
-    match scope {
-        ExportScope::All => "全部字段（不裁剪）",
-        ExportScope::Client => "前端 c（仅导出 include 前端的字段）",
-        ExportScope::Server => "后端 s（仅导出 include 后端的字段）",
-    }
-}
-
-fn table_mentions_target(fields: &[crate::schema::FieldSchema], target: &str) -> bool {
+pub fn table_mentions_target(fields: &[crate::schema::FieldSchema], target: &str) -> bool {
     fields
         .iter()
         .any(|f| field_mentions_target(&f.kind, target))
 }
 
-fn field_mentions_target(kind: &FieldKind, target: &str) -> bool {
+pub fn field_mentions_target(kind: &FieldKind, target: &str) -> bool {
     match kind {
         FieldKind::Ref(r) => r.target_table == target,
         FieldKind::Object(obj) => table_mentions_target(&obj.fields, target),
@@ -1249,5 +1205,649 @@ fn field_mentions_target(kind: &FieldKind, target: &str) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+pub(crate) fn table_folder_label(t: &TableSchema) -> String {
+    if t.folder.is_empty() {
+        "未分组".to_string()
+    } else {
+        t.folder.clone()
+    }
+}
+
+// -------------------------------------------------------------------------
+// GPUI 渲染
+// -------------------------------------------------------------------------
+
+impl Render for LubanEvoApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.search.confirm_requested) {
+            self.choose_search_hit(window, cx);
+        }
+        if let Some((_, frames)) = &mut self.sidebar.highlight {
+            if *frames > 0 {
+                *frames = frames.saturating_sub(1);
+                window.request_animation_frame();
+            } else {
+                self.sidebar.highlight = None;
+            }
+        }
+        let p = self.palette;
+        let topbar = self.render_topbar(cx);
+        let sidebar = self.render_sidebar(cx);
+        let main = self.render_main(window, cx);
+        let status = self.render_statusbar();
+        let inspector = if self.view == MainView::Table && self.inspector_open {
+            Some(self.render_inspector(window, cx))
+        } else {
+            None
+        };
+        let overlays = self.render_overlays(window, cx);
+        let dialog = self.render_dialog(window, cx);
+
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.bg)
+            .text_color(p.text)
+            .font_family("Microsoft YaHei UI")
+            .text_size(px(13.))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key_down(event, window, cx);
+            }))
+            .child(topbar)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(sidebar)
+                    .child(main)
+                    .when_some(inspector, |el, inspector| el.child(inspector)),
+            )
+            .child(status)
+            .children(overlays)
+            .when_some(dialog, |el, dialog| el.child(dialog))
+    }
+}
+
+impl LubanEvoApp {
+    fn render_topbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let breadcrumb = match self.view {
+            MainView::Studio => "对象 / 枚举库".to_string(),
+            MainView::Table => match self.active_table_schema() {
+                Some(t) => {
+                    let mut parts: Vec<String> =
+                        t.folder_segments().iter().map(|s| s.to_string()).collect();
+                    parts.push(t.name.clone());
+                    parts.join("  /  ")
+                }
+                None => "配置表".to_string(),
+            },
+        };
+        let scope = self.export_scope;
+
+        let mut right = div().flex().flex_row().items_center().gap_2().flex_none();
+        right = right.child(
+            Button::new("top-search")
+                .outline()
+                .small()
+                .label("⌕ 搜索主键 / 名称   Ctrl K")
+                .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
+        );
+        right = right.child(div().w(px(1.)).h(px(18.)).bg(p.border));
+        for (label, s) in [
+            ("全部", ExportScope::All),
+            ("前端 c", ExportScope::Client),
+            ("后端 s", ExportScope::Server),
+        ] {
+            let selected = scope == s;
+            let mut b = Button::new(SharedString::from(format!("scope-{label}")))
+                .small()
+                .label(label);
+            b = if selected { b.primary() } else { b.ghost() };
+            right = right.child(b.on_click(cx.listener(move |this, _, _, cx| {
+                this.export_scope = s;
+                cx.notify();
+            })));
+        }
+        right = right.child(
+            Button::new("top-validate")
+                .ghost()
+                .small()
+                .label("✓ 校验")
+                .on_click(cx.listener(|this, _, _, cx| this.validate_db(cx))),
+        );
+        right = right.child(
+            Button::new("top-export")
+                .outline()
+                .small()
+                .label("⇩ 导出 .bytes")
+                .on_click(cx.listener(|this, _, _, cx| this.export_bytes(cx))),
+        );
+        right = right.child(
+            Button::new("top-theme")
+                .ghost()
+                .small()
+                .label(if self.dark {
+                    "☀ 亮色"
+                } else {
+                    "☾ 暗色"
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx))),
+        );
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .w_full()
+            .h(px(44.))
+            .px_3()
+            .bg(p.topbar)
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(24.))
+                            .h(px(24.))
+                            .rounded(px(6.))
+                            .bg(p.accent)
+                            .text_color(rgb(0xffffff))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .child("LE"),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.))
+                            .child("luban-evo"),
+                    )
+                    .child(div().w(px(1.)).h(px(16.)).bg(p.border))
+                    .child(
+                        div()
+                            .text_color(p.text2)
+                            .text_size(px(12.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(breadcrumb),
+                    ),
+            )
+            .child(right)
+            .into_any_element()
+    }
+
+    fn render_statusbar(&mut self) -> AnyElement {
+        let p = self.palette;
+        let (text, color, dot) = match &self.toast {
+            Some(t) if t.error => (t.text.clone(), p.danger, p.danger),
+            Some(t) => (t.text.clone(), p.text2, p.success),
+            None => (
+                format!("就绪 · SQLite {}", self.config.db_path.display()),
+                p.muted,
+                p.success,
+            ),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(26.))
+            .px_3()
+            .bg(p.topbar)
+            .border_t_1()
+            .border_color(p.border)
+            .text_size(px(11.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(dot))
+                    .child(div().text_color(color).child(text)),
+            )
+            .child(
+                div()
+                    .text_color(p.muted)
+                    .child("双击基本类型 / 枚举格编辑 · 单击行查看详情 · 表头导出端可点击修改"),
+            )
+            .into_any_element()
+    }
+
+    fn render_sidebar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette;
+        let filter = self.sidebar.filter.trim().to_lowercase();
+        let active = self.active_table.clone();
+        let view = self.view;
+        let expanded = self.sidebar.expanded.clone();
+        let highlight = self.sidebar.highlight.clone();
+        let row_counts = self.row_counts.clone();
+        let catalog = self.catalog.clone();
+
+        let mut tree = FolderNode::default();
+        for tbl in &catalog.tables {
+            if !filter.is_empty() {
+                let hit = tbl.name.to_lowercase().contains(&filter)
+                    || tbl.desc.to_lowercase().contains(&filter)
+                    || tbl.folder.to_lowercase().contains(&filter);
+                if !hit {
+                    continue;
+                }
+            }
+            tree.insert(&tbl.folder_segments(), tbl.name.clone());
+        }
+        let force_expand = !filter.is_empty();
+
+        let mut list = div()
+            .id("sidebar-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_0()
+            .pt_1();
+        list = list.child(self.render_folder_tree(
+            cx,
+            0,
+            "",
+            &tree,
+            &expanded,
+            force_expand,
+            active.as_deref(),
+            view == MainView::Studio,
+            &row_counts,
+            highlight.as_ref(),
+        ));
+
+        let obj_count = catalog.value_objects.len();
+        let enum_count = catalog.enums.len();
+        let studio_active = view == MainView::Studio;
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(252.))
+            .flex_none()
+            .h_full()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.muted)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("数据库  DATABASE"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.))
+                                    .text_color(p.success)
+                                    .child(div().w(px(5.)).h(px(5.)).rounded(px(3.)).bg(p.success))
+                                    .child("已连接"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_2()
+                            .rounded(px(7.))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded(px(6.))
+                                    .bg(p.accent_soft)
+                                    .text_color(p.accent_text)
+                                    .child("▣"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(12.5))
+                                            .child("config.db"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(p.muted)
+                                            .text_size(px(10.5))
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child("SQLite · luban-evo local"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Input::new(&self.sidebar_filter_input)
+                            .small()
+                            .cleanable(true)
+                            .w_full(),
+                    )
+                    .child(
+                        Button::new("sidebar-new-table")
+                            .outline()
+                            .small()
+                            .label("＋ 新建表")
+                            .w_full()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                super::dialog::open_new_table_dialog(this, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("配置表  ·  {} 张", catalog.tables.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("sidebar-expand")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .label("展开")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sidebar.filter.clear();
+                                                this.sidebar.expanded =
+                                                    all_folder_paths(&this.catalog);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-collapse")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .label("收起")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sidebar.expanded.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-locate")
+                                            .ghost()
+                                            .small()
+                                            .compact()
+                                            .label("◎ 定位")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(active) = this.active_table.clone() {
+                                                    this.locate_sidebar_table(&active);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.)).w_full().bg(p.border))
+            .child(list)
+            .child(
+                div().border_t_1().border_color(p.border).p_2().child(
+                    div()
+                        .id("open-studio")
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_2()
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .when(studio_active, |el| el.bg(p.accent_soft))
+                        .hover(|s| s.bg(p.hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view = MainView::Studio;
+                            this.ensure_studio_selection();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_color(p.accent_text)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("◇ 对象 / 枚举库"),
+                        )
+                        .child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(px(10.5))
+                                .child(format!("{obj_count} 对象 · {enum_count} 枚举")),
+                        ),
+                ),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_folder_tree(
+        &mut self,
+        cx: &mut Context<Self>,
+        depth: usize,
+        prefix: &str,
+        node: &FolderNode,
+        expanded: &HashSet<String>,
+        force_expand: bool,
+        active_table: Option<&str>,
+        studio_active: bool,
+        row_counts: &BTreeMap<String, usize>,
+        highlight: Option<&(String, u8)>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let mut col = div().flex().flex_col().gap_0().w_full();
+        for (folder_name, child) in &node.children {
+            let full_path = if prefix.is_empty() {
+                folder_name.clone()
+            } else {
+                format!("{prefix}/{folder_name}")
+            };
+            let is_expanded = force_expand || expanded.contains(&full_path);
+            let count = child.total_tables();
+            let path_for_click = full_path.clone();
+            let arrow = if is_expanded { "▾" } else { "▸" };
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("folder-{full_path}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .h(px(25.))
+                    .pl(px(10. + depth as f32 * 14.))
+                    .pr_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(div().text_color(p.muted).text_size(px(10.)).child(arrow))
+                    .child(
+                        div()
+                            .text_color(p.text2)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(folder_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .ml_auto()
+                            .text_color(p.muted)
+                            .text_size(px(10.))
+                            .child(count.to_string()),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.sidebar.expanded.contains(&path_for_click) {
+                            this.sidebar.expanded.remove(&path_for_click);
+                        } else {
+                            this.sidebar.expanded.insert(path_for_click.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+            if is_expanded {
+                col = col.child(self.render_folder_tree(
+                    cx,
+                    depth + 1,
+                    &full_path,
+                    child,
+                    expanded,
+                    force_expand,
+                    active_table,
+                    studio_active,
+                    row_counts,
+                    highlight,
+                ));
+            }
+        }
+        for table_name in &node.tables {
+            let is_active = !studio_active && active_table == Some(table_name.as_str());
+            let is_pulsing = highlight.is_some_and(|(n, _)| n == table_name);
+            let count = row_counts.get(table_name).copied().unwrap_or(0);
+            let desc = self
+                .catalog
+                .find_table(table_name)
+                .map(|t| t.desc.clone())
+                .unwrap_or_default();
+            let name_for_click = table_name.clone();
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("table-{table_name}")))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(27.))
+                    .pl(px(22. + depth as f32 * 14.))
+                    .pr_2()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(is_active, |el| el.bg(p.selected))
+                    .when(is_pulsing, |el| {
+                        el.bg(p.accent_soft).border_l_1().border_color(p.accent)
+                    })
+                    .hover(|s| s.bg(if is_active { p.selected } else { p.hover }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_table(&name_for_click, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if is_active { p.accent_text } else { p.muted })
+                            .child("▤"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(12.))
+                            .text_color(if is_active { p.accent_text } else { p.text })
+                            .font_weight(if is_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(table_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .text_size(px(10.))
+                            .font_family("Consolas")
+                            .child(count.to_string()),
+                    ),
+            );
+            let _ = &desc;
+        }
+        col.into_any_element()
+    }
+}
+
+#[derive(Default)]
+pub struct FolderNode {
+    pub children: BTreeMap<String, FolderNode>,
+    pub tables: Vec<String>,
+}
+
+impl FolderNode {
+    pub fn insert(&mut self, segments: &[&str], table_name: String) {
+        if let Some((first, rest)) = segments.split_first() {
+            self.children
+                .entry((*first).to_string())
+                .or_default()
+                .insert(rest, table_name);
+        } else {
+            self.tables.push(table_name);
+        }
+    }
+
+    pub fn total_tables(&self) -> usize {
+        self.tables.len()
+            + self
+                .children
+                .values()
+                .map(FolderNode::total_tables)
+                .sum::<usize>()
     }
 }

@@ -9,7 +9,7 @@
 | **表头定义层（Schema）** | `protobuf/*.proto` | 声明表结构、字段类型、枚举、主键、索引、外键引用；同时直接作为前后端的结构体定义唯一真源（SSOT） | 消除表头合并单元格与前后端结构体重复维护；天然 Git Diff 友好 |
 | **内容存储层（Storage）** | `SQLite`（及可追踪的 JSON 种子） | 存储配置表行内容、维护 B-Tree 索引与外键约束、支持 SQL 条件检索与反查 | 解决“无索引搜索困难”与“无外键导致霰弹枪式修改” |
 | **运行时交付层（Export）** | 标准 Protobuf `*.bytes` | 校验通过后按表导出紧凑二进制文件，前后端直接用各自语言的 Protobuf 库加载 | 跨语言零粘合代码、体积小、反序列化快 |
-| **视觉交互层（UI）** | 目标技术栈 Rust GPUI；当前实现为 Rust + egui/eframe（`src/ui/`） | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill）：目录树、多维表格、对象/枚举库、引用条件构造器 | 彻底摆脱 Excel 视觉与数据耦合；编辑前即校验，失败自动回滚 |
+| **视觉交互层（UI）** | **Rust GPUI**（`gpui-kit 1.0` / `gpui 0.3.0` / `gpui-component`，`src/ui/`）；界面参考 DBX 的紧凑数据库客户端 | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill）：目录树、多维表格、对象/枚举库、引用条件构造器 | 彻底摆脱 Excel 视觉与数据耦合；编辑前即校验，失败自动回滚 |
 
 ---
 
@@ -99,33 +99,31 @@ flowchart LR
 
 ---
 
-## 6. 可视化编辑器（当前 egui/eframe 实现）
+## 6. 可视化编辑器（Rust GPUI 实现，参考 DBX 风格）
 
 入口：`luban-evo ui [--table <TableName>]`；启动参数 `--proto-dir / --tables-proto / --db` 与 CLI 其他命令一致。
 详细操作见 [ui-guide.md](ui-guide.md)。
 
-> 技术栈说明：`AGENTS.md` 指定的视觉交互层目标技术栈是 **Rust GPUI**；当前已落地代码使用 **egui/eframe**，尚未迁移到 GPUI。
+视觉技术栈：**Rust GPUI**。依赖 `gpui-kit 1.0`（底层 `gpui 0.3.0` + `gpui-component`），采用保留模式视图（`Entity<V>` + `Render`）与 GPUI 输入实体（`InputState`）。视觉参考 [DBX](https://github.com/t8y2/dbx)：暗色优先、紧凑连接/库树侧栏、高密度 typed 单元格网格、右侧属性抽屉，克制的蓝色强调。
 
 ### 6.1 模块划分（`src/ui/`）
 
 | 模块 | 职责 |
 | :--- | :--- |
-| `app.rs` | 根应用 `LubanEvoApp`：eframe `App::ui`（egui 0.38 新签名），面板编排、状态重载、动作分发、`persist_workspace` 原子落盘/回滚 |
-| `table_view.rs` | 多维表格：粘性表头、列宽拖拽、导出端下拉、基本类型/枚举就地编辑、枚举/基本类型列排序、快速筛选、列宽溢出时水平滚动 |
-| `sidebar.rs` | 目录树（`TableMeta.folder`）：展开/收起/过滤/定位当前表/右键改目录与说明 |
-| `field_form.rs` | 统一字段草稿 `FieldDraft`：新建表/添加字段/定义值对象共用的字段表单与翻译成 `EditableField` |
-| `dialogs.rs` | 新建表向导、添加字段、字段属性、表设置、新增非自增主键行、枚举编辑器、新建值对象、为值对象加字段 |
-| `filter_builder.rs` | 引用条件可视化构造器（`=` `!=` `>` `>=` `<` `<=` `IN` `NOT IN` 多条件 AND + 实时候选数预览） |
-| `inspector.rs` | 右侧行详情抽屉：基础/复杂字段编辑、引用候选下拉、反向引用跳转、删除保护 |
-| `studio.rs` | 对象/枚举库：先定义后使用；对象树层级展示、使用处跳转 |
-| `search.rs` | `Ctrl+K` 全局搜索：SQLite 主键 / name 索引匹配，结果只展示主键 ID 与 name |
-| `theme.rs` | 暖纸白 / 暗石板两套 Palette（egui 0.38 显式 `ThemePreference` 切换并设置表格样式） |
+| `mod.rs` | 模块入口、`EditorConfig`、`run_editor`：`gpui_kit::application().with_assets(...).run(...)`，`gpui_kit::init` + `Theme::change(Dark)` + `gpui_kit::open_window` 创建窗口并注入常驻 `InputState` |
+| `app.rs` | 根视图 `LubanEvoApp`（`Render`）：状态、重载/排序/筛选/全局搜索、原子保存 `persist_workspace`；顶栏、左侧库树/连接卡、状态栏、GPUI 事件订阅、Ctrl+K/Esc 快捷键 |
+| `views.rs` | 主面板：DBX 风格数据表格（typed 表头、导出端按钮、行选中、内联 Input 编辑、横向/纵向滚动、空态）、右侧属性抽屉（字段卡、枚举/引用/列表操作、反向引用、删除保护）、对象/枚举库 |
+| `overlays.rs` | GPUI 浮层：`Ctrl+K` 全局搜索（结果仅 #ID 与 name）、枚举选择器、按条件过滤的引用候选、导出端菜单、标量值编辑、列表编辑（列表增删 + 按类型添加） |
+| `dialog.rs` | GPUI 弹窗与表单：`FieldForm`（独立 `Entity` 视图：类型/枚举/对象/引用 chips、导出端、条件列表）、`ClauseEditor` 条件构造器，新建表/表设置/新增非自增主键行/添加字段/添加对象字段/枚举编辑/新建值对象 |
+| `field_form.rs` | 与 UI 框架无关的字段草稿模型 `FieldDraft`/`FieldTypeChoice`：`normalize`、`to_editable` 中文校验、类型描述与默认标量 |
+| `filter_builder.rs` | 与 UI 框架无关的引用条件草稿模型 `FilterDraft`/`FilterClauseDraft` 与表达式生成 |
+| `table_view.rs` | 与 UI 框架无关的网格视图模型：对象展平列、列定义/可排序判断、单元格显示（#id 名称 / 列表摘要）、JSON 路径、标量解析、单元测试 |
 
 ### 6.2 关键数据流
 
 ```mermaid
 flowchart LR
-    UI["egui 视图<br/>table_view / dialogs / studio"] --> WS["ProtoWorkspace 草稿"]
+    UI["GPUI 视图<br/>views / overlays / dialog / FieldForm"] --> WS["ProtoWorkspace 草稿"]
     WS --> STG["validate_and_save<br/>暂存目录编译校验"]
     STG --> SYNC["SQLite sync_schema<br/>无损加表/加列"]
     SYNC --> VAL["validate_all<br/>外键/条件/枚举/空引用"]
