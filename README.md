@@ -1,0 +1,109 @@
+# luban-evo
+
+> 基于 **Protobuf 表头 + SQLite 存储 + Rust GPU 多维配置表编辑器** 的游戏配置工具链。
+> 灵感来自 [luban](https://www.datable.cn/)，目标是把表头定义、数据存储与可视化交互彻底解耦。
+
+![luban-evo 可视化多维配置表](docs/images/ui-table.webp)
+
+## 为什么做 luban-evo
+
+- **存储与交互解耦**：表头定义写在 `protobuf/*.proto`，数据存 SQLite，不再依赖 Excel 合并单元格；
+- **天然 Git 友好**：表头是纯文本 proto，数据是 SQLite（种子 JSON 可追踪）；
+- **外键引用与反向引用**：引用可选目标表并加条件（例如 `Tool.item_id -> ItemTable.id` 且 `kind = Tool`），支持反查“谁引用了我”；
+- **索引搜索**：按主键 ID 或 name 跨全库搜索（`Ctrl+K`，结果只展示主键 ID 与 name），基本类型 / 枚举列支持升降序排序；
+- **导出端可见可控**：每个表头都有 `c` / `s` / `c,s` 导出端下拉框（默认 `c,s`），导出 `.bytes` 与生成前后端代码时按端裁剪；
+- **可视化表头设计**：目录树、对象/枚举库（先定义后使用）、新建表向导、可视化引用条件构造器；
+- **安全编辑**：表头变更先编译校验再原子落盘；SQLite 无损同步失败或数据校验不通过时自动回滚。
+
+## 快速开始
+
+需要 Rust stable 工具链（当前使用 edition 2024）。
+
+```powershell
+# 1. 校验 proto 表头
+cargo run -- schema check
+
+# 2. 初始化 SQLite 并导入示例数据（data/config.db 在 .gitignore 中）
+cargo run -- init --reset
+cargo run -- import data/seed.json
+
+# 3. 启动可视化多维配置表编辑器（Rust + egui/eframe GPU 渲染）
+cargo run -- ui
+cargo run -- ui --table ItemTable
+
+# 4. 全库校验 / 导出二进制 .bytes
+cargo run -- validate
+cargo run -- export --out build/bytes
+
+# 5. 生成前后端强类型代码
+cargo run -- codegen --lang rust --out examples/backend_rust/src/generated
+cargo run -- codegen --lang ts --out examples/frontend_ts/generated
+```
+
+## 可视化编辑器预览
+
+| 主表 + 目录树 | 行详情 + 反向引用 | 对象与枚举库 |
+| :--- | :--- | :--- |
+| ![主界面](docs/images/ui-table.webp) | ![详情抽屉](docs/images/ui-inspector.webp) | ![对象/枚举库](docs/images/ui-studio.webp) |
+
+- 左侧目录：多级文件夹展开/收起、筛选、定位当前表、右键改目录与说明；
+- 中间多维表格：粘性表头、列宽拖拽、基本类型/枚举就地编辑、列排序、快速筛选、宽表水平滚动；
+- 右侧详情抽屉：引用字段智能下拉（候选项已按条件过滤）、对象/列表编辑、反向引用跳转、删除保护；
+- 对象/枚举库：自定义值对象与枚举先定义后复用，并显示哪些配置表在使用；
+- 新建表 / 添加字段：基本类型直接选，枚举/对象/引用复用已定义类型；引用条件可视化构造（`=`、`!=`、`>`、`>=`、`<`、`<=`、`IN`、`NOT IN`，多条件 AND + 实时匹配行数预览）。
+
+完整操作说明、设计约定与已知边界见 **[docs/ui-guide.md](docs/ui-guide.md)**。
+
+## 项目结构
+
+```
+protobuf/        表头与结构定义（唯一真源：luban_evo.proto / game_config.proto / tables.proto）
+data/seed.json   可追踪的示例配置数据
+src/schema.rs    proto 编译校验、表头对象树、引用解析
+src/storage.rs   SQLite 建表/外键/索引、排序、全局搜索、反查
+src/exporter.rs  全库校验 + 动态 Protobuf .bytes 导出（可按导出端裁剪）
+src/codegen.rs   Rust / TypeScript 强类型结构体与加载器生成
+src/proto_writer.rs  可视化编辑器使用的 ProtoWorkspace（表头结构化编辑与原子落盘）
+src/ui/          Rust GPU 可视化编辑器（egui/eframe）：多维表格、对象/枚举库、引用条件构造器等
+docs/            设计文档、快速上手与 UI 使用指南
+memory/          每轮开发沉淀的架构决策、踩坑与待办
+examples/        Rust (prost) 与 TypeScript (protobufjs) 消费示例
+tests/           端到端与可视化后端测试
+```
+
+## 数据流
+
+```mermaid
+flowchart LR
+    P["protobuf/*.proto<br/>表头与结构体唯一真源"] --> SC["schema check<br/>protox 编译 + 对象树/引用校验"]
+    SC --> DB["SQLite (data/config.db)<br/>主表 + repeated 子表 + 外键 + 索引"]
+    S["data/seed.json 或 UI / CLI put"] --> DB
+    DB --> EXP["export<br/>全库校验 + .bytes（按 c / s 裁剪）"]
+    EXP --> BYTES["build/bytes/*.bytes"]
+    P --> CG["codegen（按导出端裁剪）"]
+    CG --> BE["Backend (Rust / prost)"]
+    CG --> FE["Frontend (TypeScript / protobufjs)"]
+    BYTES --> BE
+    BYTES --> FE
+```
+
+## 文档
+
+- [设计文档 docs/design.md](docs/design.md)
+- [快速上手指南 docs/quickstart.md](docs/quickstart.md)
+- [可视化编辑器使用指南 docs/ui-guide.md](docs/ui-guide.md)
+- [开发记忆索引 memory/README.md](memory/README.md)
+
+## 测试
+
+```powershell
+cargo test
+```
+
+覆盖：proto 表头校验与对象树约束、自增主键与独立主键、外键与引用过滤条件、SQLite 写入/导出/反解码、导出端范围裁剪 `.bytes` 与 TS 类型、全局搜索与列排序、反向引用、`ProtoWorkspace` 往返与原子落盘、字段草稿转换等。
+
+## 已知边界
+
+- 可视化编辑器的表头编辑是增量式的：暂不支持字段/表/对象/枚举改名或删除（值对象仅支持追加字段）；
+- UI 暂未提供 Undo/Redo 栈（保存失败有完整的自动回滚）；
+- 桌面原生 GUI（Windows / macOS / Linux），暂无 Web 版。
