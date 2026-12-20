@@ -1,0 +1,5 @@
+/target
+/examples/backend_rust/target
+/examples/frontend_ts/node_modules
+/data/*.db
+/build

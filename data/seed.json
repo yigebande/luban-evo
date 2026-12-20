@@ -1,0 +1,107 @@
+{
+  "ItemTable": [
+    {
+      "id": 1001,
+      "name": "金币",
+      "description": "王国通用货币，可用于商店交易与装备强化",
+      "kind": "Currency",
+      "quality": "White"
+    },
+    {
+      "id": 1002,
+      "name": "星辰碎片",
+      "description": "稀有锻造材料，散发微弱星光",
+      "kind": "Material",
+      "quality": "Purple"
+    },
+    {
+      "id": 1003,
+      "name": "回复药剂",
+      "description": "饮用后立即恢复 300 点生命值",
+      "kind": "Consumable",
+      "quality": "Green"
+    },
+    {
+      "id": 2001,
+      "name": "精钢矿镐",
+      "description": "锋利耐用的采矿工具，可开采高级矿脉",
+      "kind": "Tool",
+      "quality": "Blue"
+    },
+    {
+      "id": 2002,
+      "name": "秘银伐木斧",
+      "description": "轻盈锋利的秘银斧，砍伐古木效率倍增",
+      "kind": "Tool",
+      "quality": "Golden"
+    }
+  ],
+  "BuffTable": [
+    {
+      "id": 3001,
+      "name": "采矿精通",
+      "description": "手持矿镐时，采矿速度与暴击产出提升",
+      "duration": 120,
+      "bonus_value": 25
+    },
+    {
+      "id": 3002,
+      "name": "林木亲和",
+      "description": "手持伐木斧时，体力消耗降低并提高木材掉落",
+      "duration": 180,
+      "bonus_value": 40
+    }
+  ],
+  "ToolTable": [
+    {
+      "item_id": 2001,
+      "durability": 150,
+      "buff_id": 3001
+    },
+    {
+      "item_id": 2002,
+      "durability": 300,
+      "buff_id": 3002
+    }
+  ],
+  "TaskTable": [
+    {
+      "id": 4001,
+      "name": "初入矿洞",
+      "description": "装备精钢矿镐并开采 10 块铁矿石",
+      "condition": {
+        "min_level": 5,
+        "target_count": 10
+      },
+      "rewards": [
+        { "item_id": 1001, "count": 500 },
+        { "item_id": 2001, "count": 1 }
+      ]
+    },
+    {
+      "id": 4002,
+      "name": "幽林采伐",
+      "description": "前往迷雾森林收集 20 根古木原木",
+      "condition": {
+        "min_level": 12,
+        "target_count": 20
+      },
+      "rewards": [
+        { "item_id": 1001, "count": 1200 },
+        { "item_id": 1002, "count": 3 },
+        { "item_id": 1003, "count": 5 }
+      ]
+    }
+  ],
+  "ActivityTable": [
+    {
+      "id": 5001,
+      "name": "丰收采集季",
+      "task_ids": [4001, 4002],
+      "final_rewards": [
+        { "item_id": 2002, "count": 1 },
+        { "item_id": 1002, "count": 10 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package luban_evo;
+
+import "google/protobuf/descriptor.proto";
+
+// 对另一张配置表字段的外键引用约束（对应设计文档中的“特殊叶子节点”）
+message RefOption {
+    // 目标表名称（必须是在 tables.proto 中定义的 Table 消息名，如 "ItemTable"）
+    string table = 1;
+    // 目标行消息的字段名（默认 "id"，必须是目标表的标量主键/非引用字段）
+    string field = 2;
+    // 可选过滤条件，例如 "kind = Tool"（限定被引用的目标行必须满足该条件）
+    string filter = 3;
+}
+
+// 表头字段元信息扩展
+message FieldMeta {
+    // 是否作为该配置表的主键字段
+    bool primary_key = 1;
+    // 是否在 SQLite 中为该字段创建索引，以支持高效检索
+    bool index = 2;
+    // 外键引用声明（引用层数最大为一层，不可空引用、不可嵌套引用、不可循环引用）
+    RefOption ref = 3;
+    // 字段说明
+    string desc = 4;
+}
+
+// 配置表元信息扩展
+message TableMeta {
+    // 表说明
+    string desc = 1;
+}
+
+extend google.protobuf.FieldOptions {
+    FieldMeta field = 50001;
+}
+
+extend google.protobuf.MessageOptions {
+    TableMeta table = 50001;
+}

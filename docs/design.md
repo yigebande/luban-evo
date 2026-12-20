@@ -1,0 +1,94 @@
+# luban-evo 游戏配置系统设计
+
+## 1. 核心理念：存储、结构与交互彻底解耦
+
+`luban-evo` 将游戏配置的三个职责彻底分离，从根源消除传统 Excel 方案的痛点：
+
+| 层级 | 载体 | 职责 | 解决的痛点 |
+| :--- | :--- | :--- | :--- |
+| **表头定义层（Schema）** | `protobuf/*.proto` | 声明表结构、字段类型、枚举、主键、索引、外键引用；同时直接作为前后端的结构体定义唯一真源（SSOT） | 消除表头合并单元格与前后端结构体重复维护；天然 Git Diff 友好 |
+| **内容存储层（Storage）** | `SQLite`（及可追踪的 JSON 种子） | 存储配置表行内容、维护 B-Tree 索引与外键约束、支持 SQL 条件检索与反查 | 解决“无索引搜索困难”与“无外键导致霰弹枪式修改” |
+| **运行时交付层（Export）** | 标准 Protobuf `*.bytes` | 校验通过后按表导出紧凑二进制文件，前后端直接用各自语言的 Protobuf 库加载 | 跨语言零粘合代码、体积小、反序列化快 |
+| **视觉交互层（UI，后续阶段）** | Rust GPU 编辑器 | 面向策划与程序的无感交互编辑体验（遵循 `wugan-design` skill） | 彻底摆脱 Excel 视觉与数据耦合 |
+
+---
+
+## 2. 表头对象树与 Protobuf 映射约定
+
+每一张配置表在 [tables.proto](../protobuf/tables.proto) 中定义为一个顶层 `message`（例如 `ItemTable`），且**有且仅有一个 `repeated <RowMessage>` 字段**。
+
+每张表的行消息（Row Message）都是一棵**有向无环对象树**，对应 5 类节点：
+
+| 对象树节点类型 | Protobuf 表达方式 | 约束说明 | SQLite 映射方式 |
+| :--- | :--- | :--- | :--- |
+| **基本变量类型**（叶子） | `int32` / `int64` / `uint32` / `uint64` / `float` / `double` / `bool` / `string` / `bytes` | 不可嵌套；主键必须为整数或字符串标量 | 主表同名标量列 |
+| **自定义枚举类型**（叶子） | `enum Quality { ... }` / 嵌套 `enum ItemEnum { ... }` | 不可嵌套；写入与校验阶段严格检查枚举合法性 | `INTEGER` 列（读写 JSON 支持枚举名或数值） |
+| **对其他表头的引用**（特殊叶子） | 标量字段 + `[(luban_evo.field).ref = { table, field, filter }]` | **引用层数最大为 1 层**；不可空引用；不可嵌套引用；不可循环引用；支持过滤条件 | 带 `REFERENCES` 外键约束与索引的标量列 |
+| **其他 object**（树节点） | 嵌套值对象 `message`（如 `TaskCondition`、`Reward`） | 只能是纯值对象，**禁止直接嵌入其他配置表的行类型**，禁止循环嵌套 | 以 `字段__子字段` 展平为主表列，保留查询与外键能力 |
+| **容器\<其他 object\>**（树节点） | `repeated <T>`（如 `repeated Reward`、`repeated int32`） | 当前仅支持 `list`（`repeated`），明确拒绝 `map` | 规范化子表 `<Table>__<field>(_parent_id, _seq, ...)`，保留顺序并执行外键约束 |
+
+---
+
+## 3. 原示例问题剖析与解决方案
+
+在早期 `protobuf/` 示例中存在三个典型设计难题，本方案已逐一解决：
+
+1. **如何在 `.proto` 中描述 `Tool` 首行引用 `Item` 中的 `Tool` 类道具并关联 `Buff`？**
+   - 通过 [luban_evo.proto](../protobuf/luban_evo.proto) 定义标准 Protobuf Custom Options（`extend google.protobuf.FieldOptions`），在保持 100% 标准 Proto3 语法的前提下表达业务约束：
+     ```protobuf
+     message Tool {
+         int32 item_id = 1 [(luban_evo.field) = {
+             primary_key: true,
+             ref: { table: "ItemTable", field: "id", filter: "kind = Tool" }
+         }];
+         int32 durability = 2;
+         int32 buff_id = 3 [(luban_evo.field) = {
+             ref: { table: "BuffTable", field: "id" }
+         }];
+     }
+     ```
+   - 效果：`Tool.item_id` 既是主键又是指向 `ItemTable.id` 的外键，且 `luban-evo` 强制校验所指向的 `Item` 必须满足 `kind = Tool`；若指向 `Consumable` 道具或 `0`（空引用），写入与导出都会立即报错拦截。
+2. **`Task.rewards` / `Activity.tasks` 直接嵌入整条 `Item` / `Task` 导致数据冗余与霰弹枪修改**
+   - 改为 `Reward { int32 item_id [(ref -> ItemTable.id)]; int32 count; }` 和 `repeated int32 task_ids [(ref -> TaskTable.id)]`。
+   - 修改 `ItemTable` 中的道具名称、品质、描述时，所有引用它的 `ToolTable`、`TaskTable`、`ActivityTable` 均无需修改。
+3. **`tables.proto` 中的 `message Tool` 与 `game_config.proto` 同包重名 + `Quality.Unkown` 拼写错误**
+   - 已修正为 `message ToolTable { repeated Tool tools = 1; }` 与 `Quality.Unknown = 0`。
+
+---
+
+## 4. 强约束校验清单
+
+`luban-evo` 在两个阶段执行强校验：
+
+### 4.1 Schema 编译期校验（`schema check`）
+- `tables.proto` 中每个表消息必须且仅有一个 `repeated <Message>` 字段。
+- 禁止使用 `map<K, V>` 容器。
+- 禁止将独立配置表行类型直接嵌入另一张表（必须改用 `ref`）。
+- 禁止值对象循环嵌套。
+- **单层引用限制**：`ref` 指向的目标字段必须是目标表的主键且**自身不能也是 `ref`**（例如禁止另一张表再引用 `ToolTable.item_id`，避免形成两层嵌套引用）。
+- **无环依赖（DAG）**：对全部配置表执行拓扑排序，检测到任何自引用或循环引用立即报错；同时该拓扑序用于 SQLite 建表与批量导入顺序。
+- **过滤条件预解析**：提前校验 `filter` 中的列名与枚举/标量字面量是否合法。
+
+### 4.2 数据写入与导出期校验（`import` / `put` / `validate` / `export`）
+- 开启 SQLite `PRAGMA foreign_keys = ON`，主表与 `repeated` 子表全部受原生外键与 `ON DELETE RESTRICT` 保护。
+- 禁止空引用（`NULL`、整数 `0`、空字符串）。
+- 校验全部 `ref.filter` 条件（如 `Tool.item_id` 对应道具的 `kind` 必须为 `Tool`）。
+- 校验全部枚举列值是否落在合法枚举定义范围内。
+
+---
+
+## 5. 端到端数据流
+
+```mermaid
+flowchart LR
+    P["protobuf/*.proto<br/>表头与结构体唯一真源"] --> SC["luban-evo schema check<br/>protox 编译 + 对象树/引用校验"]
+    SC --> DB["SQLite (data/config.db)<br/>主表 + repeated 子表 + 外键 + 索引"]
+    S["data/seed.json 或 CLI put"] --> DB
+    DB --> EXP["luban-evo export<br/>全库校验 + DynamicMessage 编码"]
+    EXP --> BYTES["build/bytes/*.bytes<br/>标准 Protobuf 二进制"]
+    P --> CG["luban-evo codegen<br/>生成前后端代码与加载器"]
+    CG --> BE["Backend (Rust / prost)"]
+    CG --> FE["Frontend (TypeScript / protobufjs)"]
+    BYTES --> BE
+    BYTES --> FE
+```
