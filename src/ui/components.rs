@@ -104,6 +104,7 @@ pub enum BackdropTarget {
     Overlay,
     Dialog,
     Search,
+    ListItem,
 }
 
 /// 轻量、统一风格的交互按钮（低栈占用 + 克制 DBX 视觉语言）。
@@ -415,6 +416,7 @@ pub fn modal_backdrop(
                 BackdropTarget::Overlay => this.overlay = None,
                 BackdropTarget::Dialog => this.dialog = None,
                 BackdropTarget::Search => this.close_search(cx),
+                BackdropTarget::ListItem => this.cancel_list_item_edit(cx),
             }
             cx.notify();
         }))

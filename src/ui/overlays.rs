@@ -11,6 +11,7 @@ use crate::storage::{GlobalSearchHit, RefCandidate};
 
 use super::app::LubanEvoApp;
 use super::components::{BackdropTarget, Button, modal_backdrop, modal_card, overlay_header};
+use super::item_editor::ListItemEditorState;
 use super::table_view::{
     format_object_item_summary, format_ref_value, json_val_plain, parse_scalar_str,
 };
@@ -70,6 +71,7 @@ pub enum Overlay {
     Ref(RefPicker),
     Value(ValueInputState),
     List(ListEditorState),
+    ListItem(Box<ListItemEditorState>),
 }
 
 impl LubanEvoApp {
@@ -85,6 +87,7 @@ impl LubanEvoApp {
         if let Some(overlay) = &self.overlay {
             let p = self.palette;
             let el = match overlay {
+                Overlay::ListItem(_) => self.render_list_item_overlay(cx),
                 Overlay::Export(m) => {
                     let table_name = m.table_name.clone();
                     let path = m.path.clone();
@@ -601,6 +604,16 @@ impl LubanEvoApp {
                             .child(preview),
                     )
                     .child(
+                        Button::new(SharedString::from(format!("list-edit-{idx}")))
+                            .outline()
+                            .small()
+                            .compact()
+                            .label("编辑")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                super::item_editor::open_list_item_editor(this, idx, window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new(SharedString::from(format!("list-remove-{idx}")))
                             .ghost()
                             .small()
@@ -752,11 +765,11 @@ impl LubanEvoApp {
         let card = modal_card("overlay-list-card", 620., p, cx)
             .child(overlay_header(
                 format!("编辑列表 · {}", field_name.clone()),
-                format!("{} · {} 项 · 支持增删；保存时整行校验", pretty_item_kind(&item_kind), items.len()),
+                format!("{} · {} 项 · 支持编辑 / 删除 / 追加；保存时整行校验", pretty_item_kind(&item_kind), items.len()),
                 p,
             ))
             .child(list)
-            .when(item_kind_is_object(&item_kind), |el| el.child(div().px_4().py_2().text_color(p.muted).text_size(px(11.)).child("对象列表项以表头默认值添加；当前编辑器支持增删项，不能在这里逐字段编辑对象内容。")))
+            .when(item_kind_is_object(&item_kind), |el| el.child(div().px_4().py_2().text_color(p.muted).text_size(px(11.)).child("点击每行的「编辑」可修改对象字段（引用按条件过滤、枚举点选）；已排好的改动会保留到「保存列表」。")))
             .child(add_area)
             .child(
                 div().flex().justify_end().gap_2().px_4().py_3().border_t_1().border_color(p.border)
@@ -929,7 +942,7 @@ impl LubanEvoApp {
     }
 }
 
-fn pretty_item_kind(kind: &ListItemKind) -> String {
+pub(crate) fn pretty_item_kind(kind: &ListItemKind) -> String {
     match kind {
         ListItemKind::Scalar(st) => format!("list<{}>", st.display_name()),
         ListItemKind::Enum(en) => format!("list<enum {}>", en.proto_type_name),

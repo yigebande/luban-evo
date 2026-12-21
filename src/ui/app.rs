@@ -1324,8 +1324,12 @@ impl LubanEvoApp {
         }
         if key == "escape" {
             if self.overlay.is_some() {
-                self.overlay = None;
-                cx.notify();
+                if matches!(self.overlay.as_ref(), Some(Overlay::ListItem(_))) {
+                    self.cancel_list_item_edit(cx);
+                } else {
+                    self.overlay = None;
+                    cx.notify();
+                }
             } else if self.dialog.is_some() {
                 self.dialog = None;
                 cx.notify();
