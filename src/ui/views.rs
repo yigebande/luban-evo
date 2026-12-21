@@ -1,8 +1,6 @@
 //! 主页面板：数据表格、属性抽屉与对象/枚举库。
 
-use gpui_kit::component::Disableable;
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,6 +12,7 @@ use crate::schema::{
 use crate::storage::{LeafKind, SortDir};
 
 use super::app::{LubanEvoApp, MainView, StudioSelection, export_colors};
+use super::components::Button;
 use super::field_form::describe_schema_type;
 use super::overlays::{EnumPicker, Overlay};
 use super::table_view::{
@@ -109,6 +108,20 @@ impl LubanEvoApp {
             .on_click(cx.listener(|this, _, window, cx| {
                 super::dialog::open_table_meta_dialog(this, window, cx);
             }));
+        let undo_btn = Button::new("table-undo")
+            .ghost()
+            .small()
+            .compact()
+            .label("撤销")
+            .disabled(!self.undo.can_undo())
+            .on_click(cx.listener(|this, _, window, cx| this.undo_row(window, cx)));
+        let redo_btn = Button::new("table-redo")
+            .ghost()
+            .small()
+            .compact()
+            .label("重做")
+            .disabled(!self.undo.can_redo())
+            .on_click(cx.listener(|this, _, window, cx| this.redo_row(window, cx)));
 
         let title_row = div()
             .flex()
@@ -164,6 +177,8 @@ impl LubanEvoApp {
                     .items_center()
                     .gap_1()
                     .flex_none()
+                    .child(undo_btn)
+                    .child(redo_btn)
                     .child(meta_btn)
                     .child(add_field_btn)
                     .child(add_row_btn),
@@ -997,7 +1012,7 @@ impl LubanEvoApp {
                         .into_any_element()
                 }
                 FieldKind::List(item) => {
-                    let text = format_list_value(&leaf.field, &value);
+                    let text = format_list_value(&leaf.field, &value, &display_names);
                     let pk = selected_pk.clone();
                     let col = GridColumn {
                         col_name: leaf.top_field.clone(),
@@ -1228,8 +1243,24 @@ impl LubanEvoApp {
         let Some(name) = self.active_table.clone() else {
             return;
         };
+        let Some(table) = self.catalog.find_table(&name).cloned() else {
+            return;
+        };
+        let deleted_row = self
+            .rows
+            .iter()
+            .find(|r| row_pk_display(&table, r) == pk)
+            .cloned();
         match self.db.delete_row(&self.catalog, &name, pk) {
             Ok(_) => {
+                if let Some(row) = deleted_row {
+                    self.undo.push(super::table_view::UndoEntry::Delete {
+                        table_name: name.clone(),
+                        pk: pk.to_string(),
+                        row,
+                        label: format!("删除行 #{pk}"),
+                    });
+                }
                 self.selected_pk = None;
                 self.focus_field = None;
                 self.inspector_open = false;

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::schema::{
-    EnumSchema, ExportTarget, FieldKind, FieldSchema, ListItemKind, RefSchema, ScalarType,
-    TableSchema,
+    EnumSchema, ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, RefSchema,
+    ScalarType, TableSchema,
 };
 use crate::storage::{LeafKind, SortDir, flatten_fields};
 
@@ -230,7 +230,7 @@ pub fn cell_display_text(
         },
         GridKind::Leaf(LeafKind::Enum(_)) => json_val_plain(&value),
         GridKind::Leaf(LeafKind::Ref(r)) => format_ref_value(r, &value, display_names),
-        GridKind::List(field) => format_list_value(field, &value),
+        GridKind::List(field) => format_list_value(field, &value, display_names),
     }
 }
 
@@ -248,12 +248,62 @@ pub fn format_ref_value(
         .and_then(|m| m.get(&pk))
         .filter(|s| !s.is_empty())
     {
-        Some(name) => format!("#{pk}  {name}"),
+        Some(name) => format!("#{pk} {name}"),
         None => format!("#{pk}"),
     }
 }
 
-pub fn format_list_value(field: &FieldSchema, v: &JsonValue) -> String {
+/// 将列表中的单个值对象元素格式化为人类可读摘要（解析内嵌外键名称，如 `#2002 秘银伐木斧 · count=1`）。
+pub fn format_object_item_summary(
+    obj: &ObjectSchema,
+    item: &JsonValue,
+    display_names: &BTreeMap<String, BTreeMap<String, String>>,
+) -> String {
+    let Some(map) = item.as_object() else {
+        return json_val_plain(item);
+    };
+    let mut parts = Vec::new();
+    for f in &obj.fields {
+        let Some(val) = map.get(&f.name) else {
+            continue;
+        };
+        match &f.kind {
+            FieldKind::Ref(r) => {
+                parts.push(format_ref_value(r, val, display_names));
+            }
+            FieldKind::Enum(_) => {
+                parts.push(json_val_plain(val));
+            }
+            FieldKind::Scalar(_) => {
+                let s = json_val_plain(val);
+                if f.name == "count" || f.name == "num" || f.name == "amount" {
+                    parts.push(format!("×{s}"));
+                } else {
+                    parts.push(format!("{}={s}", f.name));
+                }
+            }
+            FieldKind::Object(sub) => {
+                parts.push(format!(
+                    "{}({})",
+                    f.name,
+                    format_object_item_summary(sub, val, display_names)
+                ));
+            }
+            FieldKind::List(_) => {}
+        }
+    }
+    if parts.is_empty() {
+        serde_json::to_string(item).unwrap_or_default()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub fn format_list_value(
+    field: &FieldSchema,
+    v: &JsonValue,
+    display_names: &BTreeMap<String, BTreeMap<String, String>>,
+) -> String {
     let arr = v.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
     if arr.is_empty() {
         return "空列表".to_string();
@@ -267,23 +317,125 @@ pub fn format_list_value(field: &FieldSchema, v: &JsonValue) -> String {
         .take(3)
         .map(|item| match item_kind {
             ListItemKind::Scalar(_) | ListItemKind::Enum(_) => json_val_plain(item),
-            ListItemKind::Ref(_) => format!("#{}", json_val_plain(item)),
-            ListItemKind::Object(_) => {
-                if let Some(map) = item.as_object() {
-                    let parts: Vec<String> = map
-                        .iter()
-                        .take(2)
-                        .map(|(k, val)| format!("{k}: {}", json_val_plain(val)))
-                        .collect();
-                    format!("{{{}}}", parts.join(", "))
-                } else {
-                    json_val_plain(item)
-                }
-            }
+            ListItemKind::Ref(r) => format_ref_value(r, item, display_names),
+            ListItemKind::Object(obj) => format_object_item_summary(obj, item, display_names),
         })
         .collect();
-    let more = if arr.len() > 3 { " …" } else { "" };
+    let more = if arr.len() > 3 {
+        format!(" …(+{})", arr.len() - 3)
+    } else {
+        String::new()
+    };
     format!("{} 项 · {}{}", arr.len(), previews.join("，"), more)
+}
+
+/// 行级撤销 / 重做记录（纯数据模型，支持单元测试）。
+#[derive(Debug, Clone)]
+pub enum UndoEntry {
+    /// 更新已有行（保存前/后完整行 JSON）
+    Update {
+        table_name: String,
+        pk: String,
+        before: JsonValue,
+        after: JsonValue,
+        label: String,
+    },
+    /// 新增一行（撤销即删除该行，重做即重新写入该行）
+    Insert {
+        table_name: String,
+        pk: String,
+        row: JsonValue,
+        label: String,
+    },
+    /// 删除一行（撤销即恢复该行，重做即再次删除）
+    Delete {
+        table_name: String,
+        pk: String,
+        row: JsonValue,
+        label: String,
+    },
+}
+
+impl UndoEntry {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Update { label, .. }
+            | Self::Insert { label, .. }
+            | Self::Delete { label, .. } => label,
+        }
+    }
+
+    pub fn table_name(&self) -> &str {
+        match self {
+            Self::Update { table_name, .. }
+            | Self::Insert { table_name, .. }
+            | Self::Delete { table_name, .. } => table_name,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UndoStack {
+    undo: Vec<UndoEntry>,
+    redo: Vec<UndoEntry>,
+}
+
+impl UndoStack {
+    const MAX_LEN: usize = 64;
+
+    pub fn push(&mut self, entry: UndoEntry) {
+        self.redo.clear();
+        self.undo.push(entry);
+        if self.undo.len() > Self::MAX_LEN {
+            let overflow = self.undo.len() - Self::MAX_LEN;
+            self.undo.drain(0..overflow);
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo.len()
+    }
+
+    pub fn peek_undo(&self) -> Option<&UndoEntry> {
+        self.undo.last()
+    }
+
+    pub fn peek_redo(&self) -> Option<&UndoEntry> {
+        self.redo.last()
+    }
+
+    pub fn pop_undo(&mut self) -> Option<UndoEntry> {
+        self.undo.pop()
+    }
+
+    pub fn push_redo(&mut self, entry: UndoEntry) {
+        self.redo.push(entry);
+    }
+
+    pub fn pop_redo(&mut self) -> Option<UndoEntry> {
+        self.redo.pop()
+    }
+
+    pub fn push_undo_only(&mut self, entry: UndoEntry) {
+        self.undo.push(entry);
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
 }
 
 pub fn get_json_path<'a>(root: &'a JsonValue, path: &[String]) -> Option<&'a JsonValue> {
@@ -380,5 +532,59 @@ mod tests {
         assert!(set_json_path(&mut row, &path, JsonValue::from(9)));
         assert_eq!(row["condition"]["min_level"], 9);
         assert_eq!(get_json_path(&row, &path), Some(&JsonValue::from(9)));
+    }
+
+    #[test]
+    fn format_list_value_resolves_reference_names() {
+        let catalog = SchemaCatalog::load(Path::new("protobuf"), "tables.proto").unwrap();
+        let task = catalog.find_table("TaskTable").unwrap();
+        let field = task.find_field("rewards").unwrap();
+        let mut names = BTreeMap::new();
+        let mut items = BTreeMap::new();
+        items.insert("1001".to_string(), "金币".to_string());
+        items.insert("2001".to_string(), "精钢矿镐".to_string());
+        names.insert("ItemTable".to_string(), items);
+        let value = serde_json::json!([
+            {"item_id": 1001, "count": 500},
+            {"item_id": 2001, "count": 1}
+        ]);
+        let text = format_list_value(field, &value, &names);
+        assert!(text.starts_with("2 项 · "), "{text}");
+        assert!(text.contains("#1001 金币"), "{text}");
+        assert!(text.contains("#2001 精钢矿镐"), "{text}");
+        assert!(text.contains("×500"), "{text}");
+    }
+
+    #[test]
+    fn undo_stack_roundtrip_and_limit() {
+        fn entry(n: i64) -> UndoEntry {
+            UndoEntry::Update {
+                table_name: "T".to_string(),
+                pk: n.to_string(),
+                before: serde_json::json!({"id": n, "v": 1}),
+                after: serde_json::json!({"id": n, "v": 2}),
+                label: format!("edit {n}"),
+            }
+        }
+        let mut stack = UndoStack::default();
+        assert!(!stack.can_undo() && !stack.can_redo());
+        for n in 0..70 {
+            stack.push(entry(n));
+        }
+        assert_eq!(stack.undo_len(), UndoStack::MAX_LEN);
+        let last = stack.pop_undo().unwrap();
+        assert_eq!(last.label(), "edit 69");
+        stack.push_redo(last);
+        assert!(stack.can_redo());
+        assert_eq!(stack.peek_redo().unwrap().label(), "edit 69");
+        let redone = stack.pop_redo().unwrap();
+        stack.push_undo_only(redone);
+        assert_eq!(stack.peek_undo().unwrap().label(), "edit 69");
+
+        // A fresh edit invalidates the redo branch.
+        stack.push(entry(100));
+        assert!(!stack.can_redo());
+        stack.clear();
+        assert!(!stack.can_undo());
     }
 }

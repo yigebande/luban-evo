@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,11 +18,12 @@ use crate::schema::{
 use crate::storage::{BacklinkHit, ConfigDb, GlobalSearchHit, LeafKind, SortDir};
 
 use super::EditorConfig;
+use super::components::Button;
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::overlays::{EnumPicker, ExportMenu, Overlay, RefPicker};
 use super::table_view::{
-    GridColumn, GridKind, SortSpec, build_grid_columns, get_json_path, json_val_plain,
+    GridColumn, GridKind, SortSpec, UndoEntry, build_grid_columns, get_json_path, json_val_plain,
     row_pk_display, set_json_path,
 };
 
@@ -203,6 +203,7 @@ pub struct LubanEvoApp {
     pub(crate) overlay: Option<Overlay>,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) export_scope: ExportScope,
+    pub(crate) undo: super::table_view::UndoStack,
     pub(crate) toast: Option<Toast>,
     pub(crate) _subs: Vec<Subscription>,
 }
@@ -270,6 +271,7 @@ impl LubanEvoApp {
             overlay: None,
             dialog: None,
             export_scope: ExportScope::All,
+            undo: super::table_view::UndoStack::default(),
             toast: None,
             _subs: Vec::new(),
         };
@@ -495,6 +497,10 @@ impl LubanEvoApp {
             self.set_toast(true, format!("找不到目标表 {table_name}"));
             return;
         }
+        let switching_table = self.active_table.as_deref() != Some(table_name);
+        if switching_table {
+            self.undo.clear();
+        }
         self.view = MainView::Table;
         self.active_table = Some(table_name.to_string());
         self.sort = None;
@@ -543,6 +549,10 @@ impl LubanEvoApp {
     ) {
         if self.catalog.find_table(name).is_none() {
             return;
+        }
+        let switching_table = self.active_table.as_deref() != Some(name);
+        if switching_table {
+            self.undo.clear();
         }
         self.view = MainView::Table;
         self.active_table = Some(name.to_string());
@@ -625,12 +635,20 @@ impl LubanEvoApp {
         else {
             return false;
         };
+        let before_row = row.clone();
         if !set_json_path(&mut row, path, value) {
             self.set_toast(true, "无法定位要修改的字段路径。");
             return false;
         }
         match self.db.upsert_row(&self.catalog, &name, &row) {
             Ok(_) => {
+                self.undo.push(UndoEntry::Update {
+                    table_name: name.clone(),
+                    pk: pk.to_string(),
+                    before: before_row,
+                    after: row,
+                    label: format!("编辑 {}", path.join(".")),
+                });
                 self.editing = None;
                 self.reload_table();
                 self.selected_pk = Some(pk.to_string());
@@ -734,6 +752,146 @@ impl LubanEvoApp {
         let pk = edit.pk.clone();
         let path = edit.path.clone();
         self.commit_cell_value(&pk, &path, value, cx);
+    }
+
+    /// Apply one undo/redo entry directly to SQLite. Returns the primary key to select afterwards
+    /// (or `None` when the row no longer exists, e.g. after undoing an insert).
+    fn apply_history_entry(
+        &mut self,
+        entry: &UndoEntry,
+        undo: bool,
+    ) -> anyhow::Result<Option<String>> {
+        match entry {
+            UndoEntry::Update {
+                table_name,
+                pk,
+                before,
+                after,
+                ..
+            } => {
+                let target = if undo { before } else { after };
+                self.db.upsert_row(&self.catalog, table_name, target)?;
+                Ok(Some(pk.clone()))
+            }
+            UndoEntry::Insert {
+                table_name,
+                pk,
+                row,
+                ..
+            } => {
+                if undo {
+                    self.db.delete_row(&self.catalog, table_name, pk)?;
+                    Ok(None)
+                } else {
+                    self.db.upsert_row(&self.catalog, table_name, row)?;
+                    Ok(Some(pk.clone()))
+                }
+            }
+            UndoEntry::Delete {
+                table_name,
+                pk,
+                row,
+                ..
+            } => {
+                if undo {
+                    self.db.upsert_row(&self.catalog, table_name, row)?;
+                    Ok(Some(pk.clone()))
+                } else {
+                    self.db.delete_row(&self.catalog, table_name, pk)?;
+                    Ok(None)
+                }
+            }
+        }
+    }
+
+    fn after_history_apply(
+        &mut self,
+        table_name: &str,
+        select_pk: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = None;
+        self.dialog = None;
+        self.editing = None;
+        self.view = MainView::Table;
+        self.sort = None;
+        self.quick_filter.clear();
+        self.quick_filter_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        let switching_table = self.active_table.as_deref() != Some(table_name);
+        self.active_table = Some(table_name.to_string());
+        self.selected_pk = select_pk.map(|s| s.to_string());
+        self.focus_field = None;
+        self.inspector_open = select_pk.is_some();
+        if self.catalog.find_table(table_name).is_some() {
+            if switching_table {
+                self.locate_sidebar_table(table_name);
+            }
+            self.reload_table();
+            self.refresh_backlinks();
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+Z / toolbar 撤销：回放最近一次行级编辑（更新字段 / 新增行 / 删除行）。
+    pub(crate) fn undo_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some()
+            || self.overlay.is_some()
+            || self.search.open
+            || self.editing.is_some()
+        {
+            return;
+        }
+        let Some(entry) = self.undo.pop_undo() else {
+            self.set_toast(false, "没有可撤销的行编辑");
+            cx.notify();
+            return;
+        };
+        let table_name = entry.table_name().to_string();
+        let message = format!("已撤销：{}", entry.label());
+        match self.apply_history_entry(&entry, true) {
+            Ok(select_pk) => {
+                self.undo.push_redo(entry);
+                self.after_history_apply(&table_name, select_pk.as_deref(), window, cx);
+                self.set_toast(false, message);
+            }
+            Err(err) => {
+                self.undo.push_undo_only(entry);
+                self.set_toast(true, format!("撤销失败：{err:#}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+Shift+Z / Ctrl+Y / toolbar 重做。
+    pub(crate) fn redo_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_some()
+            || self.overlay.is_some()
+            || self.search.open
+            || self.editing.is_some()
+        {
+            return;
+        }
+        let Some(entry) = self.undo.pop_redo() else {
+            self.set_toast(false, "没有可重做的行编辑");
+            cx.notify();
+            return;
+        };
+        let table_name = entry.table_name().to_string();
+        let message = format!("已重做：{}", entry.label());
+        match self.apply_history_entry(&entry, false) {
+            Ok(select_pk) => {
+                self.undo.push_undo_only(entry);
+                self.after_history_apply(&table_name, select_pk.as_deref(), window, cx);
+                self.set_toast(false, message);
+            }
+            Err(err) => {
+                self.undo.push_redo(entry);
+                self.set_toast(true, format!("重做失败：{err:#}"));
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn open_enum_picker(
@@ -889,6 +1047,8 @@ impl LubanEvoApp {
             Ok(new_catalog) => {
                 self.catalog = new_catalog;
                 self.workspace = candidate;
+                // Row snapshots in the undo stack may no longer match the schema after a schema edit.
+                self.undo.clear();
                 self.after_schema_changed();
                 Ok(())
             }
@@ -1052,6 +1212,16 @@ impl LubanEvoApp {
         let row = self.build_default_row(table, pk_override)?;
         let pk_json = self.db.upsert_row(&self.catalog, &table.name, &row)?;
         let pk_display = json_val_plain(&pk_json);
+        let mut stored_row = row.clone();
+        if let Some(obj) = stored_row.as_object_mut() {
+            obj.insert(table.primary_key_field.clone(), pk_json.clone());
+        }
+        self.undo.push(UndoEntry::Insert {
+            table_name: table.name.clone(),
+            pk: pk_display.clone(),
+            row: stored_row,
+            label: format!("新增行 #{pk_display}"),
+        });
         self.quick_filter.clear();
         self.reload_table();
         self.selected_pk = Some(pk_display.clone());
@@ -1119,15 +1289,8 @@ impl LubanEvoApp {
     pub(crate) fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dark = !self.dark;
         self.palette = palette(self.dark);
-        gpui_kit::component::Theme::change(
-            if self.dark {
-                gpui_kit::component::ThemeMode::Dark
-            } else {
-                gpui_kit::component::ThemeMode::Light
-            },
-            None,
-            cx,
-        );
+        super::components::set_active_palette(self.palette);
+        super::components::sync_gpui_theme(self.dark, &self.palette, cx);
         cx.notify();
     }
 
@@ -1145,6 +1308,18 @@ impl LubanEvoApp {
         let mods = event.keystroke.modifiers;
         if (mods.control || mods.platform) && key == "k" {
             self.open_search(window, cx);
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "z" {
+            if mods.shift {
+                self.redo_row(window, cx);
+            } else {
+                self.undo_row(window, cx);
+            }
+            return;
+        }
+        if (mods.control || mods.platform) && !mods.alt && key == "y" {
+            self.redo_row(window, cx);
             return;
         }
         if key == "escape" {
@@ -1234,6 +1409,7 @@ impl Render for LubanEvoApp {
             }
         }
         let p = self.palette;
+        super::components::set_active_palette(p);
         let topbar = self.render_topbar(cx);
         let sidebar = self.render_sidebar(cx);
         let main = self.render_main(window, cx);

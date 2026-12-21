@@ -177,6 +177,11 @@ impl FieldDraft {
 
     /// 让草稿中依赖 catalog 的选择始终指向仍然存在的类型，并修正主键/自增的组合。
     pub fn normalize(&mut self, catalog: &SchemaCatalog) {
+        self.normalize_excluding(catalog, None);
+    }
+
+    /// 与 `normalize` 相同，但引用目标表会自动避开 `exclude_table`（防止默认指向当前源表引发自引用）。
+    pub fn normalize_excluding(&mut self, catalog: &SchemaCatalog, exclude_table: Option<&str>) {
         match self.type_choice {
             FieldTypeChoice::Enum | FieldTypeChoice::ListEnum => {
                 if !catalog
@@ -192,10 +197,13 @@ impl FieldDraft {
                 }
             }
             FieldTypeChoice::Ref | FieldTypeChoice::ListRef => {
-                if catalog.find_table(&self.ref_table).is_none() {
+                let ref_invalid = catalog.find_table(&self.ref_table).is_none()
+                    || exclude_table.is_some_and(|src| src == self.ref_table);
+                if ref_invalid {
                     self.ref_table = catalog
                         .tables
-                        .first()
+                        .iter()
+                        .find(|t| exclude_table != Some(t.name.as_str()))
                         .map(|t| t.name.clone())
                         .unwrap_or_default();
                     self.filter = FilterDraft::default();
@@ -231,10 +239,23 @@ impl FieldDraft {
         }
     }
 
-    /// 将草稿转为可写入 proto 的 `EditableField`，并给出面向策划的中文校验提示。
+    /// 将草稿转为可写入 proto 的 `EditableField`（兼容旧调用：allow_list 跟随 allow_pk）。
     pub fn to_editable(
         &self,
         allow_pk: bool,
+        catalog: &SchemaCatalog,
+    ) -> Result<EditableField, String> {
+        self.to_editable_for_scope(allow_pk, allow_pk, catalog)
+    }
+
+    /// 将草稿转为可写入 proto 的 `EditableField`，分别控制是否允许主键与列表类型。
+    /// - 新建表字段：`allow_pk = true, allow_list = true`
+    /// - 已有表追加字段：`allow_pk = false, allow_list = true`
+    /// - 值对象字段：`allow_pk = false, allow_list = false`
+    pub fn to_editable_for_scope(
+        &self,
+        allow_pk: bool,
+        allow_list: bool,
         catalog: &SchemaCatalog,
     ) -> Result<EditableField, String> {
         let mut draft = self.clone();
@@ -298,7 +319,7 @@ impl FieldDraft {
             }
         };
 
-        if !allow_pk && draft.type_choice.is_list() {
+        if !allow_list && draft.type_choice.is_list() {
             return Err("值对象内部字段不能使用列表；repeated 仅支持配置表顶层字段。".into());
         }
 

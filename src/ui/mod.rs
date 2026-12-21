@@ -5,6 +5,7 @@
 //! 左侧库树、中间高密度数据网格、右侧属性抽屉，表头内直接修改导出端。
 
 pub mod app;
+pub mod components;
 pub mod dialog;
 pub mod field_form;
 pub mod filter_builder;
@@ -39,7 +40,9 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            let initial_palette = app::palette(true);
+            components::set_active_palette(initial_palette);
+            components::sync_gpui_theme(true, &initial_palette, cx);
 
             let Some((config, initial_table)) = payload.borrow_mut().take() else {
                 return;

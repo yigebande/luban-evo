@@ -443,3 +443,45 @@ fn field_draft_builds_typed_fields_with_reference_filter() {
     let enum_field = enum_draft.to_editable(false, &catalog).unwrap();
     assert!(matches!(enum_field.field_type, EditableFieldType::Enum(_)));
 }
+
+#[test]
+fn field_draft_scope_allows_table_lists_but_not_object_lists_or_self_refs() {
+    let catalog = load_catalog();
+
+    let mut list = FieldDraft::new(4);
+    list.name = "tags".to_string();
+    list.type_choice = FieldTypeChoice::ListScalar;
+    list.scalar = ScalarType::String;
+    list.normalize(&catalog);
+    let field = list.to_editable_for_scope(false, true, &catalog).unwrap();
+    assert!(matches!(
+        field.field_type,
+        EditableFieldType::ListScalar(ScalarType::String)
+    ));
+    assert!(!field.primary_key);
+    assert!(
+        list.to_editable_for_scope(false, false, &catalog)
+            .unwrap_err()
+            .contains("值对象")
+    );
+
+    let mut pk = FieldDraft::new_primary_key(1);
+    pk.name = "id".to_string();
+    assert!(
+        pk.to_editable_for_scope(true, true, &catalog)
+            .unwrap()
+            .primary_key
+    );
+    assert!(
+        !pk.to_editable_for_scope(false, true, &catalog)
+            .unwrap()
+            .primary_key
+    );
+
+    let mut reference = FieldDraft::new(2);
+    reference.name = "item_id".to_string();
+    reference.type_choice = FieldTypeChoice::Ref;
+    reference.normalize_excluding(&catalog, Some("ItemTable"));
+    assert!(!reference.ref_table.is_empty());
+    assert_ne!(reference.ref_table, "ItemTable");
+}

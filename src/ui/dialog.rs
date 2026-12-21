@@ -1,7 +1,6 @@
 //! 表头字段表单、引用条件构造器与所有配置弹窗（GPUI 视图 / 浮层）。
 
 use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -10,9 +9,9 @@ use crate::proto_writer::EditableField;
 use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog, TableSchema};
 
 use super::app::{LubanEvoApp, Palette, export_colors};
+use super::components::{BackdropTarget, Button, modal_backdrop, modal_card, overlay_header};
 use super::field_form::{FieldDraft, FieldTypeChoice, describe_editable_type};
 use super::filter_builder::{FilterClauseDraft, FilterDraft, default_value_for_field};
-use super::overlays::{backdrop, modal_card, overlay_header};
 use super::table_view::row_pk_json;
 
 pub enum Dialog {
@@ -31,6 +30,8 @@ pub struct NewTableState {
     pub list_field: Entity<InputState>,
     pub folder: Entity<InputState>,
     pub desc: Entity<InputState>,
+    pub fields: Vec<EditableField>,
+    pub form: Option<Entity<FieldForm>>,
     pub error: Option<String>,
 }
 
@@ -94,6 +95,7 @@ fn field_label(text: &str, p: &Palette) -> Div {
 pub struct FieldForm {
     pub number: u32,
     pub allow_pk: bool,
+    pub allow_list: bool,
     pub source_table: Option<String>,
     pub catalog: SchemaCatalog,
     pub palette: Palette,
@@ -151,6 +153,7 @@ impl FieldForm {
         cx: &mut Context<Self>,
         number: u32,
         allow_pk: bool,
+        allow_list: bool,
         catalog: SchemaCatalog,
         palette: Palette,
         source_table: Option<String>,
@@ -166,10 +169,11 @@ impl FieldForm {
                 .default_value("")
         });
         let mut draft = FieldDraft::new(number);
-        draft.normalize(&catalog);
+        draft.normalize_excluding(&catalog, source_table.as_deref());
         Self {
             number,
             allow_pk,
+            allow_list,
             source_table,
             catalog,
             palette,
@@ -185,7 +189,7 @@ impl FieldForm {
         let mut d = self.draft.clone();
         d.name = self.name_input.read(cx).value().to_string();
         d.desc = self.desc_input.read(cx).value().to_string();
-        d.to_editable(self.allow_pk, catalog)
+        d.to_editable_for_scope(self.allow_pk, self.allow_list, catalog)
     }
 
     fn target_table(&self) -> Option<TableSchema> {
@@ -194,14 +198,16 @@ impl FieldForm {
 
     fn set_type(&mut self, choice: FieldTypeChoice) {
         self.draft.type_choice = choice;
-        self.draft.normalize(&self.catalog);
+        self.draft
+            .normalize_excluding(&self.catalog, self.source_table.as_deref());
         self.error = None;
     }
 
     fn set_ref_target(&mut self, name: &str) {
         self.draft.ref_table = name.to_string();
         self.draft.filter = FilterDraft::default();
-        self.draft.normalize(&self.catalog);
+        self.draft
+            .normalize_excluding(&self.catalog, self.source_table.as_deref());
         self.clause_editor = None;
         self.error = None;
     }
@@ -523,7 +529,7 @@ impl Render for FieldForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let draft = self.draft.clone();
-        let choices: &[FieldTypeChoice] = if self.allow_pk {
+        let choices: &[FieldTypeChoice] = if self.allow_list {
             &FieldTypeChoice::TABLE_CHOICES
         } else {
             &FieldTypeChoice::OBJECT_CHOICES
@@ -597,7 +603,8 @@ impl Render for FieldForm {
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.draft.scalar = st_copy;
-                            this.draft.normalize(&this.catalog);
+                            this.draft
+                                .normalize_excluding(&this.catalog, this.source_table.as_deref());
                             cx.notify();
                         })),
                     );
@@ -889,9 +896,25 @@ pub(crate) fn open_new_table_dialog(
         list_field,
         folder,
         desc,
+        fields: vec![default_pk_field()],
+        form: None,
         error: None,
     }));
     cx.notify();
+}
+
+/// The default primary key offered when a new table is created inline.
+fn default_pk_field() -> EditableField {
+    EditableField {
+        name: "id".to_string(),
+        number: 1,
+        primary_key: true,
+        auto_increment: true,
+        index: false,
+        export: ExportTarget::Both,
+        desc: "主键 ID".to_string(),
+        field_type: crate::proto_writer::EditableFieldType::Scalar(ScalarType::Int32),
+    }
 }
 
 pub(crate) fn open_table_meta_dialog(
@@ -948,7 +971,8 @@ pub(crate) fn open_add_field_dialog(
     let catalog = app.catalog.clone();
     let palette = app.palette;
     let source = Some(table.name.clone());
-    let form = cx.new(|cx| FieldForm::new(window, cx, number, false, catalog, palette, source));
+    let form =
+        cx.new(|cx| FieldForm::new(window, cx, number, false, true, catalog, palette, source));
     app.dialog = Some(Dialog::AddField(AddFieldState {
         table_name: table.name,
         form,
@@ -969,7 +993,8 @@ pub(crate) fn open_add_object_field_dialog(
     let number = obj.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
     let catalog = app.catalog.clone();
     let palette = app.palette;
-    let form = cx.new(|cx| FieldForm::new(window, cx, number, false, catalog, palette, None));
+    let form =
+        cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, None));
     app.dialog = Some(Dialog::AddObjectField(AddObjectFieldState {
         object_name: obj.name.clone(),
         form,
@@ -1091,7 +1116,13 @@ impl LubanEvoApp {
             Dialog::NewObject(d) => self.render_new_object_dialog(d, p, cx),
         };
         self.dialog = Some(dialog);
-        Some(backdrop("dialog-backdrop", p, cx, card))
+        Some(modal_backdrop(
+            "dialog-backdrop",
+            BackdropTarget::Dialog,
+            p,
+            cx,
+            card,
+        ))
     }
 
     fn render_new_table_dialog(
@@ -1131,10 +1162,176 @@ impl LubanEvoApp {
             row
         };
         let mut body = div().flex().flex_col().gap_2().p_4()
-            .child(div().text_color(p.muted).text_size(px(11.5)).child("创建表并写入 protobuf/tables.proto + SQLite。表默认自带自增整数主键 id；其它表头字段在创建后通过表格工具栏「＋ 添加字段」按需追加（基本类型直接选，枚举 / 对象复用库中定义）。"))
+            .child(div().text_color(p.muted).text_size(px(11.5)).child("创建表并写入 protobuf/tables.proto + SQLite。默认提供一个自增 int32 主键 id，也可以移除后添加自己的主键；表头字段（基本类型 / 枚举 / 引用 / 对象 / 列表）可直接在这里配置，创建后仍可通过「添加字段」继续扩展。"))
             .child(input_row("表名", Input::new(&d.name).small().w(px(230.)).into_any_element(), Some(("行结构名", Input::new(&d.row_name).small().w(px(230.)).into_any_element()))))
             .child(input_row("列表字段名", Input::new(&d.list_field).small().w(px(230.)).into_any_element(), Some(("所在目录", Input::new(&d.folder).small().w(px(230.)).into_any_element()))))
             .child(input_row("表说明", Input::new(&d.desc).small().w_full().into_any_element(), None));
+        let mut fields_col = div()
+            .id("new-table-fields-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .max_h(px(176.))
+            .overflow_y_scroll();
+        for (idx, f) in d.fields.iter().enumerate() {
+            let (ebg, efg) = export_colors(&p, f.export);
+            let mut row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py(px(5.))
+                .rounded(px(5.))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .child(format!("{:>2}", f.number)),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(12.))
+                        .child(f.name.clone()),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_size(px(10.5))
+                        .text_color(p.text2)
+                        .child(describe_editable_type(&f.field_type)),
+                )
+                .child(
+                    div()
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .bg(ebg)
+                        .text_color(efg)
+                        .text_size(px(10.))
+                        .child(f.export.as_str()),
+                );
+            if f.primary_key {
+                row = row.child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(p.accent_soft)
+                        .text_color(p.accent_text)
+                        .text_size(px(10.))
+                        .child(if f.auto_increment {
+                            "PK · 自增"
+                        } else {
+                            "PK"
+                        }),
+                );
+            }
+            if !f.desc.is_empty() {
+                row = row.child(
+                    div()
+                        .text_color(p.muted)
+                        .text_size(px(10.5))
+                        .child(f.desc.clone()),
+                );
+            }
+            row = row.child(
+                div().ml_auto().child(
+                    Button::new(SharedString::from(format!("newtable-rm-{idx}")))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("移除")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(Dialog::NewTable(d)) = this.dialog.as_mut() {
+                                if idx < d.fields.len() {
+                                    d.fields.remove(idx);
+                                    d.error = None;
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+            fields_col = fields_col.child(row);
+        }
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_color(p.text2)
+                                .text_size(px(12.))
+                                .child(format!("表头字段 · {} 个", d.fields.len())),
+                        )
+                        .child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(px(10.5))
+                                .child("必须且只能有一个主键；字段名 / 编号冲突会在保存时校验"),
+                        ),
+                )
+                .child(fields_col),
+        );
+        if let Some(form) = &d.form {
+            body = body.child(
+                div()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(p.panel)
+                    .border_1()
+                    .border_color(p.accent)
+                    .child(form.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .pt_2()
+                            .child(
+                                Button::new("newtable-field-cancel")
+                                    .ghost()
+                                    .small()
+                                    .label("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(Dialog::NewTable(d)) = this.dialog.as_mut() {
+                                            d.form = None;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("newtable-field-ok")
+                                    .primary()
+                                    .small()
+                                    .label("添加此字段")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.save_new_table_field(cx)),
+                                    ),
+                            ),
+                    ),
+            );
+        } else {
+            body = body.child(
+                Button::new("newtable-add-field")
+                    .outline()
+                    .small()
+                    .label("＋ 添加表头字段")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_table_field_form(window, cx)
+                    })),
+            );
+        }
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -1170,7 +1367,7 @@ impl LubanEvoApp {
         modal_card("dialog-new-table", 820., p, cx)
             .child(overlay_header(
                 "新建配置表",
-                "表名 / 行结构名 / 列表字段名使用 Protobuf 标识符；创建即原子校验并落盘",
+                "表元信息 + 初始表头字段；行结构名 / 列表字段名使用 Protobuf 标识符，创建即原子校验并落盘",
                 p,
             ))
             .child(body)
@@ -1756,7 +1953,8 @@ impl LubanEvoApp {
         let number = d.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
         let catalog = self.catalog.clone();
         let palette = self.palette;
-        let form = cx.new(|cx| FieldForm::new(window, cx, number, false, catalog, palette, None));
+        let form =
+            cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, None));
         if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
             d.form = Some(form);
             d.error = None;
@@ -1942,6 +2140,72 @@ impl LubanEvoApp {
         cx.notify();
     }
 
+    fn open_new_table_field_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let number = d.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
+        let catalog = self.catalog.clone();
+        let palette = self.palette;
+        // The new table does not exist in the catalog yet; reference targets are existing tables.
+        let form =
+            cx.new(|cx| FieldForm::new(window, cx, number, true, true, catalog, palette, None));
+        if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
+            d.form = Some(form);
+            d.error = None;
+        }
+        cx.notify();
+    }
+
+    fn save_new_table_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let Some(form) = d.form.clone() else {
+            return;
+        };
+        let result = form.read(cx).to_editable(&self.catalog, cx);
+        match result {
+            Ok(field) => {
+                let duplicate_name = d.fields.iter().any(|f| f.name == field.name);
+                let duplicate_pk = field.primary_key && d.fields.iter().any(|f| f.primary_key);
+                let err = if duplicate_name {
+                    Some(format!("字段名 '{}' 已存在", field.name))
+                } else if duplicate_pk {
+                    Some("配置表只能有一个主键字段，请先移除现有主键（如默认的 id）".to_string())
+                } else {
+                    None
+                };
+                if let Some(err) = err {
+                    if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
+                        d.error = Some(err.clone());
+                    }
+                    form.update(cx, |f, cx| {
+                        f.error = Some(err);
+                        cx.notify();
+                    });
+                    cx.notify();
+                    return;
+                }
+                if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
+                    d.fields.push(field);
+                    d.form = None;
+                    d.error = None;
+                }
+            }
+            Err(err) => {
+                if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
     fn save_new_table(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
             return;
@@ -1951,7 +2215,10 @@ impl LubanEvoApp {
         let list_field = d.list_field.read(cx).value().trim().to_string();
         let folder = normalize_folder(&d.folder.read(cx).value());
         let desc = d.desc.read(cx).value().trim().to_string();
+        let fields = d.fields.clone();
         let mut error: Option<String> = None;
+        let mut pk_name = String::new();
+        let mut field_count = 0usize;
         let result: anyhow::Result<()> = (|| {
             if table_name.is_empty() {
                 anyhow::bail!("请填写表名，例如 EquipmentTable");
@@ -1962,16 +2229,26 @@ impl LubanEvoApp {
             if list_field.is_empty() {
                 anyhow::bail!("请填写列表字段名，例如 equipments");
             }
-            let pk = EditableField {
-                name: "id".to_string(),
-                number: 1,
-                primary_key: true,
-                auto_increment: true,
-                index: false,
-                export: ExportTarget::Both,
-                desc: "主键 ID".to_string(),
-                field_type: crate::proto_writer::EditableFieldType::Scalar(ScalarType::Int32),
-            };
+            if fields.is_empty() {
+                anyhow::bail!("请至少添加一个表头字段，并指定其中的主键字段");
+            }
+            let pk_fields: Vec<&EditableField> = fields.iter().filter(|f| f.primary_key).collect();
+            if pk_fields.is_empty() {
+                anyhow::bail!("表必须有一个主键字段：请添加字段并在字段表单中开启「主键」");
+            }
+            if pk_fields.len() > 1 {
+                anyhow::bail!("表只能有一个主键字段，请移除多余的主键标记");
+            }
+            let mut seen_names = std::collections::HashSet::new();
+            let mut seen_numbers = std::collections::HashSet::new();
+            for f in &fields {
+                if !seen_names.insert(f.name.as_str()) {
+                    anyhow::bail!("字段名 '{}' 重复", f.name);
+                }
+                if !seen_numbers.insert(f.number) {
+                    anyhow::bail!("字段编号 {} 重复", f.number);
+                }
+            }
             let table = crate::proto_writer::EditableTable {
                 name: table_name.clone(),
                 desc,
@@ -1980,7 +2257,9 @@ impl LubanEvoApp {
                 row_message_name: row_name,
             };
             let mut ws = self.workspace.clone();
-            ws.add_table(table, vec![pk])?;
+            field_count = fields.len();
+            pk_name = pk_fields[0].name.clone();
+            ws.add_table(table, fields.clone())?;
             self.persist_workspace(ws, true)
         })();
         if let Err(err) = result {
@@ -2005,7 +2284,10 @@ impl LubanEvoApp {
         self.reload_table();
         self.set_toast(
             false,
-            format!("已创建配置表 {table_name}（默认主键 id）；请用「＋ 添加字段」继续设计表头。"),
+            format!(
+                "已创建配置表 {table_name}（{} 个字段，主键 {}）。",
+                field_count, pk_name
+            ),
         );
         cx.notify();
     }
