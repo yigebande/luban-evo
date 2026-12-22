@@ -5,14 +5,16 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::proto_writer::EditableField;
+use crate::proto_writer::{EditableField, EditableFieldType};
 use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog, TableSchema};
 
 use super::app::{LubanEvoApp, Palette, WorkspaceDbMigration, export_colors};
 use super::components::{
     BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header,
 };
-use super::field_form::{FieldDraft, FieldTypeChoice, describe_editable_type};
+use super::field_form::{
+    FieldDraft, FieldTypeChoice, describe_editable_type, describe_schema_type,
+};
 use super::filter_builder::{FilterClauseDraft, FilterDraft, default_value_for_field};
 use super::table_view::row_pk_json;
 
@@ -23,6 +25,8 @@ pub enum Dialog {
     DeleteTable(DeleteTableState),
     NewRow(NewRowState),
     AddField(AddFieldState),
+    EditField(EditFieldState),
+    DeleteField(DeleteFieldState),
     AddObjectField(AddObjectFieldState),
     NewEnum(EnumFormState),
     NewObject(NewObjectState),
@@ -71,6 +75,21 @@ pub struct AddFieldState {
     pub error: Option<String>,
 }
 
+pub struct EditFieldState {
+    pub table_name: String,
+    pub field_name: String,
+    pub form: Entity<FieldForm>,
+    pub error: Option<String>,
+}
+
+pub struct DeleteFieldState {
+    pub table_name: String,
+    pub field_name: String,
+    pub type_label: String,
+    pub row_count: usize,
+    pub error: Option<String>,
+}
+
 pub struct AddObjectFieldState {
     pub object_name: String,
     pub form: Entity<FieldForm>,
@@ -113,6 +132,7 @@ pub struct FieldForm {
     pub number: u32,
     pub allow_pk: bool,
     pub allow_list: bool,
+    pub original: Option<EditableField>,
     pub source_table: Option<String>,
     pub catalog: SchemaCatalog,
     pub palette: Palette,
@@ -191,6 +211,47 @@ impl FieldForm {
             number,
             allow_pk,
             allow_list,
+            original: None,
+            source_table,
+            catalog,
+            palette,
+            draft,
+            name_input,
+            desc_input,
+            clause_editor: None,
+            error: None,
+        }
+    }
+
+    /// 为已有表头构造编辑表单：名称 / 说明预填，字段编号、主键与自增身份由原字段保留。
+    /// 主键字段的类型控件会锁定，避免改变全库外键与子表 `_parent_id` 的存储类型。
+    pub fn from_existing(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        field: EditableField,
+        catalog: SchemaCatalog,
+        palette: Palette,
+        source_table: Option<String>,
+    ) -> Self {
+        let draft = FieldDraft::from_editable(&field, &catalog);
+        let name_value = field.name.clone();
+        let desc_value = field.desc.clone();
+        let number = field.number;
+        let name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("字段名")
+                .default_value(name_value)
+        });
+        let desc_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("说明")
+                .default_value(desc_value)
+        });
+        Self {
+            number,
+            allow_pk: false,
+            allow_list: true,
+            original: Some(field),
             source_table,
             catalog,
             palette,
@@ -206,7 +267,78 @@ impl FieldForm {
         let mut d = self.draft.clone();
         d.name = self.name_input.read(cx).value().to_string();
         d.desc = self.desc_input.read(cx).value().to_string();
+        if let Some(original) = &self.original {
+            if original.primary_key {
+                let same_scalar = match &original.field_type {
+                    EditableFieldType::Scalar(scalar) => {
+                        d.type_choice == FieldTypeChoice::Scalar && d.scalar == *scalar
+                    }
+                    _ => false,
+                };
+                if !same_scalar {
+                    return Err("主键字段类型不可修改（涉及全库外键与子表关联）".into());
+                }
+                let mut field = d.to_editable_for_scope(true, self.allow_list, catalog)?;
+                field.number = original.number;
+                field.primary_key = original.primary_key;
+                field.auto_increment = original.auto_increment;
+                return Ok(field);
+            }
+            let mut field = d.to_editable_for_scope(false, self.allow_list, catalog)?;
+            field.number = original.number;
+            return Ok(field);
+        }
         d.to_editable_for_scope(self.allow_pk, self.allow_list, catalog)
+    }
+
+    /// 当前草稿是否改变了字段的存储类型（不包括说明、导出端、索引或引用过滤条件）。
+    pub fn changes_storage_type(&self) -> bool {
+        let Some(original) = &self.original else {
+            return false;
+        };
+        let draft = &self.draft;
+        match &original.field_type {
+            EditableFieldType::Scalar(scalar) => {
+                !(draft.type_choice == FieldTypeChoice::Scalar && draft.scalar == *scalar)
+            }
+            EditableFieldType::Enum(name) => {
+                !(draft.type_choice == FieldTypeChoice::Enum && draft.enum_type == *name)
+            }
+            EditableFieldType::Ref {
+                scalar_type,
+                target_table,
+                target_field,
+                ..
+            } => {
+                !(draft.type_choice == FieldTypeChoice::Ref
+                    && draft.ref_scalar == *scalar_type
+                    && draft.ref_table == *target_table
+                    && draft.ref_field == *target_field)
+            }
+            EditableFieldType::Object(name) => {
+                !(draft.type_choice == FieldTypeChoice::Object && draft.object_name == *name)
+            }
+            EditableFieldType::ListScalar(scalar) => {
+                !(draft.type_choice == FieldTypeChoice::ListScalar && draft.scalar == *scalar)
+            }
+            EditableFieldType::ListEnum(name) => {
+                !(draft.type_choice == FieldTypeChoice::ListEnum && draft.enum_type == *name)
+            }
+            EditableFieldType::ListRef {
+                scalar_type,
+                target_table,
+                target_field,
+                ..
+            } => {
+                !(draft.type_choice == FieldTypeChoice::ListRef
+                    && draft.ref_scalar == *scalar_type
+                    && draft.ref_table == *target_table
+                    && draft.ref_field == *target_field)
+            }
+            EditableFieldType::ListObject(name) => {
+                !(draft.type_choice == FieldTypeChoice::ListObject && draft.object_name == *name)
+            }
+        }
     }
 
     fn target_table(&self) -> Option<TableSchema> {
@@ -533,6 +665,10 @@ impl Render for FieldForm {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let draft = self.draft.clone();
+        let type_locked = self
+            .original
+            .as_ref()
+            .is_some_and(|field| field.primary_key);
         let choices: &[FieldTypeChoice] = if self.allow_list {
             &FieldTypeChoice::TABLE_CHOICES
         } else {
@@ -549,10 +685,13 @@ impl Render for FieldForm {
                     choice.label(),
                     selected,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_type(*choice);
-                    cx.notify();
-                })),
+                .disabled(type_locked)
+                .when(!type_locked, |button| {
+                    button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_type(*choice);
+                        cx.notify();
+                    }))
+                }),
             );
         }
 
@@ -1034,6 +1173,60 @@ pub(crate) fn open_add_field_dialog(
     cx.notify();
 }
 
+pub(crate) fn open_edit_field_dialog(
+    app: &mut LubanEvoApp,
+    table_name: &str,
+    field_name: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(field) = app.workspace.table_field(table_name, field_name) else {
+        return;
+    };
+    let catalog = app.catalog.clone();
+    let palette = app.palette;
+    let form = cx.new(|cx| {
+        FieldForm::from_existing(
+            window,
+            cx,
+            field,
+            catalog,
+            palette,
+            Some(table_name.to_string()),
+        )
+    });
+    app.dialog = Some(Dialog::EditField(EditFieldState {
+        table_name: table_name.to_string(),
+        field_name: field_name.to_string(),
+        form,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_delete_field_dialog(
+    app: &mut LubanEvoApp,
+    table_name: &str,
+    field_name: &str,
+    _window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(table) = app.catalog.find_table(table_name) else {
+        return;
+    };
+    let Some(field) = table.find_field(field_name) else {
+        return;
+    };
+    app.dialog = Some(Dialog::DeleteField(DeleteFieldState {
+        table_name: table_name.to_string(),
+        field_name: field_name.to_string(),
+        type_label: describe_schema_type(&field.kind),
+        row_count: app.row_counts.get(table_name).copied().unwrap_or(0),
+        error: None,
+    }));
+    cx.notify();
+}
+
 pub(crate) fn open_add_object_field_dialog(
     app: &mut LubanEvoApp,
     object_name: &str,
@@ -1166,6 +1359,8 @@ impl LubanEvoApp {
             Dialog::DeleteTable(d) => self.render_delete_table_dialog(d, p, cx),
             Dialog::NewRow(d) => self.render_new_row_dialog(d, p, cx),
             Dialog::AddField(d) => self.render_add_field_dialog(d, p, cx),
+            Dialog::EditField(d) => self.render_edit_field_dialog(d, p, cx),
+            Dialog::DeleteField(d) => self.render_delete_field_dialog(d, p, cx),
             Dialog::AddObjectField(d) => self.render_add_object_field_dialog(d, p, cx),
             Dialog::NewEnum(d) => self.render_enum_dialog(d, p, cx),
             Dialog::NewObject(d) => self.render_new_object_dialog(d, p, cx),
@@ -1696,6 +1891,14 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        if d.form.read(cx).changes_storage_type() {
+            body = body.child(
+                div()
+                    .text_color(p.warn)
+                    .text_size(px(11.))
+                    .child("改变类型会重置该列数据"),
+            );
+        }
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -1734,6 +1937,130 @@ impl LubanEvoApp {
                 "",
                 p,
             ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_edit_field_dialog(
+        &mut self,
+        d: &EditFieldState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("edit-field-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("edit-field-save")
+                        .primary()
+                        .small()
+                        .label("保存字段")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_edit_field(cx))),
+                ),
+        );
+        modal_card("dialog-edit-field", 860., p, cx)
+            .child(overlay_header(
+                format!("编辑字段 · {}.{}", d.table_name, d.field_name),
+                "",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_delete_field_dialog(
+        &mut self,
+        d: &DeleteFieldState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_primary_key = self
+            .catalog
+            .find_table(&d.table_name)
+            .and_then(|table| table.find_field(&d.field_name))
+            .is_some_and(|field| field.primary_key);
+        let mut body = div().flex().flex_col().gap_2().p_4().child(
+            div().text_color(p.text2).text_size(px(12.)).child(format!(
+                "删除字段 {}.{}（{}）及其数据，无法撤销。",
+                d.table_name, d.field_name, d.type_label
+            )),
+        );
+        if d.row_count > 0 {
+            body = body.child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(11.5))
+                    .child(format!("当前 {} 行数据", d.row_count)),
+            );
+        }
+        if is_primary_key {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child("主键字段不可删除"),
+            );
+        }
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body =
+            body.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(
+                        Button::new("delete-field-cancel")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-field-confirm")
+                            .danger()
+                            .small()
+                            .disabled(is_primary_key)
+                            .label("删除字段")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_delete_field(window, cx)
+                            })),
+                    ),
+            );
+        modal_card("dialog-delete-field", 520., p, cx)
+            .child(overlay_header("删除字段", "", p))
             .child(body)
             .into_any_element()
     }
@@ -1820,7 +2147,9 @@ impl LubanEvoApp {
             .flex()
             .flex_col()
             .gap_1()
-            .max_h(px(300.))
+            .max_h(px(316.))
+            // 滚动容器会裁剪溢出绘制；留出内边距，避免首尾输入框的焦点光圈被切掉。
+            .p_2()
             .overflow_y_scroll();
         for (idx, (n, num)) in d.variants.iter().enumerate() {
             list = list.child(
@@ -2657,6 +2986,94 @@ impl LubanEvoApp {
                     f.error = Some(msg);
                     cx.notify();
                 });
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_edit_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::EditField(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let table_name = d.table_name.clone();
+        let old_name = d.field_name.clone();
+        let form = d.form.clone();
+        let updated = match form.read(cx).to_editable(&self.catalog, cx) {
+            Ok(field) => field,
+            Err(err) => {
+                if let Some(Dialog::EditField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let new_name = updated.name.clone();
+        let mut workspace = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            workspace.update_table_field(&table_name, &old_name, updated)?;
+            self.persist_workspace_with_migration(
+                workspace,
+                WorkspaceDbMigration::RebuildTable {
+                    table_name: table_name.clone(),
+                },
+            )
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                self.context_menu = None;
+                let toast = if old_name == new_name {
+                    format!("已更新字段 {table_name}.{new_name}")
+                } else {
+                    format!("已将字段 {old_name} 重命名为 {new_name}")
+                };
+                self.set_toast(false, toast);
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(Dialog::EditField(d)) = self.dialog.as_mut() {
+                    d.error = Some(msg.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(msg);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_delete_field(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::DeleteField(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let table_name = d.table_name.clone();
+        let field_name = d.field_name.clone();
+        let mut workspace = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            workspace.delete_table_field(&table_name, &field_name)?;
+            self.persist_workspace_with_migration(
+                workspace,
+                WorkspaceDbMigration::RebuildTable {
+                    table_name: table_name.clone(),
+                },
+            )
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                self.context_menu = None;
+                self.set_toast(false, format!("已删除字段 {table_name}.{field_name}"));
+            }
+            Err(err) => {
+                if let Some(Dialog::DeleteField(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
             }
         }
         cx.notify();

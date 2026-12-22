@@ -502,6 +502,125 @@ impl ProtoWorkspace {
         Ok(())
     }
 
+    pub fn table_field(&self, table_name: &str, field_name: &str) -> Option<EditableField> {
+        let row_name = self
+            .tables
+            .iter()
+            .find(|table| table.name == table_name)?
+            .row_message_name
+            .clone();
+        self.messages
+            .iter()
+            .find(|message| message.name == row_name)?
+            .fields
+            .iter()
+            .find(|field| field.name == field_name)
+            .cloned()
+    }
+
+    /// 修改表头字段。字段编号与主键 / 自增身份保持不变；改名主键时同步更新所有
+    /// 外键和列表引用中的 `target_field`。字段类型的存储兼容性由调用方通过 SQLite
+    /// 快照迁移处理，主键类型则直接禁止变更（涉及全库外键与子表 `_parent_id`）。
+    pub fn update_table_field(
+        &mut self,
+        table_name: &str,
+        field_name: &str,
+        mut updated: EditableField,
+    ) -> Result<()> {
+        validate_proto_field_name(&updated.name, "字段名")?;
+        let row_name = self
+            .tables
+            .iter()
+            .find(|table| table.name == table_name)
+            .map(|table| table.row_message_name.clone())
+            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
+        let msg_idx = self
+            .messages
+            .iter()
+            .position(|message| message.name == row_name)
+            .ok_or_else(|| anyhow::anyhow!("未找到行消息: {row_name}"))?;
+        let field_idx = self.messages[msg_idx]
+            .fields
+            .iter()
+            .position(|field| field.name == field_name)
+            .ok_or_else(|| anyhow::anyhow!("表 {table_name} 中未找到字段 '{field_name}'"))?;
+        let old = self.messages[msg_idx].fields[field_idx].clone();
+
+        updated.number = old.number;
+        if updated.primary_key != old.primary_key || updated.auto_increment != old.auto_increment {
+            bail!("修改字段时不能变更主键或整数自增设置");
+        }
+        if old.primary_key && !editable_field_storage_type_eq(&old.field_type, &updated.field_type)
+        {
+            bail!("主键字段类型不可修改（涉及全库外键与子表关联）");
+        }
+        if self.messages[msg_idx]
+            .fields
+            .iter()
+            .enumerate()
+            .any(|(idx, field)| idx != field_idx && field.name == updated.name)
+        {
+            bail!("表 {table_name} 已存在同名字段 '{}'", updated.name);
+        }
+
+        let mut next_fields = self.messages[msg_idx].fields.clone();
+        next_fields[field_idx] = updated.clone();
+        validate_fields_basic(&row_name, &next_fields, true)?;
+        self.messages[msg_idx].fields = next_fields;
+
+        if old.name != updated.name {
+            for message in &mut self.messages {
+                for field in &mut message.fields {
+                    match &mut field.field_type {
+                        EditableFieldType::Ref {
+                            target_table,
+                            target_field,
+                            ..
+                        }
+                        | EditableFieldType::ListRef {
+                            target_table,
+                            target_field,
+                            ..
+                        } if target_table == table_name && target_field == &old.name => {
+                            *target_field = updated.name.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 删除非主键字段。主键是行身份与外键的基础；涉及它的修改应通过新建表完成。
+    /// 引用过滤条件表达式中若使用旧字段名，后续完整 Schema 校验会拦截并回滚。
+    pub fn delete_table_field(&mut self, table_name: &str, field_name: &str) -> Result<()> {
+        let row_name = self
+            .tables
+            .iter()
+            .find(|table| table.name == table_name)
+            .map(|table| table.row_message_name.clone())
+            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
+        let msg_idx = self
+            .messages
+            .iter()
+            .position(|message| message.name == row_name)
+            .ok_or_else(|| anyhow::anyhow!("未找到行消息: {row_name}"))?;
+        let field_idx = self.messages[msg_idx]
+            .fields
+            .iter()
+            .position(|field| field.name == field_name)
+            .ok_or_else(|| anyhow::anyhow!("表 {table_name} 中未找到字段 '{field_name}'"))?;
+        if self.messages[msg_idx].fields[field_idx].primary_key {
+            bail!("主键字段不可删除");
+        }
+        let mut next_fields = self.messages[msg_idx].fields.clone();
+        next_fields.remove(field_idx);
+        validate_fields_basic(&row_name, &next_fields, true)?;
+        self.messages[msg_idx].fields = next_fields;
+        Ok(())
+    }
+
     pub fn update_table_field_export(
         &mut self,
         table_name: &str,
@@ -905,6 +1024,46 @@ fn editable_field_targets(field_type: &EditableFieldType, table_name: &str) -> b
     match field_type {
         EditableFieldType::Ref { target_table, .. }
         | EditableFieldType::ListRef { target_table, .. } => target_table == table_name,
+        _ => false,
+    }
+}
+
+fn editable_field_storage_type_eq(a: &EditableFieldType, b: &EditableFieldType) -> bool {
+    match (a, b) {
+        (EditableFieldType::Scalar(a), EditableFieldType::Scalar(b)) => a == b,
+        (EditableFieldType::Enum(a), EditableFieldType::Enum(b)) => a == b,
+        (EditableFieldType::Object(a), EditableFieldType::Object(b)) => a == b,
+        (EditableFieldType::ListScalar(a), EditableFieldType::ListScalar(b)) => a == b,
+        (EditableFieldType::ListEnum(a), EditableFieldType::ListEnum(b)) => a == b,
+        (EditableFieldType::ListObject(a), EditableFieldType::ListObject(b)) => a == b,
+        (
+            EditableFieldType::Ref {
+                scalar_type: a_scalar,
+                target_table: a_table,
+                target_field: a_field,
+                ..
+            },
+            EditableFieldType::Ref {
+                scalar_type: b_scalar,
+                target_table: b_table,
+                target_field: b_field,
+                ..
+            },
+        )
+        | (
+            EditableFieldType::ListRef {
+                scalar_type: a_scalar,
+                target_table: a_table,
+                target_field: a_field,
+                ..
+            },
+            EditableFieldType::ListRef {
+                scalar_type: b_scalar,
+                target_table: b_table,
+                target_field: b_field,
+                ..
+            },
+        ) => a_scalar == b_scalar && a_table == b_table && a_field == b_field,
         _ => false,
     }
 }

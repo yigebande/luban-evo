@@ -2,7 +2,7 @@
 
 use gpui_kit::*;
 
-use super::app::{LubanEvoApp, Palette};
+use super::app::{LubanEvoApp, MainView, Palette};
 use super::components::{CODE_FONT, active_palette};
 
 #[derive(Clone, Debug)]
@@ -77,7 +77,7 @@ impl LubanEvoApp {
         self.drag_hover = None;
         let viewport = window.viewport_size();
         let x = f32::from(position.x).clamp(8.0, (f32::from(viewport.width) - 236.0).max(8.0));
-        let y = f32::from(position.y).clamp(8.0, (f32::from(viewport.height) - 252.0).max(8.0));
+        let y = f32::from(position.y).clamp(8.0, (f32::from(viewport.height) - 286.0).max(8.0));
         self.context_menu = Some(TableContextMenu {
             table_name: table_name.to_string(),
             x,
@@ -146,6 +146,14 @@ impl LubanEvoApp {
             }),
         );
         let target = table_name.clone();
+        let structure_item = menu_item("ctx-table-structure", "表结构…", None, false, false, p)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.context_menu = None;
+                this.activate_table(&target, window, cx);
+                this.view = MainView::Schema;
+                cx.notify();
+            }));
+        let target = table_name.clone();
         let rename_item = menu_item("ctx-table-rename", "重命名…", None, false, false, p).on_click(
             cx.listener(move |this, _, window, cx| {
                 this.context_menu = None;
@@ -204,6 +212,7 @@ impl LubanEvoApp {
             .child(header)
             .child(menu_divider(p))
             .child(open_item)
+            .child(structure_item)
             .child(rename_item)
             .child(meta_item);
 

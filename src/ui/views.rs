@@ -39,6 +39,7 @@ impl LubanEvoApp {
         let p = self.palette;
         let inner = match self.view {
             MainView::Table => self.render_table_page(window, cx),
+            MainView::Schema => self.render_table_structure(window, cx),
             MainView::Studio => self.render_studio(window, cx),
         };
         div()
@@ -102,6 +103,18 @@ impl LubanEvoApp {
             .label("表设置")
             .on_click(cx.listener(|this, _, window, cx| {
                 super::dialog::open_table_meta_dialog(this, window, cx);
+            }));
+        let structure_btn = Button::new("table-structure")
+            .outline()
+            .small()
+            .label("表结构")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.view = MainView::Schema;
+                this.editing = None;
+                this.overlay = None;
+                this.dialog = None;
+                this.context_menu = None;
+                cx.notify();
             }));
         let undo_btn = Button::new("table-undo")
             .ghost()
@@ -176,6 +189,7 @@ impl LubanEvoApp {
                     .flex_none()
                     .child(undo_btn)
                     .child(redo_btn)
+                    .child(structure_btn)
                     .child(meta_btn)
                     .child(add_field_btn)
                     .child(add_row_btn),
@@ -693,6 +707,297 @@ impl LubanEvoApp {
             .child(filter_row)
             .child(grid)
             .child(footer)
+            .into_any_element()
+    }
+
+    /// 独立的表结构页：只展示与编辑当前表的顶层表头字段，不混入数据网格操作。
+    fn render_table_structure(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let Some(table) = self.active_table_schema() else {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_color(p.text2)
+                        .text_size(px(18.))
+                        .child("还没有配置表"),
+                )
+                .into_any_element();
+        };
+        let table_name = table.name.clone();
+        let row_count = self
+            .row_counts
+            .get(&table_name)
+            .copied()
+            .unwrap_or(self.total_rows);
+        let title = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .min_w_0()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(19.))
+                    .font_family(CODE_FONT)
+                    .child(table_name.clone()),
+            )
+            .child(tag("表结构", p.accent_soft, p.accent_text, &p))
+            .child(
+                div()
+                    .font_family(CODE_FONT)
+                    .text_size(px(10.5))
+                    .text_color(p.text2)
+                    .bg(p.header)
+                    .border_1()
+                    .border_color(p.border)
+                    .rounded(px(4.))
+                    .px_2()
+                    .py(px(2.))
+                    .flex_none()
+                    .child(format!(
+                        "{} · {}",
+                        table.row_message_name, table.list_field_name
+                    )),
+            );
+        let heading = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .flex_1()
+            .child(title)
+            .when(!table.desc.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_color(p.muted)
+                        .text_size(px(12.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(table.desc.clone()),
+                )
+            });
+        let actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .child(
+                Button::new("schema-back")
+                    .ghost()
+                    .small()
+                    .label("返回数据")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view = MainView::Table;
+                        this.reload_table();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("schema-add-field")
+                    .primary()
+                    .small()
+                    .label("＋ 添加字段")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        super::dialog::open_add_field_dialog(this, window, cx);
+                    })),
+            );
+        let meta = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .text_size(px(11.))
+            .text_color(p.muted)
+            .child(format!("{} 个字段", table.fields.len()))
+            .child("·")
+            .child(format!("{row_count} 行"))
+            .child("·")
+            .child(format!("主键 {}", table.primary_key_field));
+        let column_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .pt_2()
+            .pb_1()
+            .text_size(px(10.5))
+            .text_color(p.muted)
+            .border_b_1()
+            .border_color(p.border)
+            .child(div().w(px(24.)).child("编号"))
+            .child(div().flex_1().child("字段"))
+            .child(div().w(px(110.)).child("操作"));
+
+        let mut list = div()
+            .id("schema-field-list")
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pt_1();
+        for (idx, field) in table.fields.iter().enumerate() {
+            let field_name = field.name.clone();
+            let edit_table = table_name.clone();
+            let edit_field = field_name.clone();
+            let delete_table = table_name.clone();
+            let delete_field = field_name.clone();
+            let (ebg, efg) = export_colors(&p, field.export);
+            let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
+            if field.primary_key {
+                badges = badges.child(tag(
+                    if field.auto_increment {
+                        "PK · 自增"
+                    } else {
+                        "PK"
+                    },
+                    p.accent_soft,
+                    p.accent_text,
+                    &p,
+                ));
+            }
+            if field.index {
+                badges = badges.child(tag("索引", p.header, p.muted, &p));
+            }
+            badges = badges.child(tag(field.export.as_str(), ebg, efg, &p));
+            let kind_label = describe_schema_type(&field.kind);
+            let row = div()
+                .id(SharedString::from(format!("schema-row-{idx}")))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded(px(8.))
+                .bg(p.panel)
+                .border_1()
+                .border_color(p.border)
+                .child(schema_ordinal_badge(field.number as usize, &p))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(CODE_FONT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(12.5))
+                                        .child(field_name),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(CODE_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(p.text2)
+                                        .child(kind_label),
+                                ),
+                        )
+                        .when(!field.desc.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_color(p.muted)
+                                    .text_size(px(11.))
+                                    .child(field.desc.clone()),
+                            )
+                        })
+                        .child(badges),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_none()
+                        .child(
+                            Button::new(SharedString::from(format!("schema-edit-{idx}")))
+                                .outline()
+                                .small()
+                                .label("编辑")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    super::dialog::open_edit_field_dialog(
+                                        this,
+                                        &edit_table,
+                                        &edit_field,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("schema-delete-{idx}")))
+                                .ghost()
+                                .small()
+                                .label(if field.primary_key {
+                                    "主键"
+                                } else {
+                                    "删除"
+                                })
+                                .disabled(field.primary_key)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    super::dialog::open_delete_field_dialog(
+                                        this,
+                                        &delete_table,
+                                        &delete_field,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                );
+            list = list.child(row);
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_4()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .w_full()
+                    .child(heading)
+                    .child(actions),
+            )
+            .child(meta)
+            .child(column_header)
+            .child(list)
             .into_any_element()
     }
 
@@ -1491,8 +1796,8 @@ impl LubanEvoApp {
                                 ),
                             ),
                     );
-                    for field in &obj.fields {
-                        detail = detail.child(schema_field_tree(field, 0, &p));
+                    for (idx, field) in obj.fields.iter().enumerate() {
+                        detail = detail.child(schema_field_tree(field, idx + 1, 0, &p));
                     }
                     detail = detail.child(usage_card(
                         "使用此对象的配置表",
@@ -1554,7 +1859,7 @@ impl LubanEvoApp {
                             en.variants.len()
                         )));
                     let mut list = div().flex().flex_col().gap_1();
-                    for (vname, num) in &en.variants {
+                    for (idx, (vname, num)) in en.variants.iter().enumerate() {
                         list = list.child(
                             div()
                                 .flex()
@@ -1566,6 +1871,7 @@ impl LubanEvoApp {
                                 .bg(p.panel)
                                 .border_1()
                                 .border_color(p.border)
+                                .child(schema_ordinal_badge(idx + 1, &p))
                                 .child(
                                     div()
                                         .font_family(CODE_FONT)
@@ -1666,6 +1972,25 @@ fn tag(label: &str, bg: Hsla, fg: Hsla, _p: &super::app::Palette) -> AnyElement 
         .into_any_element()
 }
 
+fn schema_ordinal_badge(index: usize, p: &super::app::Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.))
+        .h(px(22.))
+        .rounded(px(5.))
+        .bg(p.header)
+        .border_1()
+        .border_color(p.border)
+        .font_family(CODE_FONT)
+        .text_size(px(10.5))
+        .text_color(p.muted)
+        .child(index.to_string())
+        .into_any_element()
+}
+
 fn usage_card(
     title: &str,
     users: &[&TableSchema],
@@ -1715,7 +2040,12 @@ fn usage_card(
         .into_any_element()
 }
 
-fn schema_field_tree(field: &FieldSchema, depth: usize, p: &super::app::Palette) -> AnyElement {
+fn schema_field_tree(
+    field: &FieldSchema,
+    ordinal: usize,
+    depth: usize,
+    p: &super::app::Palette,
+) -> AnyElement {
     let (ebg, efg) = export_colors(p, field.export);
     let is_container = matches!(field.kind, FieldKind::Object(_) | FieldKind::List(_));
     let mut col = div()
@@ -1735,6 +2065,7 @@ fn schema_field_tree(field: &FieldSchema, depth: usize, p: &super::app::Palette)
                 .items_center()
                 .flex_wrap()
                 .gap_2()
+                .child(schema_ordinal_badge(ordinal, p))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1808,14 +2139,14 @@ fn schema_field_tree(field: &FieldSchema, depth: usize, p: &super::app::Palette)
     }
     match &field.kind {
         FieldKind::Object(obj) => {
-            for sub in &obj.fields {
-                col = col.child(schema_field_tree(sub, depth + 1, p));
+            for (idx, sub) in obj.fields.iter().enumerate() {
+                col = col.child(schema_field_tree(sub, idx + 1, depth + 1, p));
             }
         }
         FieldKind::List(item) => {
             if let ListItemKind::Object(obj) = item.as_ref() {
-                for sub in &obj.fields {
-                    col = col.child(schema_field_tree(sub, depth + 1, p));
+                for (idx, sub) in obj.fields.iter().enumerate() {
+                    col = col.child(schema_field_tree(sub, idx + 1, depth + 1, p));
                 }
             }
         }

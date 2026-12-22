@@ -9,3 +9,4 @@
 - [2026-12-21：列表编辑器 Stack Overflow 修复（轻量 Button + 8MB 栈）、撤销/重做、新建表初始字段含主键/列表](./2026-12-21-gpui-followup-stack-undo.md)
 - [2026-12-21：列表项逐字段编辑器（list<object> 修改 / 删除 / 草稿双阶段保存）](./2026-12-21-gpui-list-item-editor.md)
 - [2026-12-22：配置表右键菜单 / 重命名 / 删除 / 拖放，默认白色主题与字体、文案精简](./2026-12-22-table-menu-white-theme.md)
+- [2026-12-22：表结构页 / 字段修改与删除迁移，枚举弹窗光圈修复、对象与枚举序号标号](./2026-12-22-table-structure-and-ui-fixes.md)

@@ -189,9 +189,16 @@ impl ConfigDb {
         Ok(Self { conn })
     }
 
+    /// 当前连接是否启用了 SQLite 原生外键约束（迁移错误路径也应恢复为 true）。
+    pub fn foreign_keys_enabled(&self) -> Result<bool> {
+        let enabled: i64 = self
+            .conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        Ok(enabled != 0)
+    }
+
     /// 根据 SchemaCatalog 在 SQLite 中创建表、外键约束和索引（按拓扑依赖顺序）
     pub fn init_schema(&mut self, catalog: &SchemaCatalog, reset: bool) -> Result<Vec<String>> {
-        let mut ddl_log = Vec::new();
         let tx = self.conn.transaction()?;
 
         if reset {
@@ -204,142 +211,7 @@ impl ConfigDb {
             }
         }
 
-        tx.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS _luban_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            "#,
-        )?;
-
-        for table in &catalog.tables {
-            let main_cols = flatten_fields(&table.fields, "", &[]);
-            let mut col_defs = Vec::new();
-            let mut indexes = Vec::new();
-
-            for col in &main_cols {
-                let mut def = if col.primary_key && col.auto_increment {
-                    format!(r#""{}" INTEGER PRIMARY KEY AUTOINCREMENT"#, col.col_name)
-                } else {
-                    let mut d = format!(r#""{}" {} NOT NULL"#, col.col_name, col.kind.sql_type());
-                    if col.primary_key {
-                        d.push_str(" PRIMARY KEY");
-                    }
-                    d
-                };
-                if let LeafKind::Ref(r) = &col.kind {
-                    def.push_str(&format!(
-                        r#" REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
-                        r.target_table, r.target_field
-                    ));
-                }
-                col_defs.push(def);
-
-                if col.index && !col.primary_key {
-                    indexes.push(format!(
-                        r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
-                        table.name, col.col_name, table.name, col.col_name
-                    ));
-                }
-            }
-
-            let create_main = format!(
-                r#"CREATE TABLE IF NOT EXISTS "{}" ({})"#,
-                table.name,
-                col_defs.join(", ")
-            );
-            tx.execute(&create_main, [])?;
-            ddl_log.push(create_main);
-
-            for idx_sql in indexes {
-                tx.execute(&idx_sql, [])?;
-                ddl_log.push(idx_sql);
-            }
-
-            // 为每个 repeated 字段创建规范化子表（保持顺序 + 完整外键与索引）
-            for (lf, item_kind) in list_fields(table) {
-                let child = child_table_name(&table.name, &lf.name);
-                let mut c_defs = vec![
-                    format!(
-                        r#""_parent_id" {} NOT NULL REFERENCES "{}"("{}") ON DELETE CASCADE ON UPDATE CASCADE"#,
-                        table.primary_key_type.sql_type(),
-                        table.name,
-                        table.primary_key_field
-                    ),
-                    r#""_seq" INTEGER NOT NULL"#.to_string(),
-                ];
-                let mut c_indexes = vec![format!(
-                    r#"CREATE INDEX IF NOT EXISTS "idx_{}_parent" ON "{}"("_parent_id")"#,
-                    child, child
-                )];
-
-                match item_kind {
-                    ListItemKind::Scalar(st) => {
-                        c_defs.push(format!(r#""value" {} NOT NULL"#, st.sql_type()));
-                    }
-                    ListItemKind::Enum(_) => {
-                        c_defs.push(r#""value" INTEGER NOT NULL"#.to_string());
-                    }
-                    ListItemKind::Ref(r) => {
-                        c_defs.push(format!(
-                            r#""value" {} NOT NULL REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
-                            r.scalar_type.sql_type(),
-                            r.target_table,
-                            r.target_field
-                        ));
-                        c_indexes.push(format!(
-                            r#"CREATE INDEX IF NOT EXISTS "idx_{}_value" ON "{}"("value")"#,
-                            child, child
-                        ));
-                    }
-                    ListItemKind::Object(obj) => {
-                        let sub_cols = flatten_fields(&obj.fields, "", &[]);
-                        for sc in sub_cols {
-                            let mut def =
-                                format!(r#""{}" {} NOT NULL"#, sc.col_name, sc.kind.sql_type());
-                            if let LeafKind::Ref(r) = &sc.kind {
-                                def.push_str(&format!(
-                                    r#" REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
-                                    r.target_table, r.target_field
-                                ));
-                            }
-                            c_defs.push(def);
-                            if sc.index {
-                                c_indexes.push(format!(
-                                    r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
-                                    child, sc.col_name, child, sc.col_name
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                c_defs.push(r#"PRIMARY KEY ("_parent_id", "_seq")"#.to_string());
-                let create_child = format!(
-                    r#"CREATE TABLE IF NOT EXISTS "{child}" ({})"#,
-                    c_defs.join(", ")
-                );
-                tx.execute(&create_child, [])?;
-                ddl_log.push(create_child);
-
-                for idx_sql in c_indexes {
-                    tx.execute(&idx_sql, [])?;
-                    ddl_log.push(idx_sql);
-                }
-            }
-        }
-
-        let table_names: Vec<&str> = catalog.tables.iter().map(|t| t.name.as_str()).collect();
-        tx.execute(
-            "INSERT INTO _luban_meta(key, value) VALUES ('package', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [&catalog.package],
-        )?;
-        tx.execute(
-            "INSERT INTO _luban_meta(key, value) VALUES ('tables', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [serde_json::to_string(&table_names)?],
-        )?;
-
+        let ddl_log = create_schema_objects(&tx, catalog)?;
         tx.commit()?;
         Ok(ddl_log)
     }
@@ -404,6 +276,134 @@ impl ConfigDb {
 
         tx.commit()?;
         Ok(ddl_log)
+    }
+
+    /// 表头字段被修改 / 删除后，把 SQLite 迁移到新 Schema：先读取所有表的完整 JSON 数据快照，
+    /// 再在单事务内按新 Schema 重建表、子表与索引并逐表回灌。改名 / 改说明 / 改导出端 / 改索引
+    /// 会保留原列数据；只有类型改变的新字段使用该类型的默认值（数值 0、Bool false、空列表等）。
+    /// 外键检查在提交前执行；连接上的 `PRAGMA foreign_keys` 无论成功失败都会恢复为 ON。
+    pub fn migrate_table_schema(
+        &mut self,
+        old_catalog: &SchemaCatalog,
+        new_catalog: &SchemaCatalog,
+        changed_table: &str,
+    ) -> Result<Vec<String>> {
+        let old_table = old_catalog
+            .find_table(changed_table)
+            .ok_or_else(|| anyhow!("旧 Schema 中未找到配置表: {changed_table}"))?;
+        let new_table = new_catalog
+            .find_table(changed_table)
+            .ok_or_else(|| anyhow!("新 Schema 中未找到配置表: {changed_table}"))?;
+
+        let mut snapshots: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
+        for table in &old_catalog.tables {
+            let rows = query_rows_conn(&self.conn, table, None, None)
+                .with_context(|| format!("读取旧表 {} 数据快照失败", table.name))?;
+            snapshots.insert(table.name.clone(), rows);
+        }
+
+        let mut defaults: BTreeMap<String, JsonValue> = BTreeMap::new();
+        for field in &new_table.fields {
+            let storage_compatible = old_table
+                .fields
+                .iter()
+                .any(|old| old.number == field.number && same_field_storage_shape(old, field));
+            if !storage_compatible {
+                defaults.insert(
+                    field.name.clone(),
+                    self.default_json_for_kind(new_catalog, &field.kind, &field.name)?,
+                );
+            }
+        }
+        let old_rows = snapshots.remove(changed_table).unwrap_or_default();
+        snapshots.insert(
+            changed_table.to_string(),
+            transform_rows_for_changed_schema(old_table, new_table, old_rows, &defaults),
+        );
+
+        self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let result: Result<Vec<String>> = (|| {
+            let tx = self.conn.transaction()?;
+            for table in old_catalog.tables.iter().rev() {
+                for (lf, _) in list_fields(table) {
+                    let child = child_table_name(&table.name, &lf.name);
+                    tx.execute_batch(&format!(r#"DROP TABLE IF EXISTS "{}""#, child))?;
+                }
+                tx.execute_batch(&format!(r#"DROP TABLE IF EXISTS "{}""#, table.name))?;
+            }
+            let ddl_log = create_schema_objects(&tx, new_catalog)?;
+            for table in &new_catalog.tables {
+                if let Some(rows) = snapshots.get(&table.name) {
+                    for (idx, row) in rows.iter().enumerate() {
+                        upsert_row_tx(&tx, new_catalog, table, row).with_context(|| {
+                            format!("重建 {} 第 {} 行失败", table.name, idx + 1)
+                        })?;
+                    }
+                }
+            }
+            validate_all_tx(&tx, new_catalog)?;
+            tx.commit()?;
+            Ok(ddl_log)
+        })();
+        let pragma_result = self.conn.execute_batch("PRAGMA foreign_keys = ON;");
+        match (result, pragma_result) {
+            (Ok(log), Ok(())) => Ok(log),
+            (Err(err), _) => Err(err),
+            (Ok(_), Err(err)) => Err(err.into()),
+        }
+    }
+
+    fn default_json_for_kind(
+        &self,
+        catalog: &SchemaCatalog,
+        kind: &FieldKind,
+        field_label: &str,
+    ) -> Result<JsonValue> {
+        Ok(match kind {
+            FieldKind::Scalar(scalar) => match scalar {
+                ScalarType::Int32
+                | ScalarType::Int64
+                | ScalarType::Uint32
+                | ScalarType::Uint64 => JsonValue::from(0),
+                ScalarType::Float | ScalarType::Double => JsonValue::from(0.0),
+                ScalarType::Bool => JsonValue::Bool(false),
+                ScalarType::String => JsonValue::String(String::new()),
+                ScalarType::Bytes => JsonValue::Array(Vec::new()),
+            },
+            FieldKind::Enum(en) => JsonValue::String(
+                en.variants
+                    .iter()
+                    .find(|(_, number)| *number == 0)
+                    .or_else(|| en.variants.first())
+                    .map(|(name, _)| name.clone())
+                    .unwrap_or_default(),
+            ),
+            FieldKind::Ref(reference) => self
+                .query_ref_candidates(catalog, reference)?
+                .into_iter()
+                .next()
+                .map(|candidate| candidate.pk_json)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "字段 '{field_label}' 是引用字段，但目标表没有满足条件的候选行，无法生成默认值"
+                    )
+                })?,
+            FieldKind::Object(object) => {
+                let mut map = JsonMap::new();
+                for field in &object.fields {
+                    map.insert(
+                        field.name.clone(),
+                        self.default_json_for_kind(
+                            catalog,
+                            &field.kind,
+                            &format!("{field_label}.{}", field.name),
+                        )?,
+                    );
+                }
+                JsonValue::Object(map)
+            }
+            FieldKind::List(_) => JsonValue::Array(Vec::new()),
+        })
     }
 
     /// 在 SQLite 中原子重命名主表及其 repeated 子表。SQLite 会同步改写其他表外键里的
@@ -1051,6 +1051,216 @@ impl ConfigDb {
         validate_all_conn(&self.conn, catalog, &mut report)?;
         Ok(report)
     }
+}
+
+/// 在当前连接 / 事务中创建 catalog 的全部表、子表、索引并刷新 `_luban_meta`。
+/// 不开启 / 提交事务，调用方决定原子边界（`init_schema` 与字段迁移共用）。
+fn create_schema_objects(conn: &Connection, catalog: &SchemaCatalog) -> Result<Vec<String>> {
+    let mut ddl_log = Vec::new();
+
+    conn.execute_batch(
+        r#"
+    CREATE TABLE IF NOT EXISTS _luban_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    )?;
+
+    for table in &catalog.tables {
+        let main_cols = flatten_fields(&table.fields, "", &[]);
+        let mut col_defs = Vec::new();
+        let mut indexes = Vec::new();
+
+        for col in &main_cols {
+            let mut def = if col.primary_key && col.auto_increment {
+                format!(r#""{}" INTEGER PRIMARY KEY AUTOINCREMENT"#, col.col_name)
+            } else {
+                let mut d = format!(r#""{}" {} NOT NULL"#, col.col_name, col.kind.sql_type());
+                if col.primary_key {
+                    d.push_str(" PRIMARY KEY");
+                }
+                d
+            };
+            if let LeafKind::Ref(r) = &col.kind {
+                def.push_str(&format!(
+                    r#" REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
+                    r.target_table, r.target_field
+                ));
+            }
+            col_defs.push(def);
+
+            if col.index && !col.primary_key {
+                indexes.push(format!(
+                    r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
+                    table.name, col.col_name, table.name, col.col_name
+                ));
+            }
+        }
+
+        let create_main = format!(
+            r#"CREATE TABLE IF NOT EXISTS "{}" ({})"#,
+            table.name,
+            col_defs.join(", ")
+        );
+        conn.execute(&create_main, [])?;
+        ddl_log.push(create_main);
+
+        for idx_sql in indexes {
+            conn.execute(&idx_sql, [])?;
+            ddl_log.push(idx_sql);
+        }
+
+        // 为每个 repeated 字段创建规范化子表（保持顺序 + 完整外键与索引）
+        for (lf, item_kind) in list_fields(table) {
+            let child = child_table_name(&table.name, &lf.name);
+            let mut c_defs = vec![
+                format!(
+                    r#""_parent_id" {} NOT NULL REFERENCES "{}"("{}") ON DELETE CASCADE ON UPDATE CASCADE"#,
+                    table.primary_key_type.sql_type(),
+                    table.name,
+                    table.primary_key_field
+                ),
+                r#""_seq" INTEGER NOT NULL"#.to_string(),
+            ];
+            let mut c_indexes = vec![format!(
+                r#"CREATE INDEX IF NOT EXISTS "idx_{}_parent" ON "{}"("_parent_id")"#,
+                child, child
+            )];
+
+            match item_kind {
+                ListItemKind::Scalar(st) => {
+                    c_defs.push(format!(r#""value" {} NOT NULL"#, st.sql_type()));
+                }
+                ListItemKind::Enum(_) => {
+                    c_defs.push(r#""value" INTEGER NOT NULL"#.to_string());
+                }
+                ListItemKind::Ref(r) => {
+                    c_defs.push(format!(
+                    r#""value" {} NOT NULL REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
+                    r.scalar_type.sql_type(),
+                    r.target_table,
+                    r.target_field
+                ));
+                    c_indexes.push(format!(
+                        r#"CREATE INDEX IF NOT EXISTS "idx_{}_value" ON "{}"("value")"#,
+                        child, child
+                    ));
+                }
+                ListItemKind::Object(obj) => {
+                    let sub_cols = flatten_fields(&obj.fields, "", &[]);
+                    for sc in sub_cols {
+                        let mut def =
+                            format!(r#""{}" {} NOT NULL"#, sc.col_name, sc.kind.sql_type());
+                        if let LeafKind::Ref(r) = &sc.kind {
+                            def.push_str(&format!(
+                                r#" REFERENCES "{}"("{}") ON DELETE RESTRICT ON UPDATE CASCADE"#,
+                                r.target_table, r.target_field
+                            ));
+                        }
+                        c_defs.push(def);
+                        if sc.index {
+                            c_indexes.push(format!(
+                                r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
+                                child, sc.col_name, child, sc.col_name
+                            ));
+                        }
+                    }
+                }
+            }
+
+            c_defs.push(r#"PRIMARY KEY ("_parent_id", "_seq")"#.to_string());
+            let create_child = format!(
+                r#"CREATE TABLE IF NOT EXISTS "{child}" ({})"#,
+                c_defs.join(", ")
+            );
+            conn.execute(&create_child, [])?;
+            ddl_log.push(create_child);
+
+            for idx_sql in c_indexes {
+                conn.execute(&idx_sql, [])?;
+                ddl_log.push(idx_sql);
+            }
+        }
+    }
+
+    let table_names: Vec<&str> = catalog.tables.iter().map(|t| t.name.as_str()).collect();
+    conn.execute(
+    "INSERT INTO _luban_meta(key, value) VALUES ('package', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [&catalog.package],
+)?;
+    conn.execute(
+    "INSERT INTO _luban_meta(key, value) VALUES ('tables', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [serde_json::to_string(&table_names)?],
+)?;
+
+    Ok(ddl_log)
+}
+
+fn same_field_storage_shape(old: &FieldSchema, new: &FieldSchema) -> bool {
+    same_storage_kind(&old.kind, &new.kind)
+}
+
+/// 比较两个字段是否共享同一种 SQLite 存储形态；引用过滤条件、说明、导出端、
+/// 索引等元数据变化不需要重置原列的值。
+fn same_storage_kind(old: &FieldKind, new: &FieldKind) -> bool {
+    match (old, new) {
+        (FieldKind::Scalar(a), FieldKind::Scalar(b)) => a == b,
+        (FieldKind::Enum(a), FieldKind::Enum(b)) => a.proto_type_name == b.proto_type_name,
+        (FieldKind::Ref(a), FieldKind::Ref(b)) => {
+            a.scalar_type == b.scalar_type
+                && a.target_table == b.target_table
+                && a.target_field == b.target_field
+        }
+        (FieldKind::Object(a), FieldKind::Object(b)) => a.name == b.name,
+        (FieldKind::List(a), FieldKind::List(b)) => match (a.as_ref(), b.as_ref()) {
+            (ListItemKind::Scalar(a), ListItemKind::Scalar(b)) => a == b,
+            (ListItemKind::Enum(a), ListItemKind::Enum(b)) => {
+                a.proto_type_name == b.proto_type_name
+            }
+            (ListItemKind::Ref(a), ListItemKind::Ref(b)) => {
+                a.scalar_type == b.scalar_type
+                    && a.target_table == b.target_table
+                    && a.target_field == b.target_field
+            }
+            (ListItemKind::Object(a), ListItemKind::Object(b)) => a.name == b.name,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn transform_rows_for_changed_schema(
+    old_table: &TableSchema,
+    new_table: &TableSchema,
+    rows: Vec<JsonValue>,
+    defaults: &BTreeMap<String, JsonValue>,
+) -> Vec<JsonValue> {
+    let old_by_number: BTreeMap<u32, &FieldSchema> = old_table
+        .fields
+        .iter()
+        .map(|field| (field.number, field))
+        .collect();
+    rows.into_iter()
+        .map(|row| {
+            let old_object = row.as_object().cloned().unwrap_or_default();
+            let mut next = JsonMap::new();
+            for field in &new_table.fields {
+                let value = match old_by_number.get(&field.number).copied() {
+                    Some(old_field) if same_field_storage_shape(old_field, field) => old_object
+                        .get(&old_field.name)
+                        .cloned()
+                        .unwrap_or(JsonValue::Null),
+                    _ => defaults
+                        .get(&field.name)
+                        .cloned()
+                        .unwrap_or(JsonValue::Null),
+                };
+                next.insert(field.name.clone(), value);
+            }
+            JsonValue::Object(next)
+        })
+        .collect()
 }
 
 fn explicit_index_names(tx: &Transaction<'_>, table_name: &str) -> Result<Vec<String>> {

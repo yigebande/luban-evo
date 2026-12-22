@@ -141,6 +141,7 @@ pub fn export_colors(p: &Palette, target: ExportTarget) -> (Hsla, Hsla) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MainView {
     Table,
+    Schema,
     Studio,
 }
 
@@ -157,6 +158,7 @@ pub(crate) enum WorkspaceDbMigration {
     Sync,
     RenameTable { old_name: String, new_name: String },
     DropTable { table_name: String },
+    RebuildTable { table_name: String },
 }
 
 pub struct SearchState {
@@ -1089,6 +1091,12 @@ impl LubanEvoApp {
                         .with_context(|| format!("删除数据库表 {table_name} 失败"))?;
                     self.db.validate_all(&new_catalog)?;
                 }
+                WorkspaceDbMigration::RebuildTable { table_name } => {
+                    self.db
+                        .migrate_table_schema(&old_catalog, &new_catalog, table_name)
+                        .with_context(|| format!("重建配置表 {table_name} 的 SQLite 结构失败"))?;
+                    self.db.validate_all(&new_catalog)?;
+                }
             }
             Ok(new_catalog)
         })();
@@ -1520,11 +1528,14 @@ impl LubanEvoApp {
         let p = self.palette;
         let breadcrumb = match self.view {
             MainView::Studio => "对象 / 枚举库".to_string(),
-            MainView::Table => match self.active_table_schema() {
+            MainView::Table | MainView::Schema => match self.active_table_schema() {
                 Some(t) => {
                     let mut parts: Vec<String> =
                         t.folder_segments().iter().map(|s| s.to_string()).collect();
                     parts.push(t.name.clone());
+                    if self.view == MainView::Schema {
+                        parts.push("表结构".to_string());
+                    }
                     parts.join("  /  ")
                 }
                 None => "配置表".to_string(),
