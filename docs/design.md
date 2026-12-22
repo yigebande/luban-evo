@@ -99,58 +99,70 @@ flowchart LR
 
 ---
 
-## 6. 可视化编辑器（Rust GPUI 实现，参考 DBX 风格）
+## 6. 可视化编辑器（Rust GPUI 实现：Zed 层级 + DBX 密度）
 
 入口：`luban-evo ui [--table <TableName>]`；启动参数 `--proto-dir / --tables-proto / --db` 与 CLI 其他命令一致。
 详细操作见 [ui-guide.md](ui-guide.md)。
 
-视觉技术栈：**Rust GPUI**。依赖 `gpui-kit 1.0`（底层 `gpui 0.3.0` + `gpui-component`），采用保留模式视图（`Entity<V>` + `Render`）与 GPUI 输入实体（`InputState`）。默认是白色紧凑工作台：纯白画布 + 近白侧栏、高密度 typed 单元格网格、右侧属性抽屉，蓝色只做强调；中文正文 **Noto Sans SC**，英文代码 / 标识符 **Consolas**。可会话内切到暗色。
+视觉技术栈：**Rust GPUI**。依赖 `gpui-kit 1.0`（底层 `gpui 0.3.0` + `gpui-component`），采用保留模式视图（`Entity<V>` + `Render`）与 GPUI 输入实体（`InputState`）。布局参考 Zed：36px 菜单栏、46px 活动栏、248px 配置库侧栏、标签栏、编辑器画布、344px 属性抽屉、26px 状态栏；数据密度参考 DBX。默认浅色（白色画布 + 浅灰工作区外壳），可会话内切到中性暗色。中文正文 **Noto Sans SC**，英文代码 / 标识符 **Consolas**。
 
 ### 6.1 模块划分（`src/ui/`）
 
 | 模块 | 职责 |
 | :--- | :--- |
-| `mod.rs` | 模块入口、`EditorConfig`、`run_editor`：`gpui_kit::application().with_assets(...).run(...)`，`gpui_kit::init` + `components::sync_gpui_theme` + `gpui_kit::open_window` 创建窗口并注入常驻 `InputState` |
-| `components.rs` | 低栈帧基础组件：轻量 `Button` 构造器（drop-in 替代 `gpui_component::Button`，渲染 `Stateful<Div>` + 本地白色 / 深色调色板）、`ui_btn` / `ui_chip` / `pill`、`icon_button`（22px 方形悬停提示图标按钮）+ `TextTooltip`、`modal_backdrop` / `modal_card` / `overlay_header`；字体常量 `UI_FONT` / `CODE_FONT`；`sync_gpui_theme` 将 gpui-component 的 Input / Focus Ring / Scrollbar 主题同步到本地 Palette |
-| `app.rs` | 根视图 `LubanEvoApp`（`Render`）：状态、重载/排序/筛选/全局搜索、原子保存 `persist_workspace`；行级 UndoStack（撤销/重做、Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y）；顶栏、左侧库树/连接卡、状态栏、GPUI 事件订阅、Ctrl+K/Esc 快捷键 |
-| `views.rs` | 主面板：DBX 风格数据表格（typed 表头、导出端按钮、行选中、内联 Input 编辑、横向/纵向滚动、空态）、`撤销/重做` 与 `表结构` 按钮、表标题行可点击的表说明内联编辑、右侧属性抽屉（字段卡、枚举/引用/列表操作、反向引用、删除保护）、对象/枚举库（字段 / 枚举项带 `1..N` 序号标号）；独立 `render_table_structure` 表结构页（顺序徽标、`#N` 字段标签、类型、约束、拖放 / `↑↓` 重排、编辑 / 删除 / 添加、未保存 / 重置 / 保存） |
-| `table_actions.rs` | 配置表管理：侧栏右键菜单 `TableContextMenu`、拖放载荷 `TableDragPayload` / 预览 `TableDragPreview` / 落点 `TableDropHover`、拖放完成后的顺序与目录持久化入口 |
-| `folder_actions.rs` | 侧栏目录行 / 根目录空白处右键菜单 `FolderContextMenu { folder: Option<String>, x, y }`（目录：新建子目录 / 重命名 / 删除目录；根目录：新建表 / 新建目录）+ `open_folder_context_menu` / `open_root_context_menu` / `render_folder_context_menu`；目录操作对话框的入口位于 `dialog.rs` |
-| `overlays.rs` | GPUI 浮层：`Ctrl+K` 全局搜索（结果仅 #ID 与 name）、枚举选择器、按条件过滤的引用候选、导出端菜单、标量值编辑、列表编辑（列表增删 / 编辑项的入口 + 按类型添加；对象项摘要会解析引用名称）；`Overlay::ListItem` 承载列表项编辑 |
-| `item_editor.rs` | 列表项编辑器 `ListItemEditorState`：把某一项（`list<object>` 的字段树或标量/枚举/引用根值）拆成 `ItemLeafEditor` 叶子（Scalar / Bool / Enum / Ref，支持嵌套对象展平）；引用候选用 `query_ref_candidates` 预取并按条件过滤；保存 / 取消返回父 `ListEditorState` 草稿，不改动其它未保存项 |
-| `dialog.rs` | GPUI 弹窗与表单：`FieldForm`（独立 `Entity` 视图：类型/枚举/对象/引用 chips、导出端、条件列表；`allow_pk` / `allow_list` 控制主键与列表可选范围；`from_existing` 预填已有字段并锁定主键身份 / 类型）、`ClauseEditor` 条件构造器，新建表（可在弹窗里直接配置初始字段与主键）、目录新建 / 重命名 / 删除确认、表重命名、表删除确认、新增非自增主键行、添加字段、编辑字段、删除字段确认、添加对象字段、枚举编辑、新建值对象 |
-| `field_form.rs` | 与 UI 框架无关的字段草稿模型 `FieldDraft`/`FieldTypeChoice`：`normalize` / `normalize_excluding`（引用自动避开源表）、`to_editable_for_scope(allow_pk, allow_list, catalog)` 中文校验、类型描述与默认标量 |
-| `filter_builder.rs` | 与 UI 框架无关的引用条件草稿模型 `FilterDraft`/`FilterClauseDraft` 与表达式生成 |
-| `table_view.rs` | 与 UI 框架无关的网格视图模型：对象展平列、列定义/可排序判断、单元格显示（#id 名称 / 列表摘要 + 引用名称解析）、JSON 路径、标量解析、`UndoStack`/`UndoEntry` 数据模型、单元测试 |
+| `mod.rs` | 模块入口、`EditorConfig`、`run_editor`：`gpui_kit::application().with_assets(AllAssets).run(...)`，`gpui_kit::init` + `components::sync_gpui_theme` + `open_window` 创建窗口并注入常驻 `InputState`（侧栏筛选、快速筛选、全局搜索） |
+| `commands.rs` | 应用命令注册表 `AppCommand`：菜单 / 键盘 / 帮助页共享同一份 Enabled / Checked / Shortcut 定义与 `execute_command`；纯函数 `command_for_shortcut` 及单元测试；命令执行前的统一编辑 flush 与 modal 门禁 |
+| `menus.rs` | 顶部菜单栏（`TopMenu`、`render_menu_bar`）、下拉菜单与 backdrop（`render_menu_overlay`）、菜单条目构建；共享右键菜单 `menu_item` / `menu_divider` 与 `popover_shadow` 视觉 |
+| `tabs.rs` | 工作区标签页：`WorkspaceTab::{Table(TableTabState), Studio}`；每表独立筛选 / 排序 / 选中行 / 属性抽屉 / Undo；`open_table_tab` / `open_studio_tab` / `switch_to_tab` / `close_tab` / `cycle_tab` / `retarget_table_tab` / `remove_table_tabs` / `clear_all_row_history`；`render_tab_strip`（图标、草稿圆点、关闭、新建） |
+| `components.rs` | 低栈帧基础组件：轻量 `Button`（支持可选 Lucide 图标，替代 gpui_component 的巨型 Button，避免 Windows debug 栈溢出）、`ui_btn` / `ui_chip` / `icon_button` / `TextTooltip`、`icon()` 统一尺寸着色、`popover_shadow`、`modal_backdrop` / `modal_card` / `overlay_header`；`UI_FONT` / `CODE_FONT`；`sync_gpui_theme` 同步 gpui-component 主题 |
+| `app.rs` | 根视图 `LubanEvoApp`（`Render`）：状态、`all_rows` + `row_indices` 数据快照、重载 / 排序 / 内存快速筛选 / 全局搜索、原子保存 `persist_workspace`、行级 Undo；活动栏、配置库侧栏与目录树、状态栏、菜单/弹窗接线、`flush_pending_edits`、快捷键分派；`collect_ref_targets` 引用目标收集与 `refresh_display_names_for` |
+| `views.rs` | 主面板：`render_table_page`（面包屑 + 可编辑表说明 + 历史/结构/新增行操作、快速筛选工具条、弹性列宽表头、`uniform_list` 虚拟行与 `render_grid_row`、空态）、`render_table_structure`（扁平字段面板、草稿、拖放 / ↑↓、显式保存）、`render_inspector`（扁平键值字段、枚举/引用/列表入口、反向引用、固定删除 footer）、`render_studio`（对象与枚举库）；字段 / 枚举使用方与辅助单测 |
+| `schema_editor.rs` | 表结构草稿：`TableSchemaDraft { original_fields, fields, error }`、`from_workspace`、`is_dirty`、`move_field`（拖放 / ↑↓ 的统一索引语义）、`ensure_schema_draft`、`sync_schema_drafts`、`open_table_structure`、`discard_schema_draft`、`save_schema_draft`、`finish_schema_field_drag` 与移动单测 |
+| `table_actions.rs` | 配置表管理：侧栏表行右键菜单 `TableContextMenu`、表拖放载荷 / 预览 / 落点 `TableDragPayload` / `TableDragPreview` / `TableDropHover`、`move_table_to_folder` 与显示顺序持久化 |
+| `folder_actions.rs` | 目录行 / 根目录右键菜单 `FolderContextMenu { folder: Option<String>, x, y }` 与打开/渲染入口；目录 CRUD 在 `dialog.rs`，持久化在 `proto_writer.rs` |
+| `overlays.rs` | 浮层：`Ctrl+K` 全局搜索（主键 ID / 名称 / 所属表与目录、`↑↓` 捕获、结果计数）、枚举选择器、按条件过滤的引用候选、导出端菜单、标量值编辑、列表编辑与 `Overlay::ListItem` |
+| `item_editor.rs` | 列表项编辑器 `ListItemEditorState`：`list<object>` 字段树或标量/枚举/引用根值拆成 `ItemLeafEditor`（Scalar / Bool / Enum / Ref）；引用候选按条件预取；保存 / 取消返回父 `ListEditorState` 草稿，不改其它未保存项 |
+| `dialog.rs` | 全部配置弹窗与 `FieldForm` / `ClauseEditor`：新建表（初始字段）、目录 / 表重命名与删除确认、新增行、添加 / 编辑 / 删除字段、对象字段、枚举、值对象、快捷键与关于（`Dialog::Help`）；打开弹窗聚焦首个输入；草稿模式与立即模式均保留错误；类型变更警告；子表单打开时禁用外层创建 |
+| `field_form.rs` | 字段草稿模型 `FieldDraft` / `FieldTypeChoice`：`normalize` / `normalize_excluding`（引用避开源表）、`to_editable_for_scope` 校验、`original_filter` 无损粘性、类型描述与默认值 |
+| `filter_builder.rs` | 引用条件草稿 `FilterDraft` / `FilterClauseDraft`；字符串表达式转义（`'` → `''`）与往返单测 |
+| `table_view.rs` | 网格视图模型：对象展平列、排序判断、单元格显示（#id 名称 / 列表摘要 + 引用名称解析）、JSON 路径、标量解析、`UndoStack` / `UndoEntry` 与单测 |
 
 ### 6.2 关键数据流
 
 ```mermaid
 flowchart LR
-    UI["GPUI 视图<br/>views / overlays / dialog / FieldForm"] --> WS["ProtoWorkspace 草稿"]
+    CMD["AppCommand / 快捷键 / 菜单"] --> GRD["flush_pending_edits<br/>提交单元格 / 表说明"]
+    GRD --> ACT["标签 / 视图 / 数据动作"]
+    ACT --> WS["ProtoWorkspace 草稿"]
     WS --> STG["validate_and_save<br/>暂存目录编译校验"]
     STG --> SYNC["SQLite 迁移<br/>sync_schema / rename_table / drop_table / migrate_table_schema"]
-    SYNC --> VAL["validate_all<br/>外键/条件/枚举/空引用"]
-    VAL --> OK["提交：catalog/workspace 更新<br/>目录/行数/详情状态刷新"]
-    STG -. 任一步失败 .-> RB["回滚 .proto 与 SQLite 备份<br/>保留弹窗错误提示"]
-    UI --> DB["ConfigDb：upsert_row / delete_row<br/>query_rows_sorted / global_search / find_backlinks"]
+    SYNC --> VAL["validate_all<br/>外键 / 条件 / 枚举 / 空引用"]
+    VAL --> OK["提交：catalog / workspace / 标签 / 行快照刷新"]
+    STG -. 任一步失败 .-> RB["回滚 .proto 与 SQLite 备份<br/>保留弹窗或草稿错误"]
+    ACT --> DB["ConfigDb：upsert_row / delete_row<br/>query_rows_sorted / global_search / find_backlinks"]
+    DB --> SNAP["all_rows 行快照<br/>row_indices 可见索引"]
+    SNAP --> GRID["uniform_list 虚拟网格<br/>快速筛选 = 重建 row_indices（0 SQL）"]
 ```
 
 ### 6.3 关键约定与安全边界
 
-- **导出端（`FieldMeta.export`）**：取值 `c` / `s` / `c,s`，缺省 `c,s`；表头第二行下拉直接写回 proto；`export --scope` / `codegen --scope` 按端裁剪字段（主键永远保留）。
-- **表头索引可搜索**：全局搜索对整数主键走等值 + 文本前缀匹配，对 `name` 走 `LIKE` 索引友好匹配；命中按「主键精确 > 主键模糊/名称」排序；结果只显示主键 ID 与 name（表名只出现在悬停提示）。
-- **排序**：仅基本类型（非 bytes）与枚举列可排；枚举按整数编号排序以保持 `Unknown < White < ...` 的语义顺序；引用/列表列不参与排序。
-- **结构编辑边界**：配置表本身支持重命名、删除、拖放排序与改目录；每个表有独立表结构页，可重排、修改、删除 **顶层字段**（主键不可删除，主键类型、主键标记、自增标记与字段编号不可改）。值对象、枚举类型仍不支持删除 / 改名（值对象可追加字段、枚举项可增改）。表重命名会同步更新引用目标、SQLite 主表 / repeated 子表 / 外键 / 索引与元数据；仍被其他表或值对象引用、或为最后一张表时禁止删除。字段改名保留数据，字段类型变更只重置该字段为新类型默认值；引用过滤表达式不会自动随字段改名，若仍使用旧字段名会被完整 Schema 校验拦截并回滚。
-- **表结构草稿（显式保存）**：`ui/schema_editor.rs` 定义 `TableSchemaDraft { original_fields, fields, error }`，`LubanEvoApp.schema_drafts: BTreeMap<表名, 草稿>`（多表草稿可并存）。进入表结构页用 `TableSchemaDraft::from_workspace` 建立底稿；字段编辑 / 删除 / 添加弹窗（`AddFieldState.draft_mode` 等）只改 `draft.fields`，拖放 `SchemaFieldDragPayload` / `SchemaFieldDrop` 与 `↑↓` 都调用 `move_field(from, insert_at)`，不会调用持久化。`未保存` 由 `fields != original_fields` 得出；`重置` 用 `original_fields` 还原；`sync_schema_drafts` 在 `after_schema_changed` 中按「底稿未变保留草稿，底稿变化 / 表不存在则重建 / 丢弃」同步，保存成功后草稿回到最新已保存底稿，保存失败后草稿与错误保留。`返回数据` 仅切页面不清草稿；草稿仅当前会话内存，不跨应用重启保留。
-- **一次提交整个表头**：`ProtoWorkspace::replace_table_fields(table_name, new_fields)` 校验基本字段约束、必须且只能有一个主键、主键必须保留原编号 / 类型 / 自增身份，允许其他字段改名 / 类型 / 选项 / 删除 / 新增 / 重排；主键改名同步改写所有 `Ref` / `ListRef` 的 `target_field`。表结构页 `保存` 调用它后走 `WorkspaceDbMigration::RebuildTable`（一次 `migrate_table_schema` 事务）。字段编号 `number` 在重排 / 改名时不变；新增字段编号 = 草稿最大编号 + 1。`SchemaCatalog::load` 的 `parse_message_fields` 改为按 `MessageDescriptor::descriptor_proto().field` 的原始声明顺序解析字段（prost-reflect `fields()` 按 tag 排序），使重排后在下次重启 / 重新加载后仍保持顺序，数据网格列顺序也跟随。`TableSchemaDraft::move_field` 有单元测试覆盖插入位置换算与无效位置；`tests/field_management_test.rs` 覆盖合并草稿保存与主键 / 重名守卫。
-- **表展示顺序**：`luban_evo.proto` 的 `TableMeta` 增加 `optional int32 order = 3`。侧栏展示按 `(order.unwrap_or(MAX), 声明序号)` 排序，和 SQLite 建表所需的拓扑排序 `catalog.tables` 相互独立；拖放后 `ProtoWorkspace::move_table` 将归一化的 0..N-1 写回 `tables.proto`，未设置 order 的旧表按声明顺序。
-- **表说明与目录元数据**：表页标题行的说明文字点击变 Input，Enter / 失焦调用 `update_table_meta(table, 现有folder, 新说明)` 并 `persist_workspace(..., false)`（只写 proto，不迁移 SQLite）。目录树元数据在 `luban_evo.proto` 新增 `FolderMeta { repeated string paths = 1; }` 与 `extend google.protobuf.FileOptions { FolderMeta folders = 50002; }`；`SchemaCatalog::folders` 是 `tables.proto` 文件选项 `(luban_evo.folders).paths` 与所有表 `folder`（含祖先链）的并集（BTreeSet 排序归一），供侧栏显示空目录。`ProtoWorkspace` 另有 `folders: Vec<String>` 并随 `render_tables_proto` 写回文件级 option。`create_folder(parent, name)` 支持相对路径 `/` 建多级并校验空名 / `.` / `..` / 控制字符；`rename_folder(old_path, new_name)` 仅改最后一段、将 `folders` 和所有 `tables[].folder` 的旧前缀替换为新前缀（表顺序与数据不变）；`delete_folder(path)` 删除该路径及所有子路径，树内表移动到被删目录的上一级（顶层到根 / 未分组），返回移动数量，数据不删除。目录和表说明的保存走 `persist_workspace(..., false)`，不触发数据库迁移；新增表 / 移动表也会把 `folder` 登记到 `folders`。
-- **VSCode 风格侧栏入口**：`数据库 DATABASE` 标题行右侧、已连接点后放置两个 `components::icon_button`，内部用 `gpui_kit::component::Icon` 渲染 `gpui_kit::assets::IconName::FilePlus` / `FolderPlus`（颜色 `p.text2`，15px），悬停 `.tooltip` 显示 `新建表` / `新建目录`；图标资源来自 `gpui_kit::assets::AllAssets`（`run_editor` 的 `.with_assets` 由默认 `Assets` 换成完整图标集）。原先两枚大文本按钮行已删除，给侧栏目录树腾出纵向空间。`sidebar-scroll` 列表容器添加 `.on_aux_click` → `open_root_context_menu`；目录行与表行各自的 `.on_aux_click` 调用 `cx.stop_propagation()`，避免子项菜单被根目录菜单覆盖。
-- **原子性**：`persist_workspace_with_migration` 先暂存校验，成功才写真实 proto；然后按 `WorkspaceDbMigration` 分支执行 `Sync` / `RenameTable` / `DropTable` / `RebuildTable` 或 `None`。数据库迁移或全库校验失败时恢复 `.proto` 文本与 SQLite 文件，再恢复 workspace/catalog 并重载界面，所有弹窗保留并显示错误。SQLite 重命名主表 + 子表、删除旧显式索引并按 Schema 重建、刷新 `_luban_meta.tables` 都在一个事务里完成。
-- **字段迁移（`migrate_table_schema`）**：先按旧 Schema 用 `query_rows_conn` 读取每张表的完整 JSON 数据快照；再临时关闭 `PRAGMA foreign_keys`，在单个事务里按旧/新 Schema 的差异重建全部表、子表与索引，保留存储形态兼容字段的旧值（改名按字段编号匹配）、只对不兼容类型字段填新类型默认值，再按拓扑顺序回灌并 `validate_all_tx` 校验。失败自动回滚且恢复 `PRAGMA foreign_keys = ON`；外层还保留文件级回滚。测试覆盖字段改名、主键改名（含跨表引用）、类型变更、删除字段（含 repeated 子表）与失败回滚。
-- **自增起点（`FieldMeta.auto_increment_start = 7`）**：仅允许 `integer primary_key + auto_increment`；缺省 / 0 等价于 1。`SchemaCatalog` 解析为 `FieldSchema.auto_increment_start: Option<i64>` 与 `TableSchema.primary_key_auto_increment_start`；`create_schema_objects` 在每次建表后调用 `ensure_auto_increment_start`，通过 `sqlite_sequence` 把序号下界设为 `max(当前 seq, 表内最大主键, start - 1)`，既有数据不会回退。`sync_schema` / `init_schema(reset)` / `migrate_table_schema` 都自动应用；`rename_table` 也同步 `sqlite_sequence.name`。UI 在 `FieldForm` 中选择整数自增时（以及编辑已有自增主键时）显示 `自增起点` 输入框，`FieldDraft::from_editable` / `to_editable` 与 `render_field` 负责往返，`auto_increment_start = 1` 不写出。修改起点不需要重置该列或其他列的数据。
-- **对象与枚举先定义后使用**：新建表时的枚举/对象字段只能从库里已定义的类型选择；基本类型无需先定义，可直接在表头字段中选择。新增字段到已有值对象会通过 `sync_schema` 无损扩展所有使用该对象的表。
-- **行级 Undo/Redo**：`UndoStack` 保存最多 64 条行快照（`Update` / `Insert` / `Delete`）；撤销/重做直接对 SQLite 执行反向或正向写入并走全库校验，失败时把条目放回原栈并提示。切换表、修改表头 / 枚举 / 对象后清空历史，避免旧行快照与新 Schema 不匹配。
-- **Windows debug 栈溢出防护**：`gpui_component::Button` 在大型 `match`/渲染函数中会累积很深的 debug 栈帧，1 MB 的 Windows 主线程栈在列表编辑器浮层会溢出。现在所有按钮改用 `components::Button` 轻量 `Stateful<Div>`（实测仅此改动即可在 1 MB 栈下打开列表编辑器），同时 `build.rs` 在 MSVC 下加 `/STACK:8388608` 作为额外保险。
-- **列表项编辑的事务边界**：列表编辑器与列表项编辑器都只操作 `ListEditorState.items` 的草稿；`保存此项` 只把结果写回 items 并返回列表，最后的 `保存列表` 才调用 `commit_cell_value` 走整行 SQLite 校验与 Undo 记录。因此取消某一项不会丢失其它已改项，只有最后写库失败才会回滚整次列表更新。
+- **命令与快捷键**：`AppCommand` 是唯一动作源；`menus.rs`、`handle_key_down`、快捷键帮助都引用它。菜单根据 `is_enabled` / `is_checked` 自动置灰或打勾；非撤销类命令在 `execute_command` 开头统一调用 `flush_pending_edits`，避免编辑草稿被菜单动作静默丢弃。`Ctrl+K`、`↑↓` 搜索导航、`Enter` 打开、`Ctrl+Tab` / `Ctrl+Shift+Tab` 切换标签、`Ctrl+B` 侧栏、`Ctrl+Shift+I` 属性面板、`Ctrl+Enter` 新增行、`Ctrl+N` / `Ctrl+Shift+N`、`Ctrl+W`、`F1` 帮助等由纯函数映射并测试。菜单点击、hover 切换与点击外部关闭由 `render_menu_overlay` 的 backdrop 处理；`Esc` 按 open_menu → 右键菜单 → overlay → dialog → search → 编辑 → 表说明 → inspector 顺序逐层关闭。
+- **标签页与每标签状态**：`tabs` 保存 `TableTabState`（表名、Table/Schema 视图、排序、快速筛选、选中主键、focus 字段、inspector 开关、UndoStack）；`save_active_tab_state` 在切换 / 打开 / 关闭 / 新建前快照，`restore_tab_state` 恢复并重新加载行、同步筛选 Input 值、重置滚动句柄。`open_table_tab` 复用已有标签；`activate_table` 额外切到数据视图；`open_table_structure` 切到 Schema；Studio 使用独立 `WorkspaceTab::Studio`。重命名通过 `retarget_table_tab` 同步标签与草稿 key，并随迁移清空所有标签历史；删除通过 `remove_table_tabs` 切到相邻标签或回退到 Studio；切标签前先 flush 编辑。标签栏脏点来自 `schema_drafts[table].is_dirty()`。
+- **内联编辑提交**：`commit_inline_edit` / `commit_table_desc_edit` 返回 / 暴露成功状态；`flush_pending_edits` 依次提交单元格与表说明，解析失败时保留编辑并返回 `false`，调用方（切换行、排序、打开结构、切换 / 关闭 / 打开标签、Studio、搜索、导出菜单、新增行、弹窗、右键菜单等）必须中止状态变更。`commit_cell_value` 对同值写入直接关闭输入且不产生 Undo；成功后只 reload 一次并刷新 backlinks。撤销 / 重做在编辑中由 Enabled 条件禁用，`undo_row` / `redo_row` 额外检查 `view == Table`、dialog / overlay / search / editing / table_desc_edit，避免表结构页按 Ctrl+Z 撤销行并跳回数据页。
+- **虚拟网格与内存筛选**：`reload_table` 只在切表、排序、数据写入 / 迁移、手动刷新时调用：SQL 一次取完整排序行到 `all_rows`，`row_indices` 记录筛选命中；`refresh_display_names_for` 只加载当前表字段树实际引用到的目标表显示名；`refresh_backlinks` 仅在选中变化或 reload 后执行。快速筛选输入只调用 `apply_quick_filter(table)`：按主键或 `name` 的 lowercase contains 重建 `row_indices`，选中行被筛掉则关闭 inspector，不查 SQLite。`views.rs` 用 `uniform_list` 按可见 range 调用 `render_grid_row`，`grid_scroll: UniformListScrollHandle` 负责搜索跳转 / 撤销重做 / 键盘选行 / 新增行后的定位；`render_grid_row` 以 `visible_row(index)` 取行，避免整表 clone。10k 行（含 2k 任务 / 4k repeated 奖励）真实窗口已验证滚动、快速筛选、搜索跳转与编辑提交。
+- **列宽**：`ColumnLayout::from_column` 按字段语义给最小宽度与 grow 权重（`name` / `description` / list / enum 等），表头与行共用同一布局；内层最小宽度为 40 + 各列 min 之和，外层 `overflow_x_scroll` 兜底，宽屏时增长权重填满画布，打开 344px 抽屉仍无需水平滚动（1480 默认窗口）。引用/列表不能排序；基本类型（非 bytes）与枚举可排序。
+- **引用候选与 repeated 子表**：`query_ref_candidates` 用 `query_rows_conn_inner(..., include_repeated = false)` 只读取主表行（不再为候选顺带加载全部 repeated 子表），随后直接用目标字段 JSON 转 SQL 值（枚举名解析为整数、缺省按 DB 默认）调用 `evaluate_filter_clause`，不再每行每条件发 SQL；候选仍按主键升序并带摘要。`query_rows_conn` 先对每个 repeated 字段执行一次 `SELECT _parent_id, ... ORDER BY _parent_id, _seq` 批量加载，按父主键分组后 `remove` 转移所有权灌入每行 JSON，消除按行 × 列表字段的 prepare/query N+1 与额外 clone。当前带 `WHERE` 调用的 `query_rows` 仍会先扫描全部子表（低频 CLI 路径，后续可改为按父主键集合分块）；测试覆盖条件过滤（`kind IN (...)`、`quality = Golden`）与列表顺序。
+- **过滤表达式往返**：`FilterDraft::from_raw_str` 解析失败时返回空 clauses，但 `FieldDraft.original_filter` 保存原始表达式与解析快照；用户未改条件时 `ref_parts` 原样写回，避免改写空格 / 引号 / 不支持的写法。`to_filter_expr` 对字符串用 `'...'` 并将 `'` 转义为 `''`，保留首尾空格；`schema.rs::unquote_value` 对应反转义 `''` / `""`。切换引用目标表（仅在目标确实变化时）才重置条件；点击当前目标表直接返回。
+- **导出端（`FieldMeta.export`）**：`c` / `s` / `c,s`，缺省 `c,s`；表头第二行右侧按钮直接写回 proto；默认 `c,s` 弱化为中性文本，`c` / `s` 用彩色标签；菜单或状态栏切换导出范围。`export --scope` / `codegen --scope` 按端裁剪字段（主键永远保留）。
+- **全局搜索**：`ConfigDb::global_search` 对主键做精确 / contains、对 `name` 做 contains（SQLite `LIKE`，转义 `%` / `_` / `\`），跨表合并后按精确主键优先、截断 40 条；结果展示 `#pk`、名称、表名与目录，跳转打开标签并定位行。输入采用 140ms 尾沿 debounce：`search_epoch` 递增，后台计时器到点后仅在 epoch 仍最新且搜索框仍打开时查询；新查询立即清空旧 hits 并置 `pending`（overlay 显示「正在搜索…」），空输入立即清空，不触发查询。`render_search_overlay` 的 ↑↓ 通过根 `.capture_key_down` 在 Input 消费前处理，选中项变化时经 `ScrollHandle` 滚入可视区；查询变化重置滚动到顶部；Enter 若仍在 debounce 窗口内则立即强制查询再确认。搜索入口与活动栏 / 菜单栏均先 flush 待提交编辑并关闭残余右键菜单；`jump_to_row` 先改好目标标签状态再恢复，只做一次全量加载。
+- **表头索引与排序**：主键 / 外键 / `name` / 枚举 / index 字段按 `storage::create_schema_objects` 建索引；排序仅基本类型（非 bytes）与枚举，枚举按整数编号排序以保持 `Unknown < White < ...` 语义，引用 / 列表不参与。`SchemaCatalog.tables` 按拓扑排序，`tables_in_display_order` 按 `(order.unwrap_or(MAX), declaration_order)` 展示。
+- **结构编辑边界与原子性**：配置表支持重命名 / 删除 / 拖放顺序与改目录；每个表结构页可重排 / 修改 / 删除顶层字段（主键不可删，主键类型、主键标记、自增标记与字段编号不可改）；值对象与枚举类型不支持改名 / 删除（值对象可追加字段、枚举项可增改）。`persist_workspace_with_migration` 先暂存编译校验，再写真实 proto，然后按 `WorkspaceDbMigration`（`None` / `Sync` / `RenameTable` / `DropTable` / `RebuildTable`）迁移并校验；失败恢复 `.proto` 与 SQLite 备份、workspace/catalog 并重载界面。`None` 走元数据快路径：不重查 SQLite 行 / 子表 / 显示名、不重算行数，只刷新当前列定义（导出端）与 Studio 选择；同时 `rebase_schema_drafts_after_metadata` 按字段编号三方合并草稿底稿（未改动字段取新导出端、改过其它属性的字段跟随新导出端、明确改过导出端的保留草稿值），保留 pending 编辑；`None` 保留历史，其余 migration 成功后 `clear_all_row_history`。`RebuildTable` 的 `migrate_table_schema` 内部已 `validate_all_tx`，不再重复全库校验。重命名在提交前迁移 tab 名与 `schema_drafts` key，并保留选中行 / inspector；`after_schema_changed` 不再重置侧栏展开状态；`clear_quick_filter` / `show_table_data_view` 只重建可见行或切视图，不再为纯 UI 状态重查 SQLite。快速筛选输入会先放弃已失焦且解析失败的编辑，若筛选隐藏编辑行也会退出编辑并提示，避免不可见 Input 阻塞后续导航。
+- **表结构草稿（显式保存）**：`TableSchemaDraft` 保存 `original_fields` 与草稿 `fields`；进入结构页 / 缺失时 `ensure_schema_draft` 建立底稿，字段编辑 / 删除 / 添加弹窗（`draft_mode`）与拖放 / ↑↓ 只改 `draft.fields`，不持久化；`is_dirty` 决定 `未保存`、保存 / 重置可用与标签圆点。`save_schema_draft` 克隆 workspace → `replace_table_fields` → `persist_workspace_with_migration(RebuildTable)`；失败保留草稿与错误；`sync_schema_drafts` 在 schema 变化后按底稿一致保留，否则用最新 workspace 重建。`render_table_structure` 仅在草稿缺失时兜底 ensure（避免每帧 clone）。数据页添加字段遇到脏草稿时切回结构页并把添加纳入草稿，避免静默覆盖。
+- **一次提交整个表头**：`ProtoWorkspace::replace_table_fields` 校验基本字段约束、必须且只能有一个主键、主键必须保留原编号 / 类型 / 自增身份，允许其他字段改名 / 类型 / 选项 / 删除 / 新增 / 重排；主键改名同步改写所有 `Ref` / `ListRef` 的 `target_field`。表结构页 `保存` 调用后走 `WorkspaceDbMigration::RebuildTable`（一次 `migrate_table_schema` 事务）。新增字段编号 = 草稿当前最大编号 + 1；`SchemaCatalog::parse_message_fields` 按 `DescriptorProto.field` 声明顺序解析，使重排持久化后列顺序在重启后保持。单测与 `tests/field_management_test.rs` 覆盖合并草稿、主键 / 重名守卫与声明顺序。
+- **字段迁移（`migrate_table_schema`）**：按旧 Schema 用 `query_rows_conn` 读取每张表的完整 JSON 快照（现受益于批量 repeated 加载）；临时关闭 `PRAGMA foreign_keys`，在单事务内按 diff 重建全部表 / 子表 / 索引，保留兼容字段旧值（改名按字段编号匹配）、只对不兼容类型字段填新默认值，再拓扑回灌并 `validate_all_tx`；失败回滚并恢复 `PRAGMA foreign_keys = ON`，外层再文件级回滚。当前实现仍会重建全库（后续可收敛到受影响依赖闭包，并保留 `sqlite_sequence`）。
+- **表展示顺序与元数据**：`TableMeta.order = 3` 保存显式顺序；`move_table` 归一化写回 0..N-1；`FolderMeta.paths = 1` 与 `tables.proto` 文件选项 `(luban_evo.folders)` 持久化空目录；`create_folder` 支持 `/` 多级并校验；`rename_folder` 改最后一段并 rebase 所有子目录与表 `folder`；`delete_folder` 删除子树并把表移到上一级（顶层到根），不删数据。表说明点击面包屑右侧变 Input，Enter / 失焦保存 `persist_workspace(..., false)`，Esc 取消；均属 `None` migration，不迁移 DB、不清 Undo。
+- **自增起点（`FieldMeta.auto_increment_start = 7`）**：仅整数自增主键；缺省 / 0 等价于 1。`SchemaCatalog` 解析为 `FieldSchema.auto_increment_start` 与 `TableSchema.primary_key_auto_increment_start`；建表 / sync / init / migrate / rename 都经 `ensure_auto_increment_start` 将 `sqlite_sequence` 设为 `max(当前 seq, 表内最大主键, start - 1)`，既有数据不回退；编辑弹窗显示 `自增起点`，`auto_increment_start = 1` 不写出。
+- **对象与枚举先定义后使用**：对象/枚举字段只能从库中已定义类型选择；值对象新增字段通过 `sync_schema` 无损扩展使用方表。Studio 字段与枚举项采用扁平行（`schema_field_tree`、变体面板），使用方按钮跳转到配置表标签。
+- **对象 / 枚举库与帮助**：Studio 是独立标签，活动栏进入 / 切回；`Dialog::Help` 展示快捷键与关于，F1 或 `帮助 → 快捷键与关于…` 打开。
+- **Windows debug 栈溢出防护**：`gpui_component::Button` 的巨型泛型在深层渲染函数会累积 debug 栈帧；保留 `components::Button` 轻量包装（可选 icon + on_click），`build.rs` 在 MSVC 下加 `/STACK:8388608` 作为额外保险。
+- **列表项编辑的事务边界**：列表与列表项编辑器只改 `ListEditorState.items` 草稿；`保存此项` 写回 items 草稿并返回列表，最后的 `保存列表` 才 `commit_cell_value` 走整行 SQLite 校验与 Undo；取消某项不会丢其它已改项。常驻的搜索 / 筛选 / 侧栏输入订阅保存在 `_subs`；一次性编辑（单元格、表说明、标量浮层）的订阅改由 `CellEdit` / `TableDescEdit` / `ValueInputState` 自己持有，随编辑状态回收，不会在长会话中累积。
