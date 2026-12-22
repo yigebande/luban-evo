@@ -124,6 +124,19 @@ fn field_label(text: &str, p: &Palette) -> Div {
         .child(text.to_string())
 }
 
+fn apply_auto_increment_start(field: &mut EditableField, raw: &str) -> Result<(), String> {
+    if field.auto_increment {
+        let start: i64 = raw.parse().map_err(|_| "自增起点必须是整数".to_string())?;
+        if start < 1 {
+            return Err("自增起点必须大于 0".to_string());
+        }
+        field.auto_increment_start = if start == 1 { None } else { Some(start) };
+    } else {
+        field.auto_increment_start = None;
+    }
+    Ok(())
+}
+
 // =========================================================================
 // FieldForm：可复用的表头字段表单实体
 // =========================================================================
@@ -139,6 +152,7 @@ pub struct FieldForm {
     pub draft: FieldDraft,
     pub name_input: Entity<InputState>,
     pub desc_input: Entity<InputState>,
+    pub auto_start_input: Entity<InputState>,
     pub clause_editor: Option<ClauseEditor>,
     pub error: Option<String>,
 }
@@ -205,6 +219,11 @@ impl FieldForm {
                 .placeholder("说明")
                 .default_value("")
         });
+        let auto_start_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1")
+                .default_value("1")
+        });
         let mut draft = FieldDraft::new(number);
         draft.normalize_excluding(&catalog, source_table.as_deref());
         Self {
@@ -218,6 +237,7 @@ impl FieldForm {
             draft,
             name_input,
             desc_input,
+            auto_start_input,
             clause_editor: None,
             error: None,
         }
@@ -236,6 +256,7 @@ impl FieldForm {
         let draft = FieldDraft::from_editable(&field, &catalog);
         let name_value = field.name.clone();
         let desc_value = field.desc.clone();
+        let start_value = field.auto_increment_start.unwrap_or(1).to_string();
         let number = field.number;
         let name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -246,6 +267,11 @@ impl FieldForm {
             InputState::new(window, cx)
                 .placeholder("说明")
                 .default_value(desc_value)
+        });
+        let auto_start_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("1")
+                .default_value(start_value)
         });
         Self {
             number,
@@ -258,6 +284,7 @@ impl FieldForm {
             draft,
             name_input,
             desc_input,
+            auto_start_input,
             clause_editor: None,
             error: None,
         }
@@ -267,6 +294,7 @@ impl FieldForm {
         let mut d = self.draft.clone();
         d.name = self.name_input.read(cx).value().to_string();
         d.desc = self.desc_input.read(cx).value().to_string();
+        let auto_start_raw = self.auto_start_input.read(cx).value().trim().to_string();
         if let Some(original) = &self.original {
             if original.primary_key {
                 let same_scalar = match &original.field_type {
@@ -282,13 +310,17 @@ impl FieldForm {
                 field.number = original.number;
                 field.primary_key = original.primary_key;
                 field.auto_increment = original.auto_increment;
+                apply_auto_increment_start(&mut field, &auto_start_raw)?;
                 return Ok(field);
             }
             let mut field = d.to_editable_for_scope(false, self.allow_list, catalog)?;
             field.number = original.number;
+            apply_auto_increment_start(&mut field, &auto_start_raw)?;
             return Ok(field);
         }
-        d.to_editable_for_scope(self.allow_pk, self.allow_list, catalog)
+        let mut field = d.to_editable_for_scope(self.allow_pk, self.allow_list, catalog)?;
+        apply_auto_increment_start(&mut field, &auto_start_raw)?;
+        Ok(field)
     }
 
     /// 当前草稿是否改变了字段的存储类型（不包括说明、导出端、索引或引用过滤条件）。
@@ -989,6 +1021,15 @@ impl Render for FieldForm {
                 );
             }
         }
+        if draft.primary_key
+            && draft.auto_increment
+            && draft.scalar.is_integer()
+            && matches!(draft.type_choice, FieldTypeChoice::Scalar)
+        {
+            options = options
+                .child(field_label("自增起点", &p))
+                .child(Input::new(&self.auto_start_input).small().w(px(96.)));
+        }
         options = options.child(
             chip("ff-index", "创建索引", draft.index).on_click(cx.listener(|this, _, _, cx| {
                 this.draft.index = !this.draft.index;
@@ -1046,6 +1087,7 @@ fn default_pk_field() -> EditableField {
         number: 1,
         primary_key: true,
         auto_increment: true,
+        auto_increment_start: None,
         index: false,
         export: ExportTarget::Both,
         desc: "主键 ID".to_string(),

@@ -76,6 +76,7 @@ pub struct FieldDraft {
     pub index: bool,
     pub primary_key: bool,
     pub auto_increment: bool,
+    pub auto_increment_start: i64,
     pub error: Option<String>,
 }
 
@@ -97,6 +98,7 @@ impl FieldDraft {
             index: false,
             primary_key: false,
             auto_increment: false,
+            auto_increment_start: 1,
             error: None,
         }
     }
@@ -121,6 +123,7 @@ impl FieldDraft {
         draft.index = field.index;
         draft.primary_key = field.primary_key;
         draft.auto_increment = field.auto_increment;
+        draft.auto_increment_start = field.auto_increment_start.unwrap_or(1);
         match &field.field_type {
             EditableFieldType::Scalar(st) => {
                 draft.type_choice = FieldTypeChoice::Scalar;
@@ -335,6 +338,18 @@ impl FieldDraft {
             }
         }
         let auto_increment = primary_key && draft.auto_increment && draft.scalar.is_integer();
+        let auto_increment_start = if auto_increment {
+            if draft.auto_increment_start < 1 {
+                return Err("自增起点必须大于 0".into());
+            }
+            if draft.auto_increment_start > 1 {
+                Some(draft.auto_increment_start)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         if draft.number == 0 {
             return Err("字段编号无效（必须为正整数）".into());
@@ -345,6 +360,7 @@ impl FieldDraft {
             number: draft.number,
             primary_key,
             auto_increment,
+            auto_increment_start,
             index: draft.index,
             export: draft.export,
             desc: draft.desc.trim().to_string(),

@@ -474,6 +474,7 @@ pub struct FieldSchema {
     pub number: u32,
     pub primary_key: bool,
     pub auto_increment: bool,
+    pub auto_increment_start: Option<i64>,
     pub index: bool,
     pub export: ExportTarget,
     pub desc: String,
@@ -496,6 +497,7 @@ pub struct TableSchema {
     pub primary_key_field: String,
     pub primary_key_type: ScalarType,
     pub primary_key_auto_increment: bool,
+    pub primary_key_auto_increment_start: i64,
     pub fields: Vec<FieldSchema>,
 }
 
@@ -674,6 +676,30 @@ impl SchemaCatalog {
                         f.name
                     );
                 }
+                if i != pk_idx && f.auto_increment_start.is_some() {
+                    bail!(
+                        "配置表 {} 的非主键字段 '{}' 不能设置 auto_increment_start（仅整数自增主键支持设置起点）",
+                        table_msg.name(),
+                        f.name
+                    );
+                }
+                if let Some(start) = f.auto_increment_start {
+                    if start < 1 {
+                        bail!(
+                            "配置表 {} 的字段 '{}' 自增起点必须大于 0（当前为 {}）",
+                            table_msg.name(),
+                            f.name,
+                            start
+                        );
+                    }
+                    if !f.auto_increment {
+                        bail!(
+                            "配置表 {} 的字段 '{}' 只有启用 auto_increment 的整数主键才能设置 auto_increment_start",
+                            table_msg.name(),
+                            f.name
+                        );
+                    }
+                }
             }
 
             let pk_field = &parsed_fields[pk_idx];
@@ -724,6 +750,11 @@ impl SchemaCatalog {
                 primary_key_field: pk_field.name.clone(),
                 primary_key_type: pk_type,
                 primary_key_auto_increment: pk_field.auto_increment,
+                primary_key_auto_increment_start: if pk_field.auto_increment {
+                    pk_field.auto_increment_start.unwrap_or(1)
+                } else {
+                    1
+                },
                 fields: parsed_fields,
             });
         }
@@ -843,7 +874,14 @@ impl SchemaCatalog {
         ));
         for table in &self.tables {
             let pk_label = if table.primary_key_auto_increment {
-                format!("{} AUTO_INCREMENT", table.primary_key_field)
+                if table.primary_key_auto_increment_start > 1 {
+                    format!(
+                        "{} AUTO_INCREMENT (start {})",
+                        table.primary_key_field, table.primary_key_auto_increment_start
+                    )
+                } else {
+                    format!("{} AUTO_INCREMENT", table.primary_key_field)
+                }
             } else {
                 table.primary_key_field.clone()
             };
@@ -875,7 +913,11 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
         tags.push("PK".to_string());
     }
     if field.auto_increment {
-        tags.push("AUTO_INCREMENT".to_string());
+        if let Some(start) = field.auto_increment_start {
+            tags.push(format!("AUTO_INCREMENT(start {start})"));
+        } else {
+            tags.push("AUTO_INCREMENT".to_string());
+        }
     }
     if field.index {
         tags.push("INDEX".to_string());
@@ -983,6 +1025,7 @@ fn format_field_tree(out: &mut String, field: &FieldSchema, depth: usize) {
 struct ParsedFieldMeta {
     primary_key: bool,
     auto_increment: bool,
+    auto_increment_start: Option<i64>,
     index: bool,
     export: ExportTarget,
     desc: String,
@@ -1036,6 +1079,7 @@ fn extract_field_meta(
     let mut meta = ParsedFieldMeta {
         primary_key: false,
         auto_increment: false,
+        auto_increment_start: None,
         index: false,
         export: ExportTarget::Both,
         desc: String::new(),
@@ -1051,6 +1095,12 @@ fn extract_field_meta(
     if let Value::Message(m) = opts.get_extension(ext).as_ref() {
         meta.primary_key = get_bool_field(m, "primary_key").unwrap_or(false);
         meta.auto_increment = get_bool_field(m, "auto_increment").unwrap_or(false);
+        let raw_start = get_i64_field(m, "auto_increment_start").unwrap_or(0);
+        meta.auto_increment_start = if raw_start == 0 {
+            None
+        } else {
+            Some(raw_start)
+        };
         meta.index = get_bool_field(m, "index").unwrap_or(false);
         meta.desc = get_string_field(m, "desc").unwrap_or_default();
         if let Some(exp_raw) = get_string_field(m, "export") {
@@ -1088,6 +1138,14 @@ fn get_bool_field(msg: &DynamicMessage, name: &str) -> Option<bool> {
     })
 }
 
+fn get_i64_field(msg: &DynamicMessage, name: &str) -> Option<i64> {
+    msg.get_field_by_name(name).and_then(|v| match v.as_ref() {
+        Value::I64(value) => Some(*value),
+        Value::I32(value) => Some(*value as i64),
+        _ => None,
+    })
+}
+
 fn parse_message_fields(
     msg: &MessageDescriptor,
     field_ext: Option<&ExtensionDescriptor>,
@@ -1108,9 +1166,11 @@ fn parse_message_fields(
 
         let meta = extract_field_meta(msg.full_name(), &f, field_ext)?;
 
-        if !allow_list && (meta.primary_key || meta.auto_increment) {
+        if !allow_list
+            && (meta.primary_key || meta.auto_increment || meta.auto_increment_start.is_some())
+        {
             bail!(
-                "嵌套值对象 {} 的字段 '{}' 不能声明 primary_key 或 auto_increment（仅配置表顶层行可声明主键）",
+                "嵌套值对象 {} 的字段 '{}' 不能声明 primary_key、auto_increment 或 auto_increment_start（仅配置表顶层行可声明主键）",
                 msg.full_name(),
                 f.name()
             );
@@ -1124,9 +1184,9 @@ fn parse_message_fields(
                     f.name()
                 );
             }
-            if meta.primary_key || meta.auto_increment {
+            if meta.primary_key || meta.auto_increment || meta.auto_increment_start.is_some() {
                 bail!(
-                    "消息 {} 的列表字段 '{}' 不能作为主键或自增字段",
+                    "消息 {} 的列表字段 '{}' 不能作为主键、自增字段或设置自增起点",
                     msg.full_name(),
                     f.name()
                 );
@@ -1181,6 +1241,7 @@ fn parse_message_fields(
                 number: f.number(),
                 primary_key: false,
                 auto_increment: false,
+                auto_increment_start: None,
                 index: meta.index,
                 export: meta.export,
                 desc: meta.desc,
@@ -1239,6 +1300,7 @@ fn parse_message_fields(
             number: f.number(),
             primary_key: meta.primary_key,
             auto_increment: meta.auto_increment,
+            auto_increment_start: meta.auto_increment_start,
             index: meta.index,
             export: meta.export,
             desc: meta.desc,

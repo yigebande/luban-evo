@@ -44,6 +44,7 @@ pub struct EditableField {
     pub number: u32,
     pub primary_key: bool,
     pub auto_increment: bool,
+    pub auto_increment_start: Option<i64>,
     pub index: bool,
     pub export: ExportTarget,
     pub desc: String,
@@ -868,6 +869,7 @@ fn field_schema_to_editable(f: &FieldSchema) -> EditableField {
         number: f.number,
         primary_key: f.primary_key,
         auto_increment: f.auto_increment,
+        auto_increment_start: f.auto_increment_start,
         index: f.index,
         export: f.export,
         desc: f.desc.clone(),
@@ -943,6 +945,11 @@ fn render_field(out: &mut String, owner_msg: &str, f: &EditableField) {
     }
     if f.auto_increment {
         meta_parts.push("auto_increment: true".to_string());
+        if let Some(start) = f.auto_increment_start
+            && start > 1
+        {
+            meta_parts.push(format!("auto_increment_start: {start}"));
+        }
     }
     if f.index {
         meta_parts.push("index: true".to_string());
@@ -992,6 +999,17 @@ fn validate_fields_basic(owner: &str, fields: &[EditableField], allow_list: bool
         }
         if f.number == 0 || !seen_tags.insert(f.number) {
             bail!("{owner}.{} 的字段编号 {} 无效或重复", f.name, f.number);
+        }
+        if let Some(start) = f.auto_increment_start {
+            if start < 1 {
+                bail!("{owner}.{} 的自增起点必须大于 0（当前为 {start}）", f.name);
+            }
+            if !f.auto_increment {
+                bail!(
+                    "{owner}.{} 只有启用了 auto_increment 的整数主键才能设置自增起点",
+                    f.name
+                );
+            }
         }
         if !allow_list
             && matches!(

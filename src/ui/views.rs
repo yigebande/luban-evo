@@ -870,6 +870,13 @@ impl LubanEvoApp {
                     p.accent_text,
                     &p,
                 ));
+                if field.auto_increment {
+                    let start = field.auto_increment_start.unwrap_or(1);
+                    if start > 1 {
+                        let label = format!("起点 {start}");
+                        badges = badges.child(tag(&label, p.header, p.text2, &p));
+                    }
+                }
             }
             if field.index {
                 badges = badges.child(tag("索引", p.header, p.muted, &p));

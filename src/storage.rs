@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, Transaction, params_from_iter};
+use rusqlite::{Connection, Transaction, params, params_from_iter};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::schema::{
@@ -453,6 +453,15 @@ impl ConfigDb {
         tx.execute_batch(&main_sql)
             .with_context(|| format!("重命名主表 {old_name} → {new_name} 失败"))?;
         ddl_log.push(main_sql);
+        if new_table.primary_key_auto_increment {
+            // 现代 SQLite 的 ALTER TABLE RENAME 通常已更新 sqlite_sequence；
+            // 这里再显式保证一次，兼容仍保留旧表名记录的情况。
+            tx.execute(
+                "UPDATE sqlite_sequence SET name = ?1 WHERE name = ?2",
+                params![new_name, old_name],
+            )?;
+            ensure_auto_increment_start(&tx, new_table)?;
+        }
         for (old_child, new_child) in &children {
             if !table_exists(&tx, old_child)? {
                 bail!("SQLite 中缺少子表: {old_child}");
@@ -1182,6 +1191,7 @@ fn create_schema_objects(conn: &Connection, catalog: &SchemaCatalog) -> Result<V
                 ddl_log.push(idx_sql);
             }
         }
+        ensure_auto_increment_start(conn, table)?;
     }
 
     let table_names: Vec<&str> = catalog.tables.iter().map(|t| t.name.as_str()).collect();
@@ -1195,6 +1205,37 @@ fn create_schema_objects(conn: &Connection, catalog: &SchemaCatalog) -> Result<V
 )?;
 
     Ok(ddl_log)
+}
+
+/// 确保 AUTOINCREMENT 主键的 `sqlite_sequence` 不低于配置的起点。既有数据行、
+/// 已存在的更大序号都不会被回退或改写；空表首次自增从 `start` 开始。
+fn ensure_auto_increment_start(conn: &Connection, table: &TableSchema) -> Result<()> {
+    if !table.primary_key_auto_increment {
+        return Ok(());
+    }
+    let start = table.primary_key_auto_increment_start.max(1);
+    let pk = &table.primary_key_field;
+    let max_pk: i64 = conn.query_row(
+        &format!(r#"SELECT COALESCE(MAX("{}"), 0) FROM "{}""#, pk, table.name),
+        [],
+        |row| row.get(0),
+    )?;
+    let current_seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = ?1",
+            [&table.name],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    let next_seq = current_seq.max(max_pk).max(start.saturating_sub(1));
+    conn.execute("DELETE FROM sqlite_sequence WHERE name = ?1", [&table.name])?;
+    if next_seq > 0 {
+        conn.execute(
+            "INSERT INTO sqlite_sequence(name, seq) VALUES (?1, ?2)",
+            params![&table.name, next_seq],
+        )?;
+    }
+    Ok(())
 }
 
 fn same_field_storage_shape(old: &FieldSchema, new: &FieldSchema) -> bool {
