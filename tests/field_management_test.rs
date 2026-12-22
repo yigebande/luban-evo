@@ -313,3 +313,135 @@ fn failed_migration_rolls_back_and_keeps_foreign_keys_enabled() {
     assert!(db.foreign_keys_enabled().unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn staged_field_reorder_rename_delete_and_add_are_committed_as_one_draft() {
+    let (dir, db_path) = temp_workspace("staged_schema_draft");
+    let old_catalog = SchemaCatalog::load(&dir, "tables.proto").unwrap();
+    let mut db = seeded_file_db(&old_catalog, &db_path);
+    let before = db
+        .query_rows_sorted(&old_catalog, "ItemTable", None, None)
+        .unwrap();
+
+    let mut workspace = ProtoWorkspace::from_catalog(&old_catalog);
+    let mut fields = vec![
+        workspace.table_field("ItemTable", "id").unwrap(),
+        workspace.table_field("ItemTable", "description").unwrap(),
+        workspace.table_field("ItemTable", "name").unwrap(),
+        workspace.table_field("ItemTable", "kind").unwrap(),
+    ];
+    fields[1].name = "detail".to_string();
+    let mut stackable = fields[0].clone();
+    stackable.name = "stackable".to_string();
+    stackable.number = 6;
+    stackable.primary_key = false;
+    stackable.auto_increment = false;
+    stackable.auto_increment_start = None;
+    stackable.index = false;
+    stackable.field_type = EditableFieldType::Scalar(ScalarType::Bool);
+    stackable.desc = "可堆叠".to_string();
+    fields.push(stackable);
+    workspace
+        .replace_table_fields("ItemTable", fields.clone())
+        .unwrap();
+    assert_eq!(
+        workspace
+            .messages
+            .iter()
+            .find(|message| message.name == "Item")
+            .unwrap()
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "detail", "name", "kind", "stackable"]
+    );
+    let new_catalog = workspace.validate_and_save(&dir, "tables.proto").unwrap();
+    let expected_names = ["id", "detail", "name", "kind", "stackable"];
+    assert_eq!(
+        new_catalog
+            .find_table("ItemTable")
+            .unwrap()
+            .fields
+            .iter()
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+        expected_names
+    );
+    // 重排不改字段 tag；新字段追加在末尾使用新 tag。
+    let numbers: Vec<u32> = new_catalog
+        .find_table("ItemTable")
+        .unwrap()
+        .fields
+        .iter()
+        .map(|field| field.number)
+        .collect();
+    assert_eq!(numbers, vec![1, 3, 2, 4, 6]);
+
+    db.migrate_table_schema(&old_catalog, &new_catalog, "ItemTable")
+        .unwrap();
+    db.validate_all(&new_catalog).unwrap();
+    let after = db
+        .query_rows_sorted(&new_catalog, "ItemTable", None, None)
+        .unwrap();
+    assert_eq!(after.len(), before.len());
+    for (old_row, new_row) in before.iter().zip(after.iter()) {
+        assert_eq!(new_row["id"], old_row["id"]);
+        assert_eq!(new_row["name"], old_row["name"]);
+        assert_eq!(new_row["detail"], old_row["description"]);
+        assert_eq!(new_row["kind"], old_row["kind"]);
+        assert!(new_row.get("description").is_none());
+        assert!(new_row.get("quality").is_none());
+        assert_eq!(new_row["stackable"], false);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replacing_fields_rejects_primary_key_loss_type_change_and_duplicates() {
+    let (dir, _) = temp_workspace("staged_schema_guard");
+    let catalog = SchemaCatalog::load(&dir, "tables.proto").unwrap();
+    let mut workspace = ProtoWorkspace::from_catalog(&catalog);
+    let fields: Vec<_> = workspace
+        .messages
+        .iter()
+        .find(|message| message.name == "Item")
+        .unwrap()
+        .fields
+        .clone();
+
+    let without_pk = fields
+        .iter()
+        .filter(|field| !field.primary_key)
+        .cloned()
+        .collect();
+    let err = workspace
+        .replace_table_fields("ItemTable", without_pk)
+        .unwrap_err();
+    assert!(err.to_string().contains("主键"), "got {err:#}");
+
+    let mut changed_pk = fields.clone();
+    changed_pk[0].field_type = EditableFieldType::Scalar(ScalarType::String);
+    let err = workspace
+        .replace_table_fields("ItemTable", changed_pk)
+        .unwrap_err();
+    assert!(err.to_string().contains("不能替换主键字段"), "got {err:#}");
+
+    let mut duplicate = fields.clone();
+    duplicate[1].name = duplicate[0].name.clone();
+    let err = workspace
+        .replace_table_fields("ItemTable", duplicate)
+        .unwrap_err();
+    assert!(err.to_string().contains("重复字段名"), "got {err:#}");
+    assert_eq!(
+        workspace
+            .messages
+            .iter()
+            .find(|message| message.name == "Item")
+            .unwrap()
+            .fields
+            .len(),
+        fields.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

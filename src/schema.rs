@@ -1155,7 +1155,18 @@ fn parse_message_fields(
 ) -> Result<Vec<FieldSchema>> {
     let mut result = Vec::new();
 
-    for f in msg.fields() {
+    // `prost-reflect` 的 `MessageDescriptor::fields()` 按字段编号排序；为了保留用户在
+    // `.proto` 中声明的表头展示顺序，按原始 DescriptorProto 的字段声明顺序解析。
+    let declared_names: Vec<String> = msg
+        .descriptor_proto()
+        .field
+        .iter()
+        .filter_map(|field| field.name.clone())
+        .collect();
+    for declared_name in declared_names {
+        let Some(f) = msg.get_field_by_name(&declared_name) else {
+            continue;
+        };
         if f.is_map() {
             bail!(
                 "消息 {} 的字段 '{}' 使用了 map 容器；根据表头设计约定，当前仅支持 list（repeated），不支持 map",

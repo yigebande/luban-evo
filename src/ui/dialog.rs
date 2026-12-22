@@ -8,7 +8,7 @@ use gpui_kit::*;
 use crate::proto_writer::{EditableField, EditableFieldType};
 use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog, TableSchema};
 
-use super::app::{LubanEvoApp, Palette, WorkspaceDbMigration, export_colors};
+use super::app::{LubanEvoApp, MainView, Palette, WorkspaceDbMigration, export_colors};
 use super::components::{
     BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header,
 };
@@ -72,6 +72,7 @@ pub struct NewRowState {
 pub struct AddFieldState {
     pub table_name: String,
     pub form: Entity<FieldForm>,
+    pub draft_mode: bool,
     pub error: Option<String>,
 }
 
@@ -79,6 +80,7 @@ pub struct EditFieldState {
     pub table_name: String,
     pub field_name: String,
     pub form: Entity<FieldForm>,
+    pub draft_mode: bool,
     pub error: Option<String>,
 }
 
@@ -87,6 +89,7 @@ pub struct DeleteFieldState {
     pub field_name: String,
     pub type_label: String,
     pub row_count: usize,
+    pub draft_mode: bool,
     pub error: Option<String>,
 }
 
@@ -1201,7 +1204,19 @@ pub(crate) fn open_add_field_dialog(
     let Some(table) = app.active_table_schema() else {
         return;
     };
-    let number = table.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
+    let draft_mode =
+        app.view == MainView::Schema && app.active_table.as_deref() == Some(table.name.as_str());
+    if draft_mode {
+        app.ensure_schema_draft(&table.name);
+    }
+    let number = if draft_mode {
+        app.schema_drafts
+            .get(&table.name)
+            .map(|draft| draft.next_field_number())
+            .unwrap_or(1)
+    } else {
+        table.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1
+    };
     let catalog = app.catalog.clone();
     let palette = app.palette;
     let source = Some(table.name.clone());
@@ -1210,6 +1225,7 @@ pub(crate) fn open_add_field_dialog(
     app.dialog = Some(Dialog::AddField(AddFieldState {
         table_name: table.name,
         form,
+        draft_mode,
         error: None,
     }));
     cx.notify();
@@ -1222,8 +1238,23 @@ pub(crate) fn open_edit_field_dialog(
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
-    let Some(field) = app.workspace.table_field(table_name, field_name) else {
-        return;
+    let draft_mode = app.view == MainView::Schema;
+    let field = if draft_mode {
+        app.ensure_schema_draft(table_name);
+        let Some(field) = app
+            .schema_drafts
+            .get(table_name)
+            .and_then(|draft| draft.fields.iter().find(|field| field.name == field_name))
+            .cloned()
+        else {
+            return;
+        };
+        field
+    } else {
+        let Some(field) = app.workspace.table_field(table_name, field_name) else {
+            return;
+        };
+        field
     };
     let catalog = app.catalog.clone();
     let palette = app.palette;
@@ -1241,6 +1272,7 @@ pub(crate) fn open_edit_field_dialog(
         table_name: table_name.to_string(),
         field_name: field_name.to_string(),
         form,
+        draft_mode,
         error: None,
     }));
     cx.notify();
@@ -1253,17 +1285,32 @@ pub(crate) fn open_delete_field_dialog(
     _window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
-    let Some(table) = app.catalog.find_table(table_name) else {
-        return;
-    };
-    let Some(field) = table.find_field(field_name) else {
-        return;
+    let draft_mode = app.view == MainView::Schema;
+    let type_label = if draft_mode {
+        app.ensure_schema_draft(table_name);
+        let Some(field) = app
+            .schema_drafts
+            .get(table_name)
+            .and_then(|draft| draft.fields.iter().find(|field| field.name == field_name))
+        else {
+            return;
+        };
+        describe_editable_type(&field.field_type)
+    } else {
+        let Some(table) = app.catalog.find_table(table_name) else {
+            return;
+        };
+        let Some(field) = table.find_field(field_name) else {
+            return;
+        };
+        describe_schema_type(&field.kind)
     };
     app.dialog = Some(Dialog::DeleteField(DeleteFieldState {
         table_name: table_name.to_string(),
         field_name: field_name.to_string(),
-        type_label: describe_schema_type(&field.kind),
+        type_label,
         row_count: app.row_counts.get(table_name).copied().unwrap_or(0),
+        draft_mode,
         error: None,
     }));
     cx.notify();
@@ -1969,7 +2016,11 @@ impl LubanEvoApp {
                     Button::new("add-field-save")
                         .primary()
                         .small()
-                        .label("保存字段")
+                        .label(if d.draft_mode {
+                            "确定"
+                        } else {
+                            "保存字段"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.save_add_field(cx))),
                 ),
         );
@@ -2018,7 +2069,11 @@ impl LubanEvoApp {
                     Button::new("edit-field-save")
                         .primary()
                         .small()
-                        .label("保存字段")
+                        .label(if d.draft_mode {
+                            "确定"
+                        } else {
+                            "保存字段"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.save_edit_field(cx))),
                 ),
         );
@@ -2038,17 +2093,42 @@ impl LubanEvoApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_primary_key = self
-            .catalog
-            .find_table(&d.table_name)
-            .and_then(|table| table.find_field(&d.field_name))
-            .is_some_and(|field| field.primary_key);
-        let mut body = div().flex().flex_col().gap_2().p_4().child(
-            div().text_color(p.text2).text_size(px(12.)).child(format!(
+        let is_primary_key = if d.draft_mode {
+            self.schema_drafts
+                .get(&d.table_name)
+                .and_then(|draft| draft.fields.iter().find(|field| field.name == d.field_name))
+                .is_some_and(|field| field.primary_key)
+        } else {
+            self.catalog
+                .find_table(&d.table_name)
+                .and_then(|table| table.find_field(&d.field_name))
+                .is_some_and(|field| field.primary_key)
+        };
+        let warning = if d.draft_mode {
+            format!(
+                "从表结构草稿中移除 {}.{}（{}）",
+                d.table_name, d.field_name, d.type_label
+            )
+        } else {
+            format!(
                 "删除字段 {}.{}（{}）及其数据，无法撤销。",
                 d.table_name, d.field_name, d.type_label
-            )),
-        );
+            )
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .child(div().text_color(p.text2).text_size(px(12.)).child(warning));
+        if d.draft_mode && !is_primary_key {
+            body = body.child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(11.5))
+                    .child("保存表结构后该列及其数据将被删除"),
+            );
+        }
         if d.row_count > 0 {
             body = body.child(
                 div()
@@ -2095,14 +2175,26 @@ impl LubanEvoApp {
                             .danger()
                             .small()
                             .disabled(is_primary_key)
-                            .label("删除字段")
+                            .label(if d.draft_mode {
+                                "移除"
+                            } else {
+                                "删除字段"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_delete_field(window, cx)
                             })),
                     ),
             );
         modal_card("dialog-delete-field", 520., p, cx)
-            .child(overlay_header("删除字段", "", p))
+            .child(overlay_header(
+                if d.draft_mode {
+                    "移除字段"
+                } else {
+                    "删除字段"
+                },
+                "",
+                p,
+            ))
             .child(body)
             .into_any_element()
     }
@@ -2993,9 +3085,10 @@ impl LubanEvoApp {
             return;
         };
         let table_name = d.table_name.clone();
+        let draft_mode = d.draft_mode;
         let form = d.form.clone();
         let result = form.read(cx).to_editable(&self.catalog, cx);
-        let field = match result {
+        let mut field = match result {
             Ok(f) => f,
             Err(err) => {
                 if let Some(Dialog::AddField(d)) = self.dialog.as_mut() {
@@ -3009,6 +3102,40 @@ impl LubanEvoApp {
                 return;
             }
         };
+        if draft_mode {
+            let error = match self.schema_drafts.get_mut(&table_name) {
+                Some(draft) => {
+                    if draft
+                        .fields
+                        .iter()
+                        .any(|existing| existing.name == field.name)
+                    {
+                        Some(format!("表 {table_name} 已存在同名字段 '{}'", field.name))
+                    } else {
+                        let next_number = draft.next_field_number();
+                        field.number = next_number;
+                        draft.fields.push(field.clone());
+                        draft.error = None;
+                        None
+                    }
+                }
+                None => Some("表结构草稿不存在，请重新打开表结构页".to_string()),
+            };
+            if let Some(err) = error {
+                if let Some(Dialog::AddField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+            } else {
+                self.dialog = None;
+                self.schema_field_drop = None;
+            }
+            cx.notify();
+            return;
+        }
         let mut ws = self.workspace.clone();
         let save: anyhow::Result<()> = (|| {
             ws.add_field_to_table(&table_name, field.clone())?;
@@ -3039,6 +3166,7 @@ impl LubanEvoApp {
         };
         let table_name = d.table_name.clone();
         let old_name = d.field_name.clone();
+        let draft_mode = d.draft_mode;
         let form = d.form.clone();
         let updated = match form.read(cx).to_editable(&self.catalog, cx) {
             Ok(field) => field,
@@ -3055,6 +3183,43 @@ impl LubanEvoApp {
             }
         };
         let new_name = updated.name.clone();
+        if draft_mode {
+            let error = match self.schema_drafts.get_mut(&table_name) {
+                Some(draft) => {
+                    if let Some(idx) = draft.field_index(&old_name) {
+                        if draft
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .any(|(i, f)| i != idx && f.name == updated.name)
+                        {
+                            Some(format!("表 {table_name} 已存在同名字段 '{}'", updated.name))
+                        } else {
+                            draft.fields[idx] = updated.clone();
+                            draft.error = None;
+                            None
+                        }
+                    } else {
+                        Some(format!("草稿中未找到字段 {old_name}"))
+                    }
+                }
+                None => Some("表结构草稿不存在，请重新打开表结构页".to_string()),
+            };
+            if let Some(err) = error {
+                if let Some(Dialog::EditField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+            } else {
+                self.dialog = None;
+                self.schema_field_drop = None;
+            }
+            cx.notify();
+            return;
+        }
         let mut workspace = self.workspace.clone();
         let save: anyhow::Result<()> = (|| {
             workspace.update_table_field(&table_name, &old_name, updated)?;
@@ -3096,6 +3261,33 @@ impl LubanEvoApp {
         };
         let table_name = d.table_name.clone();
         let field_name = d.field_name.clone();
+        let draft_mode = d.draft_mode;
+        if draft_mode {
+            let error = match self.schema_drafts.get_mut(&table_name) {
+                Some(draft) => match draft.field_index(&field_name) {
+                    Some(idx) if draft.fields[idx].primary_key => {
+                        Some("主键字段不可删除".to_string())
+                    }
+                    Some(idx) => {
+                        draft.fields.remove(idx);
+                        draft.error = None;
+                        None
+                    }
+                    None => Some(format!("草稿中未找到字段 {field_name}")),
+                },
+                None => Some("表结构草稿不存在，请重新打开表结构页".to_string()),
+            };
+            if let Some(err) = error {
+                if let Some(Dialog::DeleteField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err);
+                }
+            } else {
+                self.dialog = None;
+                self.schema_field_drop = None;
+            }
+            cx.notify();
+            return;
+        }
         let mut workspace = self.workspace.clone();
         let save: anyhow::Result<()> = (|| {
             workspace.delete_table_field(&table_name, &field_name)?;

@@ -13,8 +13,9 @@ use crate::storage::{LeafKind, SortDir};
 
 use super::app::{LubanEvoApp, MainView, StudioSelection, export_colors};
 use super::components::{Button, CODE_FONT, UI_FONT};
-use super::field_form::describe_schema_type;
+use super::field_form::{describe_editable_type, describe_schema_type};
 use super::overlays::{EnumPicker, Overlay};
+use super::schema_editor::{SchemaFieldDragPayload, SchemaFieldDragPreview, SchemaFieldDrop};
 use super::table_view::{
     GridColumn, GridKind, cell_display_text, find_field_by_path, format_list_value,
     format_ref_value, get_json_path, json_val_plain, row_pk_display,
@@ -104,17 +105,13 @@ impl LubanEvoApp {
             .on_click(cx.listener(|this, _, window, cx| {
                 super::dialog::open_table_meta_dialog(this, window, cx);
             }));
+        let structure_table = table.name.clone();
         let structure_btn = Button::new("table-structure")
             .outline()
             .small()
             .label("表结构")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.view = MainView::Schema;
-                this.editing = None;
-                this.overlay = None;
-                this.dialog = None;
-                this.context_menu = None;
-                cx.notify();
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_table_structure(&structure_table, cx);
             }));
         let undo_btn = Button::new("table-undo")
             .ghost()
@@ -710,7 +707,7 @@ impl LubanEvoApp {
             .into_any_element()
     }
 
-    /// 独立的表结构页：只展示与编辑当前表的顶层表头字段，不混入数据网格操作。
+    /// 独立的表结构页：字段的顺序、类型与去留先进入草稿，只有点「保存」才会写回 proto 与 SQLite。
     fn render_table_structure(
         &mut self,
         _window: &mut Window,
@@ -734,15 +731,35 @@ impl LubanEvoApp {
                 .into_any_element();
         };
         let table_name = table.name.clone();
+        self.ensure_schema_draft(&table_name);
+        let Some(draft) = self.schema_drafts.get(&table_name).cloned() else {
+            return div().into_any_element();
+        };
+        let fields = draft.fields.clone();
+        let dirty = draft.is_dirty();
+        let draft_error = draft.error.clone();
         let row_count = self
             .row_counts
             .get(&table_name)
             .copied()
             .unwrap_or(self.total_rows);
-        let title = div()
+        let field_count = fields.len();
+        let pk_name = fields
+            .iter()
+            .find(|field| field.primary_key)
+            .map(|field| field.name.clone())
+            .unwrap_or_else(|| table.primary_key_field.clone());
+        let drop_target = if cx.has_active_drag() {
+            self.schema_field_drop
+        } else {
+            None
+        };
+
+        let mut title = div()
             .flex()
             .flex_row()
             .items_center()
+            .flex_wrap()
             .gap_2()
             .min_w_0()
             .child(
@@ -752,24 +769,27 @@ impl LubanEvoApp {
                     .font_family(CODE_FONT)
                     .child(table_name.clone()),
             )
-            .child(tag("表结构", p.accent_soft, p.accent_text, &p))
-            .child(
-                div()
-                    .font_family(CODE_FONT)
-                    .text_size(px(10.5))
-                    .text_color(p.text2)
-                    .bg(p.header)
-                    .border_1()
-                    .border_color(p.border)
-                    .rounded(px(4.))
-                    .px_2()
-                    .py(px(2.))
-                    .flex_none()
-                    .child(format!(
-                        "{} · {}",
-                        table.row_message_name, table.list_field_name
-                    )),
-            );
+            .child(tag("表结构", p.accent_soft, p.accent_text, &p));
+        if dirty {
+            title = title.child(tag("未保存", p.warn_soft, p.warn, &p));
+        }
+        title = title.child(
+            div()
+                .font_family(CODE_FONT)
+                .text_size(px(10.5))
+                .text_color(p.text2)
+                .bg(p.header)
+                .border_1()
+                .border_color(p.border)
+                .rounded(px(4.))
+                .px_2()
+                .py(px(2.))
+                .flex_none()
+                .child(format!(
+                    "{} · {}",
+                    table.row_message_name, table.list_field_name
+                )),
+        );
         let heading = div()
             .flex()
             .flex_col()
@@ -788,6 +808,7 @@ impl LubanEvoApp {
                         .child(table.desc.clone()),
                 )
             });
+        let reset_table = table_name.clone();
         let actions = div()
             .flex()
             .flex_row()
@@ -801,18 +822,37 @@ impl LubanEvoApp {
                     .label("返回数据")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.view = MainView::Table;
+                        this.schema_field_drop = None;
                         this.reload_table();
                         cx.notify();
                     })),
             )
             .child(
                 Button::new("schema-add-field")
-                    .primary()
+                    .outline()
                     .small()
                     .label("＋ 添加字段")
                     .on_click(cx.listener(|this, _, window, cx| {
                         super::dialog::open_add_field_dialog(this, window, cx);
                     })),
+            )
+            .child(
+                Button::new("schema-reset")
+                    .ghost()
+                    .small()
+                    .label("重置")
+                    .disabled(!dirty)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.discard_schema_draft(&reset_table, cx);
+                    })),
+            )
+            .child(
+                Button::new("schema-save")
+                    .primary()
+                    .small()
+                    .label("保存")
+                    .disabled(!dirty)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_schema_draft(cx))),
             );
         let meta = div()
             .flex()
@@ -821,11 +861,11 @@ impl LubanEvoApp {
             .gap_2()
             .text_size(px(11.))
             .text_color(p.muted)
-            .child(format!("{} 个字段", table.fields.len()))
+            .child(format!("{field_count} 个字段"))
             .child("·")
             .child(format!("{row_count} 行"))
             .child("·")
-            .child(format!("主键 {}", table.primary_key_field));
+            .child(format!("主键 {pk_name}"));
         let column_header = div()
             .flex()
             .flex_row()
@@ -838,9 +878,9 @@ impl LubanEvoApp {
             .text_color(p.muted)
             .border_b_1()
             .border_color(p.border)
-            .child(div().w(px(24.)).child("编号"))
+            .child(div().w(px(24.)).child("顺序"))
             .child(div().flex_1().child("字段"))
-            .child(div().w(px(110.)).child("操作"));
+            .child(div().w(px(198.)).child("操作"));
 
         let mut list = div()
             .id("schema-field-list")
@@ -851,12 +891,17 @@ impl LubanEvoApp {
             .min_h_0()
             .overflow_y_scroll()
             .pt_1();
-        for (idx, field) in table.fields.iter().enumerate() {
+        for (idx, field) in fields.iter().enumerate() {
             let field_name = field.name.clone();
             let edit_table = table_name.clone();
             let edit_field = field_name.clone();
             let delete_table = table_name.clone();
             let delete_field = field_name.clone();
+            let up_table = table_name.clone();
+            let down_table = table_name.clone();
+            let up_insert = idx.saturating_sub(1);
+            let down_insert = idx + 2;
+            let field_count_for_down = field_count;
             let (ebg, efg) = export_colors(&p, field.export);
             let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
             if field.primary_key {
@@ -882,9 +927,14 @@ impl LubanEvoApp {
                 badges = badges.child(tag("索引", p.header, p.muted, &p));
             }
             badges = badges.child(tag(field.export.as_str(), ebg, efg, &p));
-            let kind_label = describe_schema_type(&field.kind);
+            let kind_label = describe_editable_type(&field.field_type);
+            let number_label = format!("#{}", field.number);
+            let show_before = drop_target.is_some_and(|drop| drop.insert_at == idx);
+            let show_after = idx + 1 == field_count
+                && drop_target.is_some_and(|drop| drop.insert_at == field_count);
             let row = div()
                 .id(SharedString::from(format!("schema-row-{idx}")))
+                .relative()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -895,7 +945,44 @@ impl LubanEvoApp {
                 .bg(p.panel)
                 .border_1()
                 .border_color(p.border)
-                .child(schema_ordinal_badge(field.number as usize, &p))
+                .cursor_pointer()
+                .hover(|s| s.bg(p.header))
+                .on_drag(
+                    SchemaFieldDragPayload {
+                        from: idx,
+                        label: field_name.clone(),
+                    },
+                    |drag: &SchemaFieldDragPayload, offset, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| SchemaFieldDragPreview {
+                            label: drag.label.clone(),
+                            offset,
+                        })
+                    },
+                )
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<SchemaFieldDragPayload>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let pointer_y = f32::from(event.event.position.y);
+                        let center_y = f32::from(event.bounds.origin.y)
+                            + f32::from(event.bounds.size.height) * 0.5;
+                        let next = Some(SchemaFieldDrop {
+                            insert_at: if pointer_y < center_y { idx } else { idx + 1 },
+                        });
+                        if this.schema_field_drop != next {
+                            this.schema_field_drop = next;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop(
+                    cx.listener(|this, payload: &SchemaFieldDragPayload, _, cx| {
+                        this.finish_schema_field_drag(payload, cx);
+                    }),
+                )
+                .child(schema_ordinal_badge(idx + 1, &p))
                 .child(
                     div()
                         .flex()
@@ -923,7 +1010,8 @@ impl LubanEvoApp {
                                         .text_size(px(11.))
                                         .text_color(p.text2)
                                         .child(kind_label),
-                                ),
+                                )
+                                .child(tag(&number_label, p.header, p.muted, &p)),
                         )
                         .when(!field.desc.is_empty(), |el| {
                             el.child(
@@ -940,8 +1028,37 @@ impl LubanEvoApp {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .justify_end()
+                        .gap_1()
+                        .w(px(198.))
                         .flex_none()
+                        .child(
+                            Button::new(SharedString::from(format!("schema-up-{idx}")))
+                                .ghost()
+                                .small()
+                                .compact()
+                                .label("↑")
+                                .disabled(idx == 0)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reorder_schema_draft_field(&up_table, idx, up_insert, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("schema-down-{idx}")))
+                                .ghost()
+                                .small()
+                                .compact()
+                                .label("↓")
+                                .disabled(idx + 1 >= field_count_for_down)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reorder_schema_draft_field(
+                                        &down_table,
+                                        idx,
+                                        down_insert,
+                                        cx,
+                                    );
+                                })),
+                        )
                         .child(
                             Button::new(SharedString::from(format!("schema-edit-{idx}")))
                                 .outline()
@@ -977,11 +1094,35 @@ impl LubanEvoApp {
                                     );
                                 })),
                         ),
-                );
+                )
+                .when(show_before, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(10.))
+                            .right(px(10.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(p.accent),
+                    )
+                })
+                .when(show_after, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(10.))
+                            .right(px(10.))
+                            .h(px(2.))
+                            .rounded(px(1.))
+                            .bg(p.accent),
+                    )
+                });
             list = list.child(row);
         }
 
-        div()
+        let mut page = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -1002,10 +1143,20 @@ impl LubanEvoApp {
                     .child(heading)
                     .child(actions),
             )
-            .child(meta)
-            .child(column_header)
-            .child(list)
-            .into_any_element()
+            .child(meta);
+        if let Some(err) = draft_error {
+            page = page.child(
+                div()
+                    .rounded(px(6.))
+                    .bg(p.danger_soft)
+                    .px_3()
+                    .py_2()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err),
+            );
+        }
+        page.child(column_header).child(list).into_any_element()
     }
 
     pub(crate) fn open_enum_picker_for_field(

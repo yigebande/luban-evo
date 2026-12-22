@@ -11,6 +11,7 @@ pub mod field_form;
 pub mod filter_builder;
 pub mod item_editor;
 pub mod overlays;
+pub mod schema_editor;
 pub mod table_actions;
 pub mod table_view;
 pub mod views;

@@ -16,7 +16,7 @@ pub struct EditableEnum {
     pub variants: Vec<(String, i32)>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditableFieldType {
     Scalar(ScalarType),
     Enum(String),
@@ -38,7 +38,7 @@ pub enum EditableFieldType {
     ListObject(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditableField {
     pub name: String,
     pub number: u32,
@@ -619,6 +619,79 @@ impl ProtoWorkspace {
         next_fields.remove(field_idx);
         validate_fields_basic(&row_name, &next_fields, true)?;
         self.messages[msg_idx].fields = next_fields;
+        Ok(())
+    }
+
+    /// 用一个完整的表头草稿替换行消息字段（表结构页的显式「保存」入口）。
+    /// 允许字段改名、类型 / 选项修改、删除、添加与重排；字段编号保持不变，
+    /// 主键字段必须保留原编号、类型与自增身份。主键改名会同步更新所有引用。
+    pub fn replace_table_fields(
+        &mut self,
+        table_name: &str,
+        new_fields: Vec<EditableField>,
+    ) -> Result<()> {
+        let row_name = self
+            .tables
+            .iter()
+            .find(|table| table.name == table_name)
+            .map(|table| table.row_message_name.clone())
+            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
+        let msg_idx = self
+            .messages
+            .iter()
+            .position(|message| message.name == row_name)
+            .ok_or_else(|| anyhow::anyhow!("未找到行消息: {row_name}"))?;
+        validate_fields_basic(&row_name, &new_fields, true)?;
+
+        let old_pk = self.messages[msg_idx]
+            .fields
+            .iter()
+            .find(|field| field.primary_key)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("配置表 {table_name} 缺少主键字段"))?;
+        let mut primary_keys = new_fields.iter().filter(|field| field.primary_key);
+        let new_pk = primary_keys
+            .next()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("保存表结构时不能删除主键字段 '{}'", old_pk.name))?;
+        if primary_keys.next().is_some() {
+            bail!("表 {table_name} 只能保留一个主键字段");
+        }
+        if old_pk.number != new_pk.number
+            || old_pk.auto_increment != new_pk.auto_increment
+            || !editable_field_storage_type_eq(&old_pk.field_type, &new_pk.field_type)
+        {
+            bail!("保存表结构时不能替换主键字段，也不能修改主键类型或自增身份");
+        }
+        if new_fields
+            .iter()
+            .any(|field| field.auto_increment && field.number != new_pk.number)
+        {
+            bail!("表 {table_name} 只有主键字段可以启用 auto_increment");
+        }
+
+        if old_pk.name != new_pk.name {
+            for message in &mut self.messages {
+                for field in &mut message.fields {
+                    match &mut field.field_type {
+                        EditableFieldType::Ref {
+                            target_table,
+                            target_field,
+                            ..
+                        }
+                        | EditableFieldType::ListRef {
+                            target_table,
+                            target_field,
+                            ..
+                        } if target_table == table_name && target_field == &old_pk.name => {
+                            *target_field = new_pk.name.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.messages[msg_idx].fields = new_fields;
         Ok(())
     }
 

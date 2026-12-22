@@ -23,6 +23,7 @@ use super::components::{Button, CODE_FONT, UI_FONT};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::overlays::{EnumPicker, ExportMenu, Overlay, RefPicker};
+use super::schema_editor::{SchemaFieldDrop, TableSchemaDraft};
 use super::table_actions::{TableContextMenu, TableDragPayload, TableDragPreview, TableDropHover};
 use super::table_view::{
     GridColumn, GridKind, SortSpec, UndoEntry, build_grid_columns, get_json_path, json_val_plain,
@@ -218,6 +219,8 @@ pub struct LubanEvoApp {
     pub(crate) dialog: Option<Dialog>,
     pub(crate) context_menu: Option<TableContextMenu>,
     pub(crate) drag_hover: Option<TableDropHover>,
+    pub(crate) schema_drafts: BTreeMap<String, TableSchemaDraft>,
+    pub(crate) schema_field_drop: Option<SchemaFieldDrop>,
     pub(crate) export_scope: ExportScope,
     pub(crate) undo: super::table_view::UndoStack,
     pub(crate) toast: Option<Toast>,
@@ -293,6 +296,8 @@ impl LubanEvoApp {
             dialog: None,
             context_menu: None,
             drag_hover: None,
+            schema_drafts: BTreeMap::new(),
+            schema_field_drop: None,
             export_scope: ExportScope::All,
             undo: super::table_view::UndoStack::default(),
             toast: None,
@@ -1151,6 +1156,7 @@ impl LubanEvoApp {
             self.inspector_open = false;
         }
         self.ensure_studio_selection();
+        self.sync_schema_drafts();
         if let Some(table_name) = self.active_table.clone() {
             self.sidebar.expanded = all_folder_paths(&self.catalog);
             let _ = table_name;

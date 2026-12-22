@@ -2,7 +2,7 @@
 
 use gpui_kit::*;
 
-use super::app::{LubanEvoApp, MainView, Palette};
+use super::app::{LubanEvoApp, Palette};
 use super::components::{CODE_FONT, active_palette};
 
 #[derive(Clone, Debug)]
@@ -150,8 +150,7 @@ impl LubanEvoApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.context_menu = None;
                 this.activate_table(&target, window, cx);
-                this.view = MainView::Schema;
-                cx.notify();
+                this.open_table_structure(&target, cx);
             }));
         let target = table_name.clone();
         let rename_item = menu_item("ctx-table-rename", "重命名…", None, false, false, p).on_click(
