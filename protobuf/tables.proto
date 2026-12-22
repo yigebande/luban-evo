@@ -5,27 +5,37 @@ package luban_evo;
 import "luban_evo.proto";
 import "game_config.proto";
 
+option (luban_evo.folders) = {
+    paths: "22"
+    paths: "战斗"
+    paths: "战斗/效果"
+    paths: "核心"
+    paths: "核心/道具"
+    paths: "运营"
+    paths: "运营/玩法"
+};
+
 message ItemTable {
-    option (luban_evo.table) = { desc: "道具基础配置表", folder: "核心/道具" };
+    option (luban_evo.table) = { desc: "道具基础配置表", folder: "核心/道具", order: 0 };
     repeated Item items = 1;
 }
 
 message ToolTable {
-    option (luban_evo.table) = { desc: "工具配置表（关联 Item.Tool 与 Buff）", folder: "核心/道具" };
+    option (luban_evo.table) = { desc: "工具配置表（关联 Item.Tool 与 Buff）", folder: "核心/道具", order: 1 };
     repeated Tool tools = 1;
 }
 
 message BuffTable {
-    option (luban_evo.table) = { desc: "Buff效果配置表", folder: "战斗/效果" };
+    option (luban_evo.table) = { desc: "Buff效果配置表", folder: "战斗/效果", order: 2 };
     repeated Buff buffs = 1;
 }
 
 message TaskTable {
-    option (luban_evo.table) = { desc: "任务配置表", folder: "运营/玩法" };
+    option (luban_evo.table) = { desc: "任务配置表", folder: "运营/玩法", order: 3 };
     repeated Task tasks = 1;
 }
 
 message ActivityTable {
-    option (luban_evo.table) = { desc: "活动配置表", folder: "运营/玩法" };
+    option (luban_evo.table) = { desc: "活动配置表", folder: "运营/玩法", order: 4 };
     repeated Activity activities = 1;
 }

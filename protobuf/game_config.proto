@@ -13,7 +13,12 @@ enum Quality {
     Golden = 5;
 }
 
-// 值对象：奖励项（非独立配置表，用于演示“容器<其他 object>”+ 外键引用）
+enum BuffType {
+    BuffType_Unknown = 0;
+    BuffType_Percentage = 1;
+    BuffType_FixBonus = 2;
+}
+
 message Reward {
     int32 item_id = 1 [(luban_evo.field) = {
         ref: { table: "ItemTable", field: "id" },
@@ -23,7 +28,6 @@ message Reward {
     int32 count = 2 [(luban_evo.field) = { export: "c,s", desc: "奖励数量" }];
 }
 
-// 值对象：任务前置条件（用于演示单个嵌套“其他 object”树节点）
 message TaskCondition {
     int32 min_level = 1 [(luban_evo.field) = { export: "c,s", desc: "最低参与等级" }];
     int32 target_count = 2 [(luban_evo.field) = { export: "c,s", desc: "目标完成次数" }];
@@ -54,6 +58,7 @@ message Buff {
     string description = 3 [(luban_evo.field) = { export: "c", desc: "Buff描述（仅前端展示）" }];
     int32 duration = 4 [(luban_evo.field) = { export: "c,s", desc: "持续时间（秒）" }];
     int32 bonus_value = 5 [(luban_evo.field) = { export: "c,s", desc: "效果加成值" }];
+    BuffType buff_type = 6 [(luban_evo.field) = { export: "c,s" }];
 }
 
 message Task {
@@ -75,17 +80,8 @@ message Activity {
     repeated Reward final_rewards = 4 [(luban_evo.field) = { export: "c,s", desc: "活动终极奖励" }];
 }
 
-// 工具表：
-// 1. tool_id 为独立自增主键（不复用被引用表的主键）；
-// 2. item_id 外键引用 ItemTable.id，且限定该道具的 kind 必须为 Tool；
-// 3. buff_id 外键引用 BuffTable.id，避免在工具表中复制整条 Buff 信息。
 message Tool {
-    int32 tool_id = 1 [(luban_evo.field) = {
-        primary_key: true,
-        auto_increment: true,
-        export: "c,s",
-        desc: "工具自增主键ID"
-    }];
+    int32 tool_id = 1 [(luban_evo.field) = { primary_key: true, auto_increment: true, export: "c,s", desc: "工具自增主键ID" }];
     int32 item_id = 2 [(luban_evo.field) = {
         ref: { table: "ItemTable", field: "id", filter: "kind = Tool" },
         export: "c,s",
