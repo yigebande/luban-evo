@@ -1,4 +1,4 @@
-//! 侧边栏目录的右键菜单入口。目录的新建 / 重命名 / 删除数据操作在
+//! 侧边栏根目录 / 目录行的右键菜单入口。目录的新建 / 重命名 / 删除数据操作在
 //! `proto_writer::ProtoWorkspace` 上完成，并随 `tables.proto` 一起保存。
 
 use gpui_kit::*;
@@ -9,7 +9,8 @@ use super::table_actions::{menu_divider, menu_item};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FolderContextMenu {
-    pub folder: String,
+    /// `None` 表示文件栏空白处（根目录）；`Some(path)` 表示某个目录行。
+    pub folder: Option<String>,
     pub x: f32,
     pub y: f32,
 }
@@ -25,6 +26,25 @@ impl LubanEvoApp {
         if folder.is_empty() || !self.catalog.folders.iter().any(|name| name == folder) {
             return;
         }
+        self.open_sidebar_context_menu(Some(folder.to_string()), position, window, cx);
+    }
+
+    pub(crate) fn open_root_context_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sidebar_context_menu(None, position, window, cx);
+    }
+
+    fn open_sidebar_context_menu(
+        &mut self,
+        folder: Option<String>,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.overlay = None;
         self.dialog = None;
         self.search.open = false;
@@ -33,11 +53,7 @@ impl LubanEvoApp {
         let viewport = window.viewport_size();
         let x = f32::from(position.x).clamp(8.0, (f32::from(viewport.width) - 236.0).max(8.0));
         let y = f32::from(position.y).clamp(8.0, (f32::from(viewport.height) - 210.0).max(8.0));
-        self.folder_context_menu = Some(FolderContextMenu {
-            folder: folder.to_string(),
-            x,
-            y,
-        });
+        self.folder_context_menu = Some(FolderContextMenu { folder, x, y });
         cx.notify();
     }
 
@@ -48,17 +64,26 @@ impl LubanEvoApp {
     ) -> Option<AnyElement> {
         let menu = self.folder_context_menu.clone()?;
         let p = self.palette;
-        if !self.catalog.folders.iter().any(|name| name == &menu.folder) {
+        let is_root = menu.folder.is_none();
+        if let Some(folder) = &menu.folder
+            && !self.catalog.folders.iter().any(|name| name == folder)
+        {
             self.folder_context_menu = None;
             return None;
         }
-        let prefix = format!("{}/", menu.folder);
-        let table_count = self
-            .catalog
-            .tables
-            .iter()
-            .filter(|table| table.folder == menu.folder || table.folder.starts_with(&prefix))
-            .count();
+        let (title, table_count) = match &menu.folder {
+            Some(folder) => {
+                let prefix = format!("{folder}/");
+                let count = self
+                    .catalog
+                    .tables
+                    .iter()
+                    .filter(|table| table.folder == *folder || table.folder.starts_with(&prefix))
+                    .count();
+                (folder.clone(), count)
+            }
+            None => ("配置表".to_string(), self.catalog.tables.len()),
+        };
         let header = div()
             .flex()
             .flex_row()
@@ -77,7 +102,7 @@ impl LubanEvoApp {
                     .font_family(CODE_FONT)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(12.))
-                    .child(menu.folder.clone()),
+                    .child(title),
             )
             .child(
                 div()
@@ -87,28 +112,12 @@ impl LubanEvoApp {
                     .child(format!("{table_count} 张表")),
             );
 
-        let parent = menu.folder.clone();
-        let new_item = menu_item("ctx-folder-new", "新建子目录…", None, false, false, p).on_click(
-            cx.listener(move |this, _, window, cx| {
-                this.folder_context_menu = None;
-                super::dialog::open_new_folder_dialog(this, Some(&parent), window, cx);
-            }),
-        );
-        let old_path = menu.folder.clone();
-        let rename_item = menu_item("ctx-folder-rename", "重命名…", None, false, false, p)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.folder_context_menu = None;
-                super::dialog::open_rename_folder_dialog(this, &old_path, window, cx);
-            }));
-        let old_path = menu.folder.clone();
-        let delete_item = menu_item("ctx-folder-delete", "删除目录…", None, true, false, p)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.folder_context_menu = None;
-                super::dialog::open_delete_folder_dialog(this, &old_path, window, cx);
-            }));
-
-        let card = div()
-            .id("folder-context-menu")
+        let mut card = div()
+            .id(if is_root {
+                "root-context-menu"
+            } else {
+                "folder-context-menu"
+            })
             .occlude()
             .absolute()
             .left(px(menu.x))
@@ -137,16 +146,56 @@ impl LubanEvoApp {
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
             )
             .child(header)
-            .child(menu_divider(p))
-            .child(new_item)
-            .child(rename_item)
-            .child(menu_divider(p))
-            .child(delete_item)
-            .child(div().h(px(4.)));
+            .child(menu_divider(p));
+
+        if let Some(folder) = &menu.folder {
+            let parent = folder.clone();
+            let new_item = menu_item("ctx-folder-new", "新建子目录…", None, false, false, p)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.folder_context_menu = None;
+                    super::dialog::open_new_folder_dialog(this, Some(&parent), window, cx);
+                }));
+            let old_path = folder.clone();
+            let rename_item = menu_item("ctx-folder-rename", "重命名…", None, false, false, p)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.folder_context_menu = None;
+                    super::dialog::open_rename_folder_dialog(this, &old_path, window, cx);
+                }));
+            let old_path = folder.clone();
+            let delete_item = menu_item("ctx-folder-delete", "删除目录…", None, true, false, p)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.folder_context_menu = None;
+                    super::dialog::open_delete_folder_dialog(this, &old_path, window, cx);
+                }));
+            card = card
+                .child(new_item)
+                .child(rename_item)
+                .child(menu_divider(p))
+                .child(delete_item);
+        } else {
+            let new_table_item = menu_item("ctx-root-new-table", "新建表…", None, false, false, p)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.folder_context_menu = None;
+                    super::dialog::open_new_table_dialog(this, window, cx);
+                }));
+            let new_folder_item =
+                menu_item("ctx-root-new-folder", "新建目录…", None, false, false, p).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.folder_context_menu = None;
+                        super::dialog::open_new_folder_dialog(this, None, window, cx);
+                    }),
+                );
+            card = card.child(new_table_item).child(new_folder_item);
+        }
+        card = card.child(div().h(px(4.)));
 
         Some(
             div()
-                .id("folder-context-backdrop")
+                .id(if is_root {
+                    "root-context-backdrop"
+                } else {
+                    "folder-context-backdrop"
+                })
                 .absolute()
                 .top_0()
                 .left_0()

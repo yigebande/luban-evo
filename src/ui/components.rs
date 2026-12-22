@@ -349,6 +349,43 @@ pub fn pill(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// 图标按钮的轻量悬停提示（VSCode 风格图标操作的可读性补充）。
+pub struct TextTooltip {
+    pub text: &'static str,
+}
+
+impl Render for TextTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = active_palette();
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(4.))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.border_strong)
+            .text_color(p.text)
+            .text_size(px(11.))
+            .child(self.text)
+    }
+}
+
+/// 无边框方形图标按钮（不使用文本标签，悬停时显示提示）。
+pub fn icon_button(id: impl Into<ElementId>, tooltip: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(22.))
+        .h(px(22.))
+        .rounded(px(4.))
+        .cursor_pointer()
+        .hover(move |style| style.bg(p.hover))
+        .tooltip(move |_, cx| cx.new(|_| TextTooltip { text: tooltip }).into())
+}
+
 /// 为枚举值提供克制的低饱和度语义色，兼顾可读性与“皮肤无感”。
 pub fn enum_pill_colors(p: &Palette, variant_name: &str) -> (Hsla, Hsla) {
     let lower = variant_name.to_ascii_lowercase();

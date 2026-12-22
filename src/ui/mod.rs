@@ -41,7 +41,7 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
     let payload = std::rc::Rc::new(std::cell::RefCell::new(Some((config, initial_table))));
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let initial_palette = app::palette(false);

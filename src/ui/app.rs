@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 use anyhow::Context as _;
-use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Map as JsonMap, Value as JsonValue};
@@ -19,7 +19,7 @@ use crate::schema::{
 use crate::storage::{BacklinkHit, ConfigDb, GlobalSearchHit, LeafKind, SortDir};
 
 use super::EditorConfig;
-use super::components::{Button, CODE_FONT, UI_FONT};
+use super::components::{Button, CODE_FONT, UI_FONT, icon_button};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::folder_actions::FolderContextMenu;
@@ -1795,7 +1795,12 @@ impl LubanEvoApp {
             .min_h_0()
             .overflow_y_scroll()
             .gap_0()
-            .pt_1();
+            .pt_1()
+            .on_aux_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                if event.is_right_click() {
+                    this.open_root_context_menu(event.position(), window, cx);
+                }
+            }));
         list = list.child(self.render_folder_tree(
             cx,
             0,
@@ -1845,12 +1850,51 @@ impl LubanEvoApp {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_row()
                                     .items_center()
                                     .gap_1()
-                                    .text_size(px(10.))
-                                    .text_color(p.success)
-                                    .child(div().w(px(5.)).h(px(5.)).rounded(px(3.)).bg(p.success))
-                                    .child("已连接"),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.))
+                                            .text_color(p.success)
+                                            .child(
+                                                div()
+                                                    .w(px(5.))
+                                                    .h(px(5.))
+                                                    .rounded(px(3.))
+                                                    .bg(p.success),
+                                            )
+                                            .child("已连接"),
+                                    )
+                                    .child(
+                                        icon_button("sidebar-new-table", "新建表", p)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                super::dialog::open_new_table_dialog(
+                                                    this, window, cx,
+                                                );
+                                            }))
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::FilePlus)
+                                                    .with_size(px(15.))
+                                                    .text_color(p.text2),
+                                            ),
+                                    )
+                                    .child(
+                                        icon_button("sidebar-new-folder", "新建目录", p)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                super::dialog::open_new_folder_dialog(
+                                                    this, None, window, cx,
+                                                );
+                                            }))
+                                            .child(
+                                                Icon::new(gpui_kit::assets::IconName::FolderPlus)
+                                                    .with_size(px(15.))
+                                                    .text_color(p.text2),
+                                            ),
+                                    ),
                             ),
                     )
                     .child(
@@ -1903,37 +1947,6 @@ impl LubanEvoApp {
                             .small()
                             .cleanable(true)
                             .w_full(),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .w_full()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Button::new("sidebar-new-table")
-                                        .outline()
-                                        .small()
-                                        .label("＋ 新建表")
-                                        .w_full()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            super::dialog::open_new_table_dialog(this, window, cx);
-                                        })),
-                                ),
-                            )
-                            .child(
-                                Button::new("sidebar-new-folder")
-                                    .outline()
-                                    .small()
-                                    .label("＋ 目录")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        super::dialog::open_new_folder_dialog(
-                                            this, None, window, cx,
-                                        );
-                                    })),
-                            ),
                     )
                     .child(
                         div()
@@ -2127,6 +2140,7 @@ impl LubanEvoApp {
                     }))
                     .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.is_right_click() {
+                            cx.stop_propagation();
                             this.open_folder_context_menu(
                                 &path_for_menu,
                                 event.position(),
@@ -2243,6 +2257,7 @@ impl LubanEvoApp {
                     }))
                     .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         if event.is_right_click() {
+                            cx.stop_propagation();
                             this.open_table_context_menu(
                                 &name_for_context,
                                 event.position(),

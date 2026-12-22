@@ -13,3 +13,4 @@
 - [2026-12-22：自增主键起点（auto_increment_start）](./2026-12-22-auto-increment-start.md)
 - [2026-12-23：表结构草稿显式保存 + 字段拖放 / ↑↓ 排序](./2026-12-23-schema-draft-field-order.md)
 - [2026-12-23：目录管理（新建 / 重命名 / 删除）+ 表说明内联编辑 + 移除表设置](./2026-12-23-folder-management-inline-description.md)
+- [2026-12-23：侧栏 VSCode 风图标按钮 + 目录树空白处根目录菜单](./2026-12-23-sidebar-icon-toolbar-root-menu.md)
