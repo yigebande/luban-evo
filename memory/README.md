@@ -15,3 +15,4 @@
 - [2026-12-23：目录管理（新建 / 重命名 / 删除）+ 表说明内联编辑 + 移除表设置](./2026-12-23-folder-management-inline-description.md)
 - [2026-12-23：侧栏 VSCode 风图标按钮 + 目录树空白处根目录菜单](./2026-12-23-sidebar-icon-toolbar-root-menu.md)
 - [2026-12-23：许可证切换为 MIT + NO CLAUDE（MITNC-1.0）](./2026-12-23-license-mitnc.md)
+- [2026-12-23：Zed 式工作台刷新、虚拟化网格与编辑安全加固（菜单/标签/四页重构、性能与三轮评审）](./2026-12-23-zed-workspace-refresh.md)
