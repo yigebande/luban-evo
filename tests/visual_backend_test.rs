@@ -332,6 +332,7 @@ fn proto_workspace_roundtrip_with_new_types_and_nested_export() {
                 name: "TestTable".to_string(),
                 desc: "工作区往返测试".to_string(),
                 folder: "测试/装备".to_string(),
+                order: None,
                 list_field_name: "tests".to_string(),
                 row_message_name: "TestRow".to_string(),
             },

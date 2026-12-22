@@ -13,7 +13,7 @@ use crate::storage::RefCandidate;
 
 use super::app::LubanEvoApp;
 use super::components::{
-    BackdropTarget, Button, modal_backdrop, modal_card, overlay_header, ui_chip,
+    BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header, ui_chip,
 };
 use super::field_form::default_scalar_json;
 use super::overlays::{ListEditorState, Overlay, pretty_item_kind};
@@ -323,10 +323,7 @@ impl LubanEvoApp {
         }
         list.error = None;
         self.overlay = Some(Overlay::List(list));
-        self.set_toast(
-            false,
-            format!("已更新列表第 {} 项；点击「保存列表」写回此行。", index + 1),
-        );
+        self.set_toast(false, format!("第 {} 项已更新（待保存）", index + 1));
         cx.notify();
     }
 
@@ -392,7 +389,7 @@ impl LubanEvoApp {
                         )
                         .child(
                             div()
-                                .font_family("Consolas")
+                                .font_family(CODE_FONT)
                                 .text_size(px(10.5))
                                 .text_color(p.muted)
                                 .child(type_label),
@@ -418,15 +415,11 @@ impl LubanEvoApp {
                             div()
                                 .text_color(p.muted)
                                 .text_size(px(11.5))
-                                .child(format!("<{n} bytes> · bytes 暂不支持编辑")),
+                                .child(format!("<{n} bytes> · 只读")),
                         );
                     } else {
-                        card = card.child(
-                            div()
-                                .text_color(p.muted)
-                                .text_size(px(11.5))
-                                .child("该字段暂不支持编辑"),
-                        );
+                        card =
+                            card.child(div().text_color(p.muted).text_size(px(11.5)).child("只读"));
                     }
                 }
                 ItemLeafKind::Bool => {
@@ -494,7 +487,7 @@ impl LubanEvoApp {
                     if let Some(filter) = filter_text.as_ref().filter(|s| !s.trim().is_empty()) {
                         card =
                             card.child(div().text_color(p.accent_text).text_size(px(10.5)).child(
-                                format!("仅允许满足 `{filter}` 的 {target_table}.{target_field}"),
+                                format!("{target_table}.{target_field} · {}", filter.trim()),
                             ));
                     }
                     if candidates.is_empty() {
@@ -502,7 +495,7 @@ impl LubanEvoApp {
                             div()
                                 .text_color(p.warn)
                                 .text_size(px(11.5))
-                                .child("目标表当前没有满足引用条件的候选行。"),
+                                .child("无可用候选"),
                         );
                     } else {
                         let mut row = div().flex().flex_wrap().gap_1();
@@ -572,7 +565,7 @@ impl LubanEvoApp {
         let card = modal_card("overlay-list-item-card", 720., p, cx)
             .child(overlay_header(
                 format!("编辑列表项 · {} #{}", field_name, index + 1),
-                format!("{kind_label} · 修改字段后点击「保存此项」，再点「保存列表」写回整行"),
+                kind_label,
                 p,
             ))
             .child(body)

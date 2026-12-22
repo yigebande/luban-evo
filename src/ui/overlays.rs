@@ -10,7 +10,9 @@ use crate::schema::{ExportTarget, ListItemKind, ScalarType};
 use crate::storage::{GlobalSearchHit, RefCandidate};
 
 use super::app::LubanEvoApp;
-use super::components::{BackdropTarget, Button, modal_backdrop, modal_card, overlay_header};
+use super::components::{
+    BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header,
+};
 use super::item_editor::ListItemEditorState;
 use super::table_view::{
     format_object_item_summary, format_ref_value, json_val_plain, parse_scalar_str,
@@ -94,22 +96,10 @@ impl LubanEvoApp {
                     let label = m.label.clone();
                     let current = m.current;
                     let mut items = div().flex().flex_col().gap_1().p_3();
-                    for (target, title, sub) in [
-                        (
-                            ExportTarget::Both,
-                            "c,s  ·  前后端",
-                            "默认。c 与 s 两侧都导出该字段",
-                        ),
-                        (
-                            ExportTarget::Client,
-                            "c  ·  仅前端",
-                            "只进入前端 .bytes / TypeScript 类型",
-                        ),
-                        (
-                            ExportTarget::Server,
-                            "s  ·  仅后端",
-                            "只进入后端 .bytes / Rust 类型",
-                        ),
+                    for (target, title) in [
+                        (ExportTarget::Both, "c,s  ·  前后端"),
+                        (ExportTarget::Client, "c  ·  仅前端"),
+                        (ExportTarget::Server, "s  ·  仅后端"),
                     ] {
                         let selected = target == current;
                         let mut b = Button::new(SharedString::from(format!(
@@ -118,10 +108,9 @@ impl LubanEvoApp {
                         )))
                         .small()
                         .label(format!(
-                            "{}   {}\n{}",
+                            "{}   {}",
                             if selected { "✓" } else { " " },
-                            title,
-                            sub
+                            title
                         ));
                         b = if selected { b.primary() } else { b.ghost() };
                         let t = table_name.clone();
@@ -132,11 +121,7 @@ impl LubanEvoApp {
                             })));
                     }
                     let card = modal_card("overlay-export-card", 390., p, cx)
-                        .child(overlay_header(
-                            format!("导出端 · {label}"),
-                            "点击选项立即写回 protobuf/game_config.proto",
-                            p,
-                        ))
+                        .child(overlay_header(format!("导出端 · {label}"), "", p))
                         .child(items)
                         .into_any_element();
                     modal_backdrop(
@@ -186,7 +171,7 @@ impl LubanEvoApp {
                             })));
                     }
                     let card = modal_card("overlay-enum-card", 340., p, cx)
-                        .child(overlay_header(title, "单击立即写入该行；Esc 取消", p))
+                        .child(overlay_header(title, "", p))
                         .child(list)
                         .into_any_element();
                     modal_backdrop(
@@ -203,12 +188,9 @@ impl LubanEvoApp {
                     let title = format!("选择引用 · {}", m.field_label);
                     let subtitle = match &m.filter_text {
                         Some(f) if !f.trim().is_empty() => {
-                            format!(
-                                "→ {}.{}   仅显示满足 `{}` 的候选",
-                                m.target_table, m.target_field, f
-                            )
+                            format!("→ {}.{} · {}", m.target_table, m.target_field, f.trim())
                         }
-                        _ => format!("→ {}.{}   显示全部候选行", m.target_table, m.target_field),
+                        _ => format!("→ {}.{}", m.target_table, m.target_field),
                     };
                     let candidates = m.candidates.clone();
                     let current = m.current.clone();
@@ -222,11 +204,7 @@ impl LubanEvoApp {
                         .p_3()
                         .gap_1();
                     if candidates.is_empty() {
-                        list = list.child(
-                            div()
-                                .text_color(p.warn)
-                                .child("目标表没有满足当前过滤条件的候选行。请先去目标表创建数据，或调整引用条件。"),
-                        );
+                        list = list.child(div().text_color(p.warn).child("无可用候选"));
                     }
                     for c in candidates {
                         let selected = c.pk_display == current;
@@ -286,23 +264,14 @@ impl LubanEvoApp {
                 Overlay::Value(m) => {
                     let state = m.input.clone();
                     let title = format!("编辑 · {}", m.field_label);
-                    let subtitle = format!(
-                        "{} 字段；输入新值后按 Enter 或点击保存",
-                        m.scalar.display_name()
-                    );
+                    let subtitle = m.scalar.display_name().to_string();
                     let error = m.error.clone();
                     let mut body = div()
                         .flex()
                         .flex_col()
                         .gap_2()
                         .p_4()
-                        .child(Input::new(&state).w_full())
-                        .child(
-                            div()
-                                .text_color(p.muted)
-                                .text_size(px(11.))
-                                .child("Enter 保存 · Esc 关闭"),
-                        );
+                        .child(Input::new(&state).w_full());
                     if let Some(err) = error {
                         body =
                             body.child(div().text_color(p.danger).text_size(px(11.5)).child(err));
@@ -388,22 +357,11 @@ impl LubanEvoApp {
             body = body.child(
                 div()
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap_1()
+                    .justify_center()
                     .py_8()
-                    .child(
-                        div()
-                            .text_color(p.text2)
-                            .text_size(px(16.))
-                            .child("输入主键 ID 或名称 (name) 全库搜索"),
-                    )
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .text_size(px(11.5))
-                            .child("例如 2001、3001、矿镐、金币 · 基于 SQLite 主键与 name 索引"),
-                    ),
+                    .text_color(p.muted)
+                    .child("搜索主键 ID 或 name"),
             );
         } else if hits.is_empty() {
             body = body.child(
@@ -412,7 +370,7 @@ impl LubanEvoApp {
                     .justify_center()
                     .py_8()
                     .text_color(p.muted)
-                    .child("没有匹配的主键 ID 或 name"),
+                    .child("无匹配结果"),
             );
         } else {
             for (idx, hit) in hits.iter().enumerate() {
@@ -441,7 +399,7 @@ impl LubanEvoApp {
                         .child(
                             div()
                                 .w(px(96.))
-                                .font_family("Consolas")
+                                .font_family(CODE_FONT)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.accent_text)
                                 .child(format!("#{}", hit.pk_display)),
@@ -493,23 +451,9 @@ impl LubanEvoApp {
                     .text_size(px(11.))
                     .text_color(p.muted)
                     .child(div().w(px(96.)).child("主键 ID"))
-                    .child(div().flex_1().child("名称 (name)"))
-                    .child(div().child("↑↓ 选择 · Enter 跳转 · Esc 关闭")),
+                    .child(div().flex_1().child("名称 (name)")),
             )
             .child(body)
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .text_size(px(10.5))
-                    .text_color(p.muted)
-                    .child("跨全库索引搜索 · 结果只显示主键 ID 与 name")
-                    .child("点击一行跳转并选中该记录"),
-            )
             .into_any_element();
         modal_backdrop("search-backdrop", BackdropTarget::Search, p, cx, card)
     }
@@ -561,12 +505,7 @@ impl LubanEvoApp {
             .overflow_y_scroll()
             .p_3();
         if items.is_empty() {
-            list = list.child(
-                div()
-                    .text_color(p.muted)
-                    .py_2()
-                    .child("空列表 · 使用下方按钮添加第一项"),
-            );
+            list = list.child(div().text_color(p.muted).py_2().child("暂无列表项"));
         }
         let display_names = self.display_names.clone();
         for (idx, item) in items.iter().enumerate() {
@@ -588,7 +527,7 @@ impl LubanEvoApp {
                     .child(
                         div()
                             .w(px(22.))
-                            .font_family("Consolas")
+                            .font_family(CODE_FONT)
                             .text_size(px(10.5))
                             .text_color(p.muted)
                             .child(format!("{}", idx + 1)),
@@ -678,14 +617,7 @@ impl LubanEvoApp {
                             })),
                     );
                 }
-                add_area = add_area
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .text_size(px(11.))
-                            .child("点击枚举项追加："),
-                    )
-                    .child(chips);
+                add_area = add_area.child(chips);
             }
             ListItemKind::Ref(r) => {
                 let cands = self
@@ -713,14 +645,7 @@ impl LubanEvoApp {
                             })),
                     );
                 }
-                add_area = add_area
-                    .child(
-                        div()
-                            .text_color(p.muted)
-                            .text_size(px(11.))
-                            .child("点击候选追加（已按引用条件过滤）："),
-                    )
-                    .child(chips);
+                add_area = add_area.child(chips);
             }
             ListItemKind::Object(obj) => {
                 let obj_name = obj.name.clone();
@@ -765,27 +690,51 @@ impl LubanEvoApp {
         let card = modal_card("overlay-list-card", 620., p, cx)
             .child(overlay_header(
                 format!("编辑列表 · {}", field_name.clone()),
-                format!("{} · {} 项 · 支持编辑 / 删除 / 追加；保存时整行校验", pretty_item_kind(&item_kind), items.len()),
+                format!("{} · {} 项", pretty_item_kind(&item_kind), items.len()),
                 p,
             ))
             .child(list)
-            .when(item_kind_is_object(&item_kind), |el| el.child(div().px_4().py_2().text_color(p.muted).text_size(px(11.)).child("点击每行的「编辑」可修改对象字段（引用按条件过滤、枚举点选）；已排好的改动会保留到「保存列表」。")))
             .child(add_area)
             .child(
-                div().flex().justify_end().gap_2().px_4().py_3().border_t_1().border_color(p.border)
-                    .child(Button::new("list-cancel").ghost().small().label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| { this.overlay = None; cx.notify(); })))
-                    .child(Button::new("list-save").primary().small().label("保存列表")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let items = match this.overlay.as_ref() {
-                                Some(Overlay::List(l)) => l.items.clone(),
-                                _ => return,
-                            };
-                            if this.commit_cell_value(&pk_for_save, &path_for_save, JsonValue::Array(items), cx) {
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(
+                        Button::new("list-cancel")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.overlay = None;
-                            }
-                            cx.notify();
-                        }))),
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("list-save")
+                            .primary()
+                            .small()
+                            .label("保存列表")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let items = match this.overlay.as_ref() {
+                                    Some(Overlay::List(l)) => l.items.clone(),
+                                    _ => return,
+                                };
+                                if this.commit_cell_value(
+                                    &pk_for_save,
+                                    &path_for_save,
+                                    JsonValue::Array(items),
+                                    cx,
+                                ) {
+                                    this.overlay = None;
+                                }
+                                cx.notify();
+                            })),
+                    ),
             )
             .into_any_element();
         let _ = (&table_for_save, &table_name);
@@ -922,7 +871,7 @@ impl LubanEvoApp {
             .cloned()
             .unwrap_or_default();
         let add_input = if matches!(item_kind.as_ref(), ListItemKind::Scalar(_)) {
-            Some(cx.new(|cx| InputState::new(window, cx).placeholder("输入新值后点击添加")))
+            Some(cx.new(|cx| InputState::new(window, cx).placeholder("输入值")))
         } else {
             None
         };
@@ -954,8 +903,4 @@ pub(crate) fn pretty_item_kind(kind: &ListItemKind) -> String {
         ),
         ListItemKind::Object(o) => format!("list<object {}>", o.name),
     }
-}
-
-fn item_kind_is_object(kind: &ListItemKind) -> bool {
-    matches!(kind, ListItemKind::Object(_))
 }

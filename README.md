@@ -3,7 +3,7 @@
 > 基于 **Protobuf 表头 + SQLite 存储 + Rust GPUI 多维配置表编辑器** 的游戏配置工具链。
 > 灵感来自 [luban](https://www.datable.cn/)，目标是把表头定义、数据存储与可视化交互彻底解耦。
 
-> **视觉交互层**：用 **Rust GPUI** 重写（依赖 `gpui-kit 1.0`，其底层为 `gpui 0.3.0` + `gpui-component`），界面参考 [DBX](https://github.com/t8y2/dbx) 的紧凑数据库客户端风格：暗色优先、左侧库树、高密度数据网格、右侧属性抽屉。
+> **视觉交互层**：用 **Rust GPUI** 重写（依赖 `gpui-kit 1.0`，其底层为 `gpui 0.3.0` + `gpui-component`）。默认是纯白画布 + 近白侧栏的紧凑数据工作台，左侧库树、高密度数据网格、右侧属性抽屉；中文正文用 **Noto Sans SC**，表名 / 字段 / 类型 / 数字等英文代码内容用 **Consolas**。
 
 ![luban-evo 可视化多维配置表](docs/images/ui-table.webp)
 
@@ -15,6 +15,7 @@
 - **索引搜索**：按主键 ID 或 name 跨全库搜索（`Ctrl+K`，结果只展示主键 ID 与 name），基本类型 / 枚举列支持升降序排序；
 - **导出端可见可控**：每个表头都有 `c` / `s` / `c,s` 导出端下拉框（默认 `c,s`），导出 `.bytes` 与生成前后端代码时按端裁剪；
 - **可视化表头设计**：目录树、对象/枚举库（先定义后使用）、新建表 / 添加字段弹窗、可视化引用条件构造器；
+- **配置表管理**：侧栏表行右键菜单支持打开、重命名、表设置、移出目录、复制表名、删除表；拖动表行可调整顺序或移动到文件夹，顺序持久化到 `tables.proto`，重命名 / 删除会同步迁移 proto 与 SQLite 并保留完整引用保护；
 - **撤销 / 重做**：行级数据编辑（字段、枚举、引用、列表、新增行、删除行）支持表页标题行按钮与 `Ctrl+Z` / `Ctrl+Shift+Z`（`Ctrl+Y`），最多保留 64 步；
 - **安全编辑**：表头变更先编译校验再原子落盘；SQLite 无损同步失败或数据校验不通过时自动回滚。
 
@@ -49,13 +50,17 @@ cargo run -- codegen --lang ts --out examples/frontend_ts/generated
 | :--- | :--- | :--- |
 | ![主界面](docs/images/ui-table.webp) | ![详情抽屉](docs/images/ui-inspector.webp) | ![对象/枚举库](docs/images/ui-studio.webp) |
 
-- 左侧目录：多级文件夹展开/收起/筛选、定位当前表（折叠其它目录聚焦当前路径）、新建表；
+| 表管理右键菜单 | 拖放表到文件夹 / 表前后 |
+| :--- | :--- |
+| ![表右键菜单](docs/images/ui-context-menu.webp) | ![拖放表](docs/images/ui-drag.webp) |
+
+- 左侧目录：多级文件夹展开/收起/筛选、定位当前表（折叠其它目录聚焦当前路径）、新建表；表行支持右键菜单与拖放重排 / 改目录；
 - 中间多维表格：粘性表头、基本类型/枚举就地编辑、列排序、快速筛选、宽表水平滚动；
 - 右侧详情抽屉 / 列表编辑器：引用字段智能选择器（候选项已按条件过滤）、枚举/列表编辑；列表每一项都可点「编辑」修改（`list<object>` 逐字段编辑：引用、枚举、布尔、标量输入均可改），也可按类型追加、删除或替换；反向引用跳转、删除保护；
 - 对象/枚举库：自定义值对象与枚举先定义后复用，并显示哪些配置表在使用；
 - 新建表 / 添加字段：新建表弹窗可直接配置初始字段（默认带自增主键 `id`，可移除并自定义主键，也支持列表字段），创建后仍可继续「添加字段」；基本类型直接选，枚举/对象/引用复用已定义类型；引用条件可视化构造（`=`、`!=`、`>`、`>=`、`<`、`<=`、`IN`、`NOT IN`，多条件 AND）。
 
-完整操作说明、设计约定与已知边界见 **[docs/ui-guide.md](docs/ui-guide.md)**。
+详细使用说明（表管理、编辑、拖放、引用条件、导出、字体与文案约定、已知边界）见 **[docs/ui-guide.md](docs/ui-guide.md)**。
 
 ## 项目结构
 
@@ -67,7 +72,7 @@ src/storage.rs   SQLite 建表/外键/索引、排序、全局搜索、反查
 src/exporter.rs  全库校验 + 动态 Protobuf .bytes 导出（可按导出端裁剪）
 src/codegen.rs   Rust / TypeScript 强类型结构体与加载器生成
 src/proto_writer.rs  可视化编辑器使用的 ProtoWorkspace（表头结构化编辑与原子落盘）
-src/ui/          Rust GPUI 可视化编辑器：app / views / dialog / overlays / field_form / filter_builder / table_view 等模块
+src/ui/          Rust GPUI 可视化编辑器：app / views / dialog / overlays / table_actions / field_form / filter_builder / table_view 等模块
 docs/            设计文档、快速上手与 UI 使用指南
 memory/          每轮开发沉淀的架构决策、踩坑与待办
 examples/        Rust (prost) 与 TypeScript (protobufjs) 消费示例
@@ -94,7 +99,7 @@ flowchart LR
 
 - [设计文档 docs/design.md](docs/design.md)
 - [快速上手指南 docs/quickstart.md](docs/quickstart.md)
-- [可视化编辑器使用指南 docs/ui-guide.md](docs/ui-guide.md)
+- [luban-evo 使用说明 docs/ui-guide.md](docs/ui-guide.md)
 - [开发记忆索引 memory/README.md](memory/README.md)
 
 ## 测试
@@ -103,12 +108,12 @@ flowchart LR
 cargo test
 ```
 
-覆盖：proto 表头校验与对象树约束、自增主键与独立主键、外键与引用过滤条件、SQLite 写入/导出/反解码、导出端范围裁剪 `.bytes` 与 TS 类型、全局搜索与列排序、反向引用、`ProtoWorkspace` 往返与原子落盘、字段草稿转换等。
+覆盖：proto 表头校验与对象树约束、自增主键与独立主键、外键与引用过滤条件、SQLite 写入/导出/反解码、导出端范围裁剪 `.bytes` 与 TS 类型、全局搜索与列排序、反向引用、`ProtoWorkspace` 往返与原子落盘、表重命名 / 删除的 proto+SQLite 迁移与引用保护、拖放顺序持久化、字段草稿转换等。
 
 ## 已知边界
 
-- 可视化编辑器的表头编辑是增量式的：暂不支持字段/表/值对象/枚举类型的改名或删除（枚举项可增改，值对象仅支持追加字段）；
-- Undo/Redo 仅覆盖行级数据编辑（字段值 / 新增行 / 删除行），不覆盖表头、枚举、对象等结构变更（结构保存失败会完整自动回滚）；
+- 表支持改名、删除、拖放排序 / 改目录；字段、值对象、枚举类型的改名与删除仍不支持（枚举项可增改，值对象仅支持追加字段）；仍被引用或唯一的表不能删除；表改名只改表标识，不改行结构名 / 列表字段名。
+- Undo/Redo 仅覆盖行级数据编辑（字段值 / 新增行 / 删除行），不覆盖表管理、表头、枚举、对象等结构变更（结构保存失败会完整自动回滚）；
 - 桌面原生 GUI（Windows / macOS / Linux），暂无 Web 版。
 
 ## License

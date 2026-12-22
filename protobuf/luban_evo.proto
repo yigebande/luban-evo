@@ -39,6 +39,9 @@ message TableMeta {
     string desc = 1;
     // 表所属虚拟目录路径（支持多级，如 "核心/道具"、"战斗/效果"）
     string folder = 2;
+    // 侧边栏显示顺序（从 0 开始）。未设置时按 tables.proto 中的声明顺序排列；
+    // 该选项只影响展示，不改变主键、外键约束或数据。
+    optional int32 order = 3;
 }
 
 extend google.protobuf.FieldOptions {

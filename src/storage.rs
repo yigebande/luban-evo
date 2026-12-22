@@ -406,6 +406,106 @@ impl ConfigDb {
         Ok(ddl_log)
     }
 
+    /// 在 SQLite 中原子重命名主表及其 repeated 子表。SQLite 会同步改写其他表外键里的
+    /// 目标表名；旧索引删除后按新 Schema 重建，最后刷新 `_luban_meta.tables`。
+    pub fn rename_table(
+        &mut self,
+        new_catalog: &SchemaCatalog,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<Vec<String>> {
+        if old_name == new_name {
+            return Ok(Vec::new());
+        }
+        let new_table = new_catalog
+            .find_table(new_name)
+            .ok_or_else(|| anyhow!("新 Schema 中未找到配置表: {new_name}"))?;
+        if !table_exists(&self.conn, old_name)? {
+            bail!("SQLite 中未找到配置表: {old_name}");
+        }
+        if table_exists(&self.conn, new_name)? {
+            bail!("SQLite 中已存在同名表: {new_name}");
+        }
+
+        let children: Vec<(String, String)> = list_fields(new_table)
+            .into_iter()
+            .map(|(field, _)| {
+                (
+                    child_table_name(old_name, &field.name),
+                    child_table_name(new_name, &field.name),
+                )
+            })
+            .collect();
+        for (_, new_child) in &children {
+            if table_exists(&self.conn, new_child)? {
+                bail!("SQLite 中已存在同名子表: {new_child}");
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        let mut ddl_log = Vec::new();
+        let mut old_indexes = explicit_index_names(&tx, old_name)?;
+        for (old_child, _) in &children {
+            old_indexes.extend(explicit_index_names(&tx, old_child)?);
+        }
+
+        let main_sql = format!(r#"ALTER TABLE "{}" RENAME TO "{}""#, old_name, new_name);
+        tx.execute_batch(&main_sql)
+            .with_context(|| format!("重命名主表 {old_name} → {new_name} 失败"))?;
+        ddl_log.push(main_sql);
+        for (old_child, new_child) in &children {
+            if !table_exists(&tx, old_child)? {
+                bail!("SQLite 中缺少子表: {old_child}");
+            }
+            let sql = format!(r#"ALTER TABLE "{}" RENAME TO "{}""#, old_child, new_child);
+            tx.execute_batch(&sql)
+                .with_context(|| format!("重命名子表 {old_child} → {new_child} 失败"))?;
+            ddl_log.push(sql);
+        }
+
+        for index in &old_indexes {
+            let sql = format!(r#"DROP INDEX IF EXISTS "{}""#, index.replace('"', "\"\""));
+            tx.execute_batch(&sql)?;
+        }
+        for sql in catalog_index_statements(new_table) {
+            tx.execute_batch(&sql)?;
+            ddl_log.push(sql);
+        }
+        write_tables_meta(&tx, new_catalog)?;
+        tx.commit()?;
+        Ok(ddl_log)
+    }
+
+    /// 删除未被引用的配置表及其 repeated 子表，并刷新 `_luban_meta.tables`。
+    pub fn drop_table(
+        &mut self,
+        old_catalog: &SchemaCatalog,
+        new_catalog: &SchemaCatalog,
+        table_name: &str,
+    ) -> Result<Vec<String>> {
+        let table = old_catalog
+            .find_table(table_name)
+            .ok_or_else(|| anyhow!("未找到配置表: {table_name}"))?;
+        let tx = self.conn.transaction()?;
+        let mut ddl_log = Vec::new();
+        for (field, _) in list_fields(table) {
+            let child = child_table_name(table_name, &field.name);
+            if table_exists(&tx, &child)? {
+                let sql = format!(r#"DROP TABLE "{}""#, child);
+                tx.execute_batch(&sql)?;
+                ddl_log.push(sql);
+            }
+        }
+        if table_exists(&tx, table_name)? {
+            let sql = format!(r#"DROP TABLE "{}""#, table_name);
+            tx.execute_batch(&sql)?;
+            ddl_log.push(sql);
+        }
+        write_tables_meta(&tx, new_catalog)?;
+        tx.commit()?;
+        Ok(ddl_log)
+    }
+
     /// 批量导入多张表的 JSON 种子数据（按拓扑顺序，单事务原子提交）
     pub fn import_seed(
         &mut self,
@@ -951,6 +1051,68 @@ impl ConfigDb {
         validate_all_conn(&self.conn, catalog, &mut report)?;
         Ok(report)
     }
+}
+
+fn explicit_index_names(tx: &Transaction<'_>, table_name: &str) -> Result<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL",
+    )?;
+    let names = stmt
+        .query_map([table_name], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names)
+}
+
+/// `init_schema` 为一张表（含 repeated 子表）创建的全部显式索引。
+/// 重命名后先移除旧名字的索引，再用此函数按新表名重建。
+fn catalog_index_statements(table: &TableSchema) -> Vec<String> {
+    let mut statements = Vec::new();
+    for col in flatten_fields(&table.fields, "", &[]) {
+        if col.index && !col.primary_key {
+            statements.push(format!(
+                r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
+                table.name, col.col_name, table.name, col.col_name
+            ));
+        }
+    }
+    for (field, item_kind) in list_fields(table) {
+        let child = child_table_name(&table.name, &field.name);
+        statements.push(format!(
+            r#"CREATE INDEX IF NOT EXISTS "idx_{}_parent" ON "{}"("_parent_id")"#,
+            child, child
+        ));
+        match item_kind {
+            ListItemKind::Ref(_) => statements.push(format!(
+                r#"CREATE INDEX IF NOT EXISTS "idx_{}_value" ON "{}"("value")"#,
+                child, child
+            )),
+            ListItemKind::Object(obj) => {
+                for sub in flatten_fields(&obj.fields, "", &[]) {
+                    if sub.index {
+                        statements.push(format!(
+                            r#"CREATE INDEX IF NOT EXISTS "idx_{}_{}" ON "{}"("{}")"#,
+                            child, sub.col_name, child, sub.col_name
+                        ));
+                    }
+                }
+            }
+            ListItemKind::Scalar(_) | ListItemKind::Enum(_) => {}
+        }
+    }
+    statements
+}
+
+fn write_tables_meta(tx: &Transaction<'_>, catalog: &SchemaCatalog) -> Result<()> {
+    let names: Vec<&str> = catalog
+        .tables
+        .iter()
+        .map(|table| table.name.as_str())
+        .collect();
+    tx.execute(
+        "INSERT INTO _luban_meta(key, value) VALUES ('tables', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [serde_json::to_string(&names)?],
+    )?;
+    Ok(())
 }
 
 fn table_exists(conn: &Connection, table_name: &str) -> Result<bool> {

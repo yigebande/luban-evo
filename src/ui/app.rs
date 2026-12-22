@@ -1,9 +1,10 @@
 //! GPUI 可视化配置表编辑器的根应用：状态、数据重载、写入与回滚、主界面布局。
-//! 视觉参考 DBX：高信息密度、暗色优先、克制的蓝色强调、紧凑树 + 数据网格 + 属性抽屉。
+//! 默认白色工作台：高信息密度、克制的蓝色强调、紧凑树 + 数据网格 + 属性抽屉；可手动切换深色。
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
+use anyhow::Context as _;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -18,10 +19,11 @@ use crate::schema::{
 use crate::storage::{BacklinkHit, ConfigDb, GlobalSearchHit, LeafKind, SortDir};
 
 use super::EditorConfig;
-use super::components::Button;
+use super::components::{Button, CODE_FONT, UI_FONT};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::overlays::{EnumPicker, ExportMenu, Overlay, RefPicker};
+use super::table_actions::{TableContextMenu, TableDragPayload, TableDragPreview, TableDropHover};
 use super::table_view::{
     GridColumn, GridKind, SortSpec, UndoEntry, build_grid_columns, get_json_path, json_val_plain,
     row_pk_display, set_json_path,
@@ -93,33 +95,34 @@ pub fn palette(dark: bool) -> Palette {
             export_both: c(0x9eacc0),
         }
     } else {
+        // 白色 —— 默认外观：纯白画布、近白侧栏与极浅的中性分层，蓝色只用于选中/强调。
         Palette {
             dark: false,
-            bg: c(0xf5f7fa),
-            sidebar: c(0xf0f3f7),
+            bg: c(0xffffff),
+            sidebar: c(0xfafafa),
             panel: c(0xffffff),
             topbar: c(0xffffff),
-            header: c(0xf3f6fa),
-            row_alt: c(0xfafbfd),
-            hover: c(0xedf3fb),
-            selected: c(0xdcebff),
-            border: c(0xdde4ec),
-            border_strong: c(0xbdc9d8),
-            text: c(0x182334),
-            text2: c(0x52637a),
-            muted: c(0x7e8fa5),
+            header: c(0xf7f7f8),
+            row_alt: c(0xfcfcfd),
+            hover: c(0xf4f4f5),
+            selected: c(0xebf3ff),
+            border: c(0xe8e8eb),
+            border_strong: c(0xd4d4d8),
+            text: c(0x18181b),
+            text2: c(0x52525b),
+            muted: c(0x8a8a93),
             accent: c(0x2563eb),
-            accent_soft: c(0xe4eeff),
+            accent_soft: c(0xeff5ff),
             accent_text: c(0x1d4ed8),
-            success: c(0x138a5b),
-            success_soft: c(0xe0f4eb),
-            warn: c(0xaa6510),
-            warn_soft: c(0xfff0d5),
-            danger: c(0xcf3d3d),
-            danger_soft: c(0xfde8e8),
-            export_c: c(0x1e6fb8),
-            export_s: c(0xa2600c),
-            export_both: c(0x566579),
+            success: c(0x15804b),
+            success_soft: c(0xe9f7ef),
+            warn: c(0xa66212),
+            warn_soft: c(0xfff5df),
+            danger: c(0xc93c3c),
+            danger_soft: c(0xfdeeee),
+            export_c: c(0x1f65ae),
+            export_s: c(0xa66212),
+            export_both: c(0x52525b),
         }
     }
 }
@@ -129,7 +132,7 @@ pub fn export_colors(p: &Palette, target: ExportTarget) -> (Hsla, Hsla) {
         ExportTarget::Client => (p.accent_soft, p.export_c),
         ExportTarget::Server => (p.warn_soft, p.export_s),
         ExportTarget::Both => (
-            if p.dark { c(0x202938) } else { c(0xe9eef6) },
+            if p.dark { c(0x202938) } else { c(0xf1f2f4) },
             p.export_both,
         ),
     }
@@ -145,6 +148,15 @@ pub enum MainView {
 pub enum StudioSelection {
     Object(String),
     Enum(String),
+}
+
+/// Schema 变更需要配套执行的 SQLite 迁移。所有分支都会先通过 proto 暂存校验，
+/// 迁移失败时由 `persist_workspace_with_migration` 恢复 proto 与数据库文件。
+pub(crate) enum WorkspaceDbMigration {
+    None,
+    Sync,
+    RenameTable { old_name: String, new_name: String },
+    DropTable { table_name: String },
 }
 
 pub struct SearchState {
@@ -202,6 +214,8 @@ pub struct LubanEvoApp {
     pub(crate) studio_selected: Option<StudioSelection>,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) dialog: Option<Dialog>,
+    pub(crate) context_menu: Option<TableContextMenu>,
+    pub(crate) drag_hover: Option<TableDropHover>,
     pub(crate) export_scope: ExportScope,
     pub(crate) undo: super::table_view::UndoStack,
     pub(crate) toast: Option<Toast>,
@@ -230,15 +244,20 @@ impl LubanEvoApp {
             .as_ref()
             .filter(|n| catalog.find_table(n).is_some())
             .cloned()
-            .or_else(|| catalog.tables.first().map(|t| t.name.clone()));
+            .or_else(|| {
+                catalog
+                    .tables_in_display_order()
+                    .first()
+                    .map(|t| t.name.clone())
+            });
 
         let mut app = Self {
             config,
             catalog,
             workspace,
             db,
-            dark: true,
-            palette: palette(true),
+            dark: false,
+            palette: palette(false),
             view: MainView::Table,
             active_table,
             sidebar: SidebarState {
@@ -270,6 +289,8 @@ impl LubanEvoApp {
             studio_selected: None,
             overlay: None,
             dialog: None,
+            context_menu: None,
+            drag_hover: None,
             export_scope: ExportScope::All,
             undo: super::table_view::UndoStack::default(),
             toast: None,
@@ -1021,13 +1042,27 @@ impl LubanEvoApp {
         candidate: ProtoWorkspace,
         migrate_db: bool,
     ) -> anyhow::Result<()> {
+        let migration = if migrate_db {
+            WorkspaceDbMigration::Sync
+        } else {
+            WorkspaceDbMigration::None
+        };
+        self.persist_workspace_with_migration(candidate, migration)
+    }
+
+    pub(crate) fn persist_workspace_with_migration(
+        &mut self,
+        candidate: ProtoWorkspace,
+        migration: WorkspaceDbMigration,
+    ) -> anyhow::Result<()> {
         let old_workspace = self.workspace.clone();
         let old_catalog = self.catalog.clone();
         let game_path = self.config.proto_dir.join("game_config.proto");
         let tables_path = self.config.proto_dir.join(&self.config.tables_proto);
         let old_game = std::fs::read(&game_path).ok();
         let old_tables = std::fs::read(&tables_path).ok();
-        let old_db_bytes = if migrate_db {
+        let touches_db = !matches!(migration, WorkspaceDbMigration::None);
+        let old_db_bytes = if touches_db {
             std::fs::read(&self.config.db_path).ok()
         } else {
             None
@@ -1036,9 +1071,24 @@ impl LubanEvoApp {
         let attempt: anyhow::Result<SchemaCatalog> = (|| {
             let new_catalog =
                 candidate.validate_and_save(&self.config.proto_dir, &self.config.tables_proto)?;
-            if migrate_db {
-                self.db.sync_schema(&new_catalog)?;
-                self.db.validate_all(&new_catalog)?;
+            match &migration {
+                WorkspaceDbMigration::None => {}
+                WorkspaceDbMigration::Sync => {
+                    self.db.sync_schema(&new_catalog)?;
+                    self.db.validate_all(&new_catalog)?;
+                }
+                WorkspaceDbMigration::RenameTable { old_name, new_name } => {
+                    self.db
+                        .rename_table(&new_catalog, old_name, new_name)
+                        .with_context(|| format!("重命名数据库表 {old_name} → {new_name} 失败"))?;
+                    self.db.validate_all(&new_catalog)?;
+                }
+                WorkspaceDbMigration::DropTable { table_name } => {
+                    self.db
+                        .drop_table(&old_catalog, &new_catalog, table_name)
+                        .with_context(|| format!("删除数据库表 {table_name} 失败"))?;
+                    self.db.validate_all(&new_catalog)?;
+                }
             }
             Ok(new_catalog)
         })();
@@ -1084,7 +1134,11 @@ impl LubanEvoApp {
             .as_ref()
             .is_some_and(|n| self.catalog.find_table(n).is_none());
         if active_missing || self.active_table.is_none() {
-            self.active_table = self.catalog.tables.first().map(|t| t.name.clone());
+            self.active_table = self
+                .catalog
+                .tables_in_display_order()
+                .first()
+                .map(|t| t.name.clone());
             self.selected_pk = None;
             self.inspector_open = false;
         }
@@ -1323,7 +1377,10 @@ impl LubanEvoApp {
             return;
         }
         if key == "escape" {
-            if self.overlay.is_some() {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                cx.notify();
+            } else if self.overlay.is_some() {
                 if matches!(self.overlay.as_ref(), Some(Overlay::ListItem(_))) {
                     self.cancel_list_item_edit(cx);
                 } else {
@@ -1425,6 +1482,7 @@ impl Render for LubanEvoApp {
         };
         let overlays = self.render_overlays(window, cx);
         let dialog = self.render_dialog(window, cx);
+        let context_menu = self.render_table_context_menu(window, cx);
 
         div()
             .relative()
@@ -1433,7 +1491,7 @@ impl Render for LubanEvoApp {
             .flex_col()
             .bg(p.bg)
             .text_color(p.text)
-            .font_family("Microsoft YaHei UI")
+            .font_family(UI_FONT)
             .text_size(px(13.))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.handle_key_down(event, window, cx);
@@ -1453,6 +1511,7 @@ impl Render for LubanEvoApp {
             .child(status)
             .children(overlays)
             .when_some(dialog, |el, dialog| el.child(dialog))
+            .when_some(context_menu, |el, menu| el.child(menu))
     }
 }
 
@@ -1478,7 +1537,7 @@ impl LubanEvoApp {
             Button::new("top-search")
                 .outline()
                 .small()
-                .label("⌕ 搜索主键 / 名称   Ctrl K")
+                .label("⌕ 搜索  Ctrl K")
                 .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
         );
         right = right.child(div().w(px(1.)).h(px(18.)).bg(p.border));
@@ -1609,11 +1668,6 @@ impl LubanEvoApp {
                     .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(dot))
                     .child(div().text_color(color).child(text)),
             )
-            .child(
-                div()
-                    .text_color(p.muted)
-                    .child("双击基本类型 / 枚举格编辑 · 单击行查看详情 · 表头导出端可点击修改"),
-            )
             .into_any_element()
     }
 
@@ -1628,7 +1682,7 @@ impl LubanEvoApp {
         let catalog = self.catalog.clone();
 
         let mut tree = FolderNode::default();
-        for tbl in &catalog.tables {
+        for tbl in catalog.tables_in_display_order() {
             if !filter.is_empty() {
                 let hit = tbl.name.to_lowercase().contains(&filter)
                     || tbl.desc.to_lowercase().contains(&filter)
@@ -1666,6 +1720,8 @@ impl LubanEvoApp {
         let obj_count = catalog.value_objects.len();
         let enum_count = catalog.enums.len();
         let studio_active = view == MainView::Studio;
+        let root_drop_active =
+            cx.has_active_drag() && self.drag_hover == Some(TableDropHover::RootFolder);
 
         div()
             .flex()
@@ -1768,10 +1824,29 @@ impl LubanEvoApp {
                     )
                     .child(
                         div()
+                            .id("sidebar-root-drop")
                             .flex()
                             .items_center()
                             .justify_between()
                             .pt_1()
+                            .px_1()
+                            .rounded(px(4.))
+                            .when(root_drop_active, |el| el.bg(p.accent_soft))
+                            .on_drag_move(cx.listener(
+                                |this, event: &DragMoveEvent<TableDragPayload>, _, cx| {
+                                    if !event.bounds.contains(&event.event.position) {
+                                        return;
+                                    }
+                                    let next = Some(TableDropHover::RootFolder);
+                                    if this.drag_hover != next {
+                                        this.drag_hover = next;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_drop(cx.listener(|this, drag: &TableDragPayload, _, cx| {
+                                this.finish_table_drag(&drag.table_name, cx);
+                            }))
                             .child(
                                 div()
                                     .text_size(px(10.5))
@@ -1876,6 +1951,8 @@ impl LubanEvoApp {
         highlight: Option<&(String, u8)>,
     ) -> AnyElement {
         let p = self.palette;
+        let dragging = cx.has_active_drag();
+        let drop_hover = self.drag_hover.clone();
         let mut col = div().flex().flex_col().gap_0().w_full();
         for (folder_name, child) in &node.children {
             let full_path = if prefix.is_empty() {
@@ -1886,6 +1963,9 @@ impl LubanEvoApp {
             let is_expanded = force_expand || expanded.contains(&full_path);
             let count = child.total_tables();
             let path_for_click = full_path.clone();
+            let folder_drop_path = full_path.clone();
+            let folder_drop_hover =
+                dragging && drop_hover == Some(TableDropHover::InFolder(full_path.clone()));
             let arrow = if is_expanded { "▾" } else { "▸" };
             col = col.child(
                 div()
@@ -1898,6 +1978,8 @@ impl LubanEvoApp {
                     .pl(px(10. + depth as f32 * 14.))
                     .pr_2()
                     .cursor_pointer()
+                    .rounded(px(4.))
+                    .when(folder_drop_hover, |el| el.bg(p.accent_soft))
                     .hover(|s| s.bg(p.hover))
                     .child(div().text_color(p.muted).text_size(px(10.)).child(arrow))
                     .child(
@@ -1914,6 +1996,21 @@ impl LubanEvoApp {
                             .text_size(px(10.))
                             .child(count.to_string()),
                     )
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<TableDragPayload>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let next = Some(TableDropHover::InFolder(folder_drop_path.clone()));
+                            if this.drag_hover != next {
+                                this.drag_hover = next;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(|this, drag: &TableDragPayload, _, cx| {
+                        this.finish_table_drag(&drag.table_name, cx);
+                    }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.sidebar.expanded.contains(&path_for_click) {
                             this.sidebar.expanded.remove(&path_for_click);
@@ -1942,15 +2039,31 @@ impl LubanEvoApp {
             let is_active = !studio_active && active_table == Some(table_name.as_str());
             let is_pulsing = highlight.is_some_and(|(n, _)| n == table_name);
             let count = row_counts.get(table_name).copied().unwrap_or(0);
+            let is_drop_before = dragging
+                && matches!(
+                    drop_hover.as_ref(),
+                    Some(TableDropHover::OnTable { table_name: target, before: true })
+                        if target == table_name
+                );
+            let is_drop_after = dragging
+                && matches!(
+                    drop_hover.as_ref(),
+                    Some(TableDropHover::OnTable { table_name: target, before: false })
+                        if target == table_name
+                );
+            let is_drop_target = is_drop_before || is_drop_after;
             let desc = self
                 .catalog
                 .find_table(table_name)
                 .map(|t| t.desc.clone())
                 .unwrap_or_default();
             let name_for_click = table_name.clone();
+            let name_for_context = table_name.clone();
+            let name_for_hover = table_name.clone();
             col = col.child(
                 div()
                     .id(SharedString::from(format!("table-{table_name}")))
+                    .relative()
                     .flex()
                     .flex_row()
                     .items_center()
@@ -1964,7 +2077,56 @@ impl LubanEvoApp {
                     .when(is_pulsing, |el| {
                         el.bg(p.accent_soft).border_l_1().border_color(p.accent)
                     })
+                    .when(is_drop_target, |el| el.bg(p.accent_soft))
                     .hover(|s| s.bg(if is_active { p.selected } else { p.hover }))
+                    .on_drag(
+                        TableDragPayload {
+                            table_name: table_name.clone(),
+                        },
+                        |drag: &TableDragPayload, offset, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| TableDragPreview {
+                                label: drag.table_name.clone(),
+                                offset,
+                            })
+                        },
+                    )
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<TableDragPayload>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let dragged = event.drag(cx).table_name.clone();
+                            let next = if dragged == name_for_hover {
+                                None
+                            } else {
+                                let pointer_y = f32::from(event.event.position.y);
+                                let center_y = f32::from(event.bounds.origin.y)
+                                    + f32::from(event.bounds.size.height) * 0.5;
+                                Some(TableDropHover::OnTable {
+                                    table_name: name_for_hover.clone(),
+                                    before: pointer_y < center_y,
+                                })
+                            };
+                            if this.drag_hover != next {
+                                this.drag_hover = next;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(|this, drag: &TableDragPayload, _, cx| {
+                        this.finish_table_drag(&drag.table_name, cx);
+                    }))
+                    .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.is_right_click() {
+                            this.open_table_context_menu(
+                                &name_for_context,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_table(&name_for_click, window, cx);
                     }))
@@ -1982,6 +2144,7 @@ impl LubanEvoApp {
                             .text_ellipsis()
                             .whitespace_nowrap()
                             .text_size(px(12.))
+                            .font_family(CODE_FONT)
                             .text_color(if is_active { p.accent_text } else { p.text })
                             .font_weight(if is_active {
                                 FontWeight::SEMIBOLD
@@ -1994,9 +2157,33 @@ impl LubanEvoApp {
                         div()
                             .text_color(p.muted)
                             .text_size(px(10.))
-                            .font_family("Consolas")
+                            .font_family(CODE_FONT)
                             .child(count.to_string()),
-                    ),
+                    )
+                    .when(is_drop_before, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left(px(14.))
+                                .right(px(4.))
+                                .h(px(2.))
+                                .rounded(px(1.))
+                                .bg(p.accent),
+                        )
+                    })
+                    .when(is_drop_after, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left(px(14.))
+                                .right(px(4.))
+                                .h(px(2.))
+                                .rounded(px(1.))
+                                .bg(p.accent),
+                        )
+                    }),
             );
             let _ = &desc;
         }

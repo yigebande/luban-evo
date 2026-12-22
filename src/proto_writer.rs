@@ -63,6 +63,8 @@ pub struct EditableTable {
     pub name: String,
     pub desc: String,
     pub folder: String,
+    /// 侧边栏显示顺序；None 表示沿用声明顺序。
+    pub order: Option<i32>,
     pub list_field_name: String,
     pub row_message_name: String,
 }
@@ -181,6 +183,7 @@ impl ProtoWorkspace {
                     name: t.name.clone(),
                     desc: t.desc.clone(),
                     folder: t.folder.clone(),
+                    order: t.display_order,
                     list_field_name: t.list_field_name.clone(),
                     row_message_name: t.row_message_name.clone(),
                 },
@@ -299,15 +302,181 @@ impl ProtoWorkspace {
             .iter_mut()
             .find(|t| t.name == table_name)
             .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
-        tbl.folder = folder
-            .replace('\\', "/")
-            .split('/')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("/");
+        tbl.folder = normalize_table_folder(&folder);
         tbl.desc = desc.trim().to_string();
         Ok(())
+    }
+
+    /// 侧边栏展示顺序（显式 order 优先，未设置的表排在最后，再按声明顺序）。
+    pub fn table_names_in_display_order(&self) -> Vec<String> {
+        let mut indexed: Vec<(usize, &EditableTable)> = self.tables.iter().enumerate().collect();
+        indexed.sort_by_key(|(idx, table)| (table.order.unwrap_or(i32::MAX), *idx));
+        indexed
+            .into_iter()
+            .map(|(_, table)| table.name.clone())
+            .collect()
+    }
+
+    /// 重命名配置表标识本身：同步更新所有外键与列表引用中的 `table`，不修改行结构名、
+    /// 表列表字段名或任何数据值。落盘与 SQLite 重命名由应用层在同一事务流程中完成。
+    pub fn rename_table(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+        if old_name == new_name {
+            return Ok(());
+        }
+        validate_proto_type_name(new_name, "配置表名称")?;
+        let table_idx = self
+            .tables
+            .iter()
+            .position(|table| table.name == old_name)
+            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {old_name}"))?;
+        if self
+            .tables
+            .iter()
+            .any(|candidate| candidate.name == new_name)
+        {
+            bail!("配置表 '{new_name}' 已存在");
+        }
+        if self.messages.iter().any(|message| message.name == new_name) {
+            bail!("消息 '{new_name}' 已存在，不能用作配置表名称");
+        }
+        if self.top_enums.iter().any(|en| en.name == new_name) {
+            bail!("枚举 '{new_name}' 已存在，不能用作配置表名称");
+        }
+
+        self.tables[table_idx].name = new_name.to_string();
+        for message in &mut self.messages {
+            for field in &mut message.fields {
+                match &mut field.field_type {
+                    EditableFieldType::Ref { target_table, .. }
+                    | EditableFieldType::ListRef { target_table, .. }
+                        if target_table == old_name =>
+                    {
+                        *target_table = new_name.to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 删除一张未被引用的配置表（同时移除其行消息定义）。是否被引用、至少保留一张表
+    /// 等安全约束都在修改内存模型前检查，失败时不会留下半成品。
+    pub fn delete_table(&mut self, table_name: &str) -> Result<()> {
+        let idx = self
+            .tables
+            .iter()
+            .position(|table| table.name == table_name)
+            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
+        if self.tables.len() <= 1 {
+            bail!("至少保留一张配置表");
+        }
+        let row_name = self.tables[idx].row_message_name.clone();
+        let mut referencing: Vec<String> = self
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .fields
+                    .iter()
+                    .any(|field| editable_field_targets(&field.field_type, table_name))
+            })
+            .map(|message| message.name.clone())
+            .collect();
+        referencing.sort();
+        referencing.dedup();
+        if !referencing.is_empty() {
+            bail!(
+                "配置表 '{table_name}' 仍被引用，无法删除（引用方：{}）",
+                referencing.join("、")
+            );
+        }
+        if self.messages.iter().any(|message| {
+            message.fields.iter().any(|field| match &field.field_type {
+                EditableFieldType::Object(name) | EditableFieldType::ListObject(name) => {
+                    name == table_name || name == &row_name
+                }
+                _ => false,
+            })
+        }) {
+            bail!("配置表 '{table_name}' 仍被对象字段引用，无法删除");
+        }
+
+        self.tables.remove(idx);
+        self.messages
+            .retain(|message| !(message.is_table_row && message.name == row_name));
+        Ok(())
+    }
+
+    /// 拖放移动：把 `table_name` 放入 `target_folder`；若给出 `before_table`，插到该表之前，
+    /// 否则追加到目标目录末尾。返回 false 表示展示顺序与目录均未发生变化。
+    pub fn move_table(
+        &mut self,
+        table_name: &str,
+        target_folder: &str,
+        before_table: Option<&str>,
+    ) -> Result<bool> {
+        let target_folder = normalize_table_folder(target_folder);
+        let source_folder = self
+            .tables
+            .iter()
+            .find(|table| table.name == table_name)
+            .map(|table| table.folder.clone())
+            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
+        if before_table == Some(table_name) {
+            return Ok(false);
+        }
+        let before_name = if let Some(name) = before_table {
+            let target = self
+                .tables
+                .iter()
+                .find(|table| table.name == name)
+                .ok_or_else(|| anyhow::anyhow!("未找到目标配置表: {name}"))?;
+            if target.folder != target_folder {
+                bail!("目标配置表不在指定目录中");
+            }
+            Some(name)
+        } else {
+            None
+        };
+
+        let original_order = self.table_names_in_display_order();
+        let mut order = original_order.clone();
+        order.retain(|name| name != table_name);
+        let insert_at = match before_name {
+            Some(name) => order
+                .iter()
+                .position(|candidate| candidate == name)
+                .ok_or_else(|| anyhow::anyhow!("未找到目标配置表: {name}"))?,
+            None => order
+                .iter()
+                .rposition(|candidate| {
+                    self.tables
+                        .iter()
+                        .find(|table| table.name == *candidate)
+                        .is_some_and(|table| table.folder == target_folder)
+                })
+                .map(|last| last + 1)
+                .unwrap_or(order.len()),
+        };
+        order.insert(insert_at, table_name.to_string());
+        if source_folder == target_folder && order == original_order {
+            return Ok(false);
+        }
+
+        if let Some(table) = self
+            .tables
+            .iter_mut()
+            .find(|table| table.name == table_name)
+        {
+            table.folder = target_folder;
+        }
+        for (rank, name) in order.iter().enumerate() {
+            if let Some(table) = self.tables.iter_mut().find(|table| table.name == *name) {
+                table.order = Some(rank as i32);
+            }
+        }
+        Ok(true)
     }
 
     pub fn add_field_to_table(&mut self, table_name: &str, mut field: EditableField) -> Result<()> {
@@ -474,6 +643,9 @@ impl ProtoWorkspace {
             }
             if !tbl.folder.is_empty() {
                 opts.push(format!("folder: \"{}\"", escape_proto_str(&tbl.folder)));
+            }
+            if let Some(order) = tbl.order {
+                opts.push(format!("order: {order}"));
             }
             if !opts.is_empty() {
                 s.push_str(&format!(
@@ -718,6 +890,23 @@ fn validate_fields_basic(owner: &str, fields: &[EditableField], allow_list: bool
         }
     }
     Ok(())
+}
+
+fn normalize_table_folder(raw: &str) -> String {
+    raw.replace('\\', "/")
+        .split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn editable_field_targets(field_type: &EditableFieldType, table_name: &str) -> bool {
+    match field_type {
+        EditableFieldType::Ref { target_table, .. }
+        | EditableFieldType::ListRef { target_table, .. } => target_table == table_name,
+        _ => false,
+    }
 }
 
 pub fn validate_proto_type_name(name: &str, label: &str) -> Result<()> {

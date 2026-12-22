@@ -12,6 +12,12 @@ use gpui_kit::*;
 
 use super::app::{LubanEvoApp, Palette};
 
+/// 界面正文与标题的中文无衬线字体。Codex / Antigravity 并未内嵌专用中文字体，
+/// 中文均回退到系统无衬线；这里选用微软雅黑之外更接近现代工具观感的 Noto Sans SC。
+pub const UI_FONT: &str = "Noto Sans SC";
+/// 英文代码、字段名、类型与数字统一使用 Consolas。
+pub const CODE_FONT: &str = "Consolas";
+
 thread_local! {
     /// The currently active palette for the lightweight `Button` wrapper (GPUI renders on this thread).
     static ACTIVE_PALETTE: RefCell<Option<Palette>> = const { RefCell::new(None) };
@@ -23,7 +29,7 @@ pub fn set_active_palette(p: Palette) {
 }
 
 pub fn active_palette() -> Palette {
-    ACTIVE_PALETTE.with(|slot| slot.borrow().unwrap_or_else(|| super::app::palette(true)))
+    ACTIVE_PALETTE.with(|slot| slot.borrow().unwrap_or_else(|| super::app::palette(false)))
 }
 
 /// 将 `gpui-component` 全局主题（Input / Scrollbar / Focus Ring 等）与本地 DBX 调色板同步，
@@ -60,8 +66,8 @@ pub fn sync_gpui_theme(dark: bool, p: &Palette, cx: &mut App) {
     let danger = p.danger;
 
     Theme::update(cx, |theme| {
-        theme.font_family = "Microsoft YaHei UI".into();
-        theme.mono_font_family = "Consolas".into();
+        theme.font_family = UI_FONT.into();
+        theme.mono_font_family = CODE_FONT.into();
         theme.radius = px(6.);
         theme.radius_lg = px(10.);
         theme.colors.background = bg;
@@ -467,7 +473,8 @@ pub fn overlay_header(
     subtitle: impl Into<SharedString>,
     p: Palette,
 ) -> AnyElement {
-    div()
+    let subtitle: SharedString = subtitle.into();
+    let mut header = div()
         .flex()
         .flex_col()
         .gap_1()
@@ -481,12 +488,14 @@ pub fn overlay_header(
                 .text_size(px(14.))
                 .text_color(p.text)
                 .child(title.into()),
-        )
-        .child(
+        );
+    if !subtitle.is_empty() {
+        header = header.child(
             div()
                 .text_color(p.muted)
                 .text_size(px(11.5))
-                .child(subtitle.into()),
-        )
-        .into_any_element()
+                .child(subtitle),
+        );
+    }
+    header.into_any_element()
 }

@@ -104,19 +104,20 @@ flowchart LR
 入口：`luban-evo ui [--table <TableName>]`；启动参数 `--proto-dir / --tables-proto / --db` 与 CLI 其他命令一致。
 详细操作见 [ui-guide.md](ui-guide.md)。
 
-视觉技术栈：**Rust GPUI**。依赖 `gpui-kit 1.0`（底层 `gpui 0.3.0` + `gpui-component`），采用保留模式视图（`Entity<V>` + `Render`）与 GPUI 输入实体（`InputState`）。视觉参考 [DBX](https://github.com/t8y2/dbx)：暗色优先、紧凑连接/库树侧栏、高密度 typed 单元格网格、右侧属性抽屉，克制的蓝色强调。
+视觉技术栈：**Rust GPUI**。依赖 `gpui-kit 1.0`（底层 `gpui 0.3.0` + `gpui-component`），采用保留模式视图（`Entity<V>` + `Render`）与 GPUI 输入实体（`InputState`）。默认是白色紧凑工作台：纯白画布 + 近白侧栏、高密度 typed 单元格网格、右侧属性抽屉，蓝色只做强调；中文正文 **Noto Sans SC**，英文代码 / 标识符 **Consolas**。可会话内切到暗色。
 
 ### 6.1 模块划分（`src/ui/`）
 
 | 模块 | 职责 |
 | :--- | :--- |
 | `mod.rs` | 模块入口、`EditorConfig`、`run_editor`：`gpui_kit::application().with_assets(...).run(...)`，`gpui_kit::init` + `components::sync_gpui_theme` + `gpui_kit::open_window` 创建窗口并注入常驻 `InputState` |
-| `components.rs` | 低栈帧基础组件：轻量 `Button` 构造器（drop-in 替代 `gpui_component::Button`，渲染 `Stateful<Div>` + 同一套 DBX 调色板）、`ui_btn` / `ui_chip` / `pill`、`modal_backdrop` / `modal_card` / `overlay_header`；`sync_gpui_theme` 将 gpui-component 的 Input / Focus Ring / Scrollbar 主题同步到本地 Palette |
+| `components.rs` | 低栈帧基础组件：轻量 `Button` 构造器（drop-in 替代 `gpui_component::Button`，渲染 `Stateful<Div>` + 本地白色 / 深色调色板）、`ui_btn` / `ui_chip` / `pill`、`modal_backdrop` / `modal_card` / `overlay_header`；字体常量 `UI_FONT` / `CODE_FONT`；`sync_gpui_theme` 将 gpui-component 的 Input / Focus Ring / Scrollbar 主题同步到本地 Palette |
 | `app.rs` | 根视图 `LubanEvoApp`（`Render`）：状态、重载/排序/筛选/全局搜索、原子保存 `persist_workspace`；行级 UndoStack（撤销/重做、Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y）；顶栏、左侧库树/连接卡、状态栏、GPUI 事件订阅、Ctrl+K/Esc 快捷键 |
 | `views.rs` | 主面板：DBX 风格数据表格（typed 表头、导出端按钮、行选中、内联 Input 编辑、横向/纵向滚动、空态）、`撤销/重做` 按钮、右侧属性抽屉（字段卡、枚举/引用/列表操作、反向引用、删除保护）、对象/枚举库 |
+| `table_actions.rs` | 配置表管理：侧栏右键菜单 `TableContextMenu`、拖放载荷 `TableDragPayload` / 预览 `TableDragPreview` / 落点 `TableDropHover`、拖放完成后的顺序与目录持久化入口 |
 | `overlays.rs` | GPUI 浮层：`Ctrl+K` 全局搜索（结果仅 #ID 与 name）、枚举选择器、按条件过滤的引用候选、导出端菜单、标量值编辑、列表编辑（列表增删 / 编辑项的入口 + 按类型添加；对象项摘要会解析引用名称）；`Overlay::ListItem` 承载列表项编辑 |
 | `item_editor.rs` | 列表项编辑器 `ListItemEditorState`：把某一项（`list<object>` 的字段树或标量/枚举/引用根值）拆成 `ItemLeafEditor` 叶子（Scalar / Bool / Enum / Ref，支持嵌套对象展平）；引用候选用 `query_ref_candidates` 预取并按条件过滤；保存 / 取消返回父 `ListEditorState` 草稿，不改动其它未保存项 |
-| `dialog.rs` | GPUI 弹窗与表单：`FieldForm`（独立 `Entity` 视图：类型/枚举/对象/引用 chips、导出端、条件列表；`allow_pk` / `allow_list` 控制主键与列表可选范围）、`ClauseEditor` 条件构造器，新建表（可在弹窗里直接配置初始字段与主键）、表设置、新增非自增主键行、添加字段、添加对象字段、枚举编辑、新建值对象 |
+| `dialog.rs` | GPUI 弹窗与表单：`FieldForm`（独立 `Entity` 视图：类型/枚举/对象/引用 chips、导出端、条件列表；`allow_pk` / `allow_list` 控制主键与列表可选范围）、`ClauseEditor` 条件构造器，新建表（可在弹窗里直接配置初始字段与主键）、表设置、表重命名、表删除确认、新增非自增主键行、添加字段、添加对象字段、枚举编辑、新建值对象 |
 | `field_form.rs` | 与 UI 框架无关的字段草稿模型 `FieldDraft`/`FieldTypeChoice`：`normalize` / `normalize_excluding`（引用自动避开源表）、`to_editable_for_scope(allow_pk, allow_list, catalog)` 中文校验、类型描述与默认标量 |
 | `filter_builder.rs` | 与 UI 框架无关的引用条件草稿模型 `FilterDraft`/`FilterClauseDraft` 与表达式生成 |
 | `table_view.rs` | 与 UI 框架无关的网格视图模型：对象展平列、列定义/可排序判断、单元格显示（#id 名称 / 列表摘要 + 引用名称解析）、JSON 路径、标量解析、`UndoStack`/`UndoEntry` 数据模型、单元测试 |
@@ -127,7 +128,7 @@ flowchart LR
 flowchart LR
     UI["GPUI 视图<br/>views / overlays / dialog / FieldForm"] --> WS["ProtoWorkspace 草稿"]
     WS --> STG["validate_and_save<br/>暂存目录编译校验"]
-    STG --> SYNC["SQLite sync_schema<br/>无损加表/加列"]
+    STG --> SYNC["SQLite 迁移<br/>sync_schema / rename_table / drop_table"]
     SYNC --> VAL["validate_all<br/>外键/条件/枚举/空引用"]
     VAL --> OK["提交：catalog/workspace 更新<br/>目录/行数/详情状态刷新"]
     STG -. 任一步失败 .-> RB["回滚 .proto 与 SQLite 备份<br/>保留弹窗错误提示"]
@@ -139,8 +140,9 @@ flowchart LR
 - **导出端（`FieldMeta.export`）**：取值 `c` / `s` / `c,s`，缺省 `c,s`；表头第二行下拉直接写回 proto；`export --scope` / `codegen --scope` 按端裁剪字段（主键永远保留）。
 - **表头索引可搜索**：全局搜索对整数主键走等值 + 文本前缀匹配，对 `name` 走 `LIKE` 索引友好匹配；命中按「主键精确 > 主键模糊/名称」排序；结果只显示主键 ID 与 name（表名只出现在悬停提示）。
 - **排序**：仅基本类型（非 bytes）与枚举列可排；枚举按整数编号排序以保持 `Unknown < White < ...` 的语义顺序；引用/列表列不参与排序。
-- **增量 Schema 编辑**：UI 只做新增（新表、新字段、值对象追加字段、枚举项增改）；不删除/改名已有字段或对象，避免 SQLite 旧列与现有数据被破坏。若新增列导致已有数据校验失败（比如新引用列默认 0 无合法候选），整次保存回滚。
-- **原子性**：`persist_workspace(candidate, migrate_db)` 先暂存校验，成功才写真实 proto；数据库迁移或全库校验失败时恢复 `.proto` 文本与 SQLite 文件，再恢复 workspace/catalog 并重载界面，所有弹窗保留并显示错误。
+- **结构编辑边界**：配置表本身支持重命名、删除、拖放排序与改目录；字段、值对象、枚举类型仍只做新增（值对象追加字段、枚举项增改），避免误删旧列 / 破坏现有数据。表重命名会同步更新引用目标、SQLite 主表 / repeated 子表 / 外键 / 索引与元数据；仍被其他表或值对象引用、或为最后一张表时禁止删除。若新增列导致已有数据校验失败（比如新引用列默认 0 无合法候选），整次保存回滚。
+- **表展示顺序**：`luban_evo.proto` 的 `TableMeta` 增加 `optional int32 order = 3`。侧栏展示按 `(order.unwrap_or(MAX), 声明序号)` 排序，和 SQLite 建表所需的拓扑排序 `catalog.tables` 相互独立；拖放后 `ProtoWorkspace::move_table` 将归一化的 0..N-1 写回 `tables.proto`，未设置 order 的旧表按声明顺序。
+- **原子性**：`persist_workspace_with_migration` 先暂存校验，成功才写真实 proto；然后按 `WorkspaceDbMigration` 分支执行 `Sync` / `RenameTable` / `DropTable` 或 `None`。数据库迁移或全库校验失败时恢复 `.proto` 文本与 SQLite 文件，再恢复 workspace/catalog 并重载界面，所有弹窗保留并显示错误。SQLite 重命名主表 + 子表、删除旧显式索引并按 Schema 重建、刷新 `_luban_meta.tables` 都在一个事务里完成。
 - **对象与枚举先定义后使用**：新建表时的枚举/对象字段只能从库里已定义的类型选择；基本类型无需先定义，可直接在表头字段中选择。新增字段到已有值对象会通过 `sync_schema` 无损扩展所有使用该对象的表。
 - **行级 Undo/Redo**：`UndoStack` 保存最多 64 条行快照（`Update` / `Insert` / `Delete`）；撤销/重做直接对 SQLite 执行反向或正向写入并走全库校验，失败时把条目放回原栈并提示。切换表、修改表头 / 枚举 / 对象后清空历史，避免旧行快照与新 Schema 不匹配。
 - **Windows debug 栈溢出防护**：`gpui_component::Button` 在大型 `match`/渲染函数中会累积很深的 debug 栈帧，1 MB 的 Windows 主线程栈在列表编辑器浮层会溢出。现在所有按钮改用 `components::Button` 轻量 `Stateful<Div>`（实测仅此改动即可在 1 MB 栈下打开列表编辑器），同时 `build.rs` 在 MSVC 下加 `/STACK:8388608` 作为额外保险。

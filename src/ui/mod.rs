@@ -1,7 +1,7 @@
 //! luban-evo 可视化多维配置表编辑器 —— Rust GPUI 实现（参考 DBX 的紧凑数据库客户端界面）。
 //!
 //! 入口：`luban-evo ui [--table <TableName>]`。
-//! 视觉与交互遵循 `.agents/skills/wugan-design/SKILL.md` 的五原则：克制的暗色数据工作台，
+//! 视觉与交互遵循 `.agents/skills/wugan-design/SKILL.md` 的五原则：克制的白色数据工作台，
 //! 左侧库树、中间高密度数据网格、右侧属性抽屉，表头内直接修改导出端。
 
 pub mod app;
@@ -11,6 +11,7 @@ pub mod field_form;
 pub mod filter_builder;
 pub mod item_editor;
 pub mod overlays;
+pub mod table_actions;
 pub mod table_view;
 pub mod views;
 
@@ -41,9 +42,9 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let initial_palette = app::palette(true);
+            let initial_palette = app::palette(false);
             components::set_active_palette(initial_palette);
-            components::sync_gpui_theme(true, &initial_palette, cx);
+            components::sync_gpui_theme(false, &initial_palette, cx);
 
             let Some((config, initial_table)) = payload.borrow_mut().take() else {
                 return;
@@ -59,13 +60,11 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
             };
             let task = gpui_kit::open_window(options, cx, move |window, cx| {
                 let sidebar_filter_input =
-                    cx.new(|cx| InputState::new(window, cx).placeholder("筛选表、说明或目录…"));
-                let quick_filter_input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("按主键 ID 或 name 筛选当前表…")
-                });
-                let search_input = cx.new(|cx| {
-                    InputState::new(window, cx).placeholder("输入主键 ID 或名称 (name) 全局搜索…")
-                });
+                    cx.new(|cx| InputState::new(window, cx).placeholder("筛选表 / 目录"));
+                let quick_filter_input =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("筛选主键 / name"));
+                let search_input =
+                    cx.new(|cx| InputState::new(window, cx).placeholder("搜索主键 ID / name"));
                 cx.new(|cx| {
                     match LubanEvoApp::new(
                         cx,

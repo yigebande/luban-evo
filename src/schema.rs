@@ -485,6 +485,10 @@ pub struct TableSchema {
     pub name: String,
     pub desc: String,
     pub folder: String,
+    /// 侧边栏中的显式显示顺序；None 时排在已指定顺序的表之后，再按声明顺序排列。
+    pub display_order: Option<i32>,
+    /// 在 `tables.proto` 中的声明序号，用于未设置 `order` 时的稳定排序。
+    pub declaration_order: usize,
     pub list_field_name: String,
     pub row_message_name: String,
     pub row_full_name: String,
@@ -594,13 +598,15 @@ impl SchemaCatalog {
                     row_desc.full_name()
                 );
             }
-            let (table_desc, table_folder) = extract_table_meta(&msg, table_ext.as_ref());
+            let (table_desc, table_folder, table_order) =
+                extract_table_meta(&msg, table_ext.as_ref());
             raw_tables.push((
                 msg,
                 list_field.name().to_string(),
                 row_desc,
                 table_desc,
                 table_folder,
+                table_order,
             ));
         }
 
@@ -610,7 +616,11 @@ impl SchemaCatalog {
 
         // 第二步：将每张表的行消息解析为表头对象树
         let mut tables = Vec::with_capacity(raw_tables.len());
-        for (table_msg, list_field_name, row_desc, table_desc, table_folder) in raw_tables {
+        for (
+            declaration_order,
+            (table_msg, list_field_name, row_desc, table_desc, table_folder, table_order),
+        ) in raw_tables.into_iter().enumerate()
+        {
             let mut visiting = HashSet::new();
             visiting.insert(row_desc.full_name().to_string());
             let mut parsed_fields = parse_message_fields(
@@ -705,6 +715,8 @@ impl SchemaCatalog {
                 name: table_msg.name().to_string(),
                 desc: table_desc,
                 folder: table_folder,
+                display_order: table_order,
+                declaration_order,
                 list_field_name,
                 row_message_name: row_desc.name().to_string(),
                 row_full_name: row_desc.full_name().to_string(),
@@ -774,6 +786,19 @@ impl SchemaCatalog {
 
     pub fn find_table(&self, name: &str) -> Option<&TableSchema> {
         self.tables.iter().find(|t| t.name == name)
+    }
+
+    /// 侧边栏展示顺序：显式 `order` 优先；未设置时排在最后，同组按声明顺序稳定排列。
+    /// 该顺序与 `tables` 的拓扑排序（供 SQLite 建表）彼此独立。
+    pub fn tables_in_display_order(&self) -> Vec<&TableSchema> {
+        let mut tables: Vec<&TableSchema> = self.tables.iter().collect();
+        tables.sort_by_key(|table| {
+            (
+                table.display_order.unwrap_or(i32::MAX),
+                table.declaration_order,
+            )
+        });
+        tables
     }
 
     pub fn find_value_object(&self, name: &str) -> Option<&ObjectSchema> {
@@ -976,21 +1001,30 @@ fn normalize_folder_path(raw: &str) -> String {
 fn extract_table_meta(
     msg: &MessageDescriptor,
     ext: Option<&ExtensionDescriptor>,
-) -> (String, String) {
+) -> (String, String, Option<i32>) {
     let Some(ext) = ext else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     };
     let opts = msg.options();
     if !opts.has_extension(ext) {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), None);
     }
     match opts.get_extension(ext).as_ref() {
         Value::Message(m) => {
             let desc = get_string_field(m, "desc").unwrap_or_default();
             let folder = normalize_folder_path(&get_string_field(m, "folder").unwrap_or_default());
-            (desc, folder)
+            let order = if !m.has_field_by_name("order") {
+                None
+            } else {
+                m.get_field_by_name("order")
+                    .and_then(|value| match value.as_ref() {
+                        Value::I32(order) => Some(*order),
+                        _ => None,
+                    })
+            };
+            (desc, folder, order)
         }
-        _ => (String::new(), String::new()),
+        _ => (String::new(), String::new(), None),
     }
 }
 

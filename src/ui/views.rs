@@ -12,7 +12,7 @@ use crate::schema::{
 use crate::storage::{LeafKind, SortDir};
 
 use super::app::{LubanEvoApp, MainView, StudioSelection, export_colors};
-use super::components::Button;
+use super::components::{Button, CODE_FONT, UI_FONT};
 use super::field_form::describe_schema_type;
 use super::overlays::{EnumPicker, Overlay};
 use super::table_view::{
@@ -67,11 +67,6 @@ impl LubanEvoApp {
                         .text_color(p.text2)
                         .text_size(px(18.))
                         .child("还没有配置表"),
-                )
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .child("点击左侧「新建表」开始设计第一张表"),
                 )
                 .into_any_element();
         };
@@ -142,11 +137,13 @@ impl LubanEvoApp {
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(19.))
+                            .font_family(CODE_FONT)
                             .child(table.name.clone()),
                     )
                     .child(
                         div()
                             .text_size(px(10.5))
+                            .font_family(CODE_FONT)
                             .text_color(p.text2)
                             .bg(p.header)
                             .border_1()
@@ -288,6 +285,7 @@ impl LubanEvoApp {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(12.5))
+                        .font_family(CODE_FONT)
                         .text_color(if active_sort.is_some() {
                             p.accent_text
                         } else {
@@ -325,6 +323,7 @@ impl LubanEvoApp {
                 .child(
                     div()
                         .text_size(px(10.))
+                        .font_family(CODE_FONT)
                         .text_color(efg)
                         .child(format!("{} ▾", col.export.as_str())),
                 );
@@ -352,7 +351,7 @@ impl LubanEvoApp {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(p.muted)
-                                    .font_family("Consolas")
+                                    .font_family(CODE_FONT)
                                     .overflow_hidden()
                                     .text_ellipsis()
                                     .whitespace_nowrap()
@@ -387,16 +386,10 @@ impl LubanEvoApp {
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(15.))
-                        .child(if is_filtered { "当前筛选没有匹配的行" } else { "这张表还没有配置行" }),
-                )
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .text_size(px(12.))
                         .child(if is_filtered {
-                            "清空或换个关键词，仍找不到时可查看全部行。"
+                            "当前筛选没有匹配的行"
                         } else {
-                            "点击「新增行」按当前表头生成一行默认值；之后双击基本类型 / 枚举格就地编辑。"
+                            "这张表还没有配置行"
                         }),
                 );
             if is_filtered {
@@ -464,7 +457,7 @@ impl LubanEvoApp {
                         .border_color(p.border)
                         .cursor_pointer()
                         .text_size(px(10.5))
-                        .font_family("Consolas")
+                        .font_family(CODE_FONT)
                         .text_color(if is_selected { p.accent_text } else { p.muted })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_row(pk_for_index.clone(), None, cx);
@@ -620,14 +613,14 @@ impl LubanEvoApp {
                                     .text_size(px(12.5))
                                     .text_color(if text.is_empty() { p.muted } else { text_color })
                                     .when(is_pk, |el| {
-                                        el.font_family("Consolas").font_weight(FontWeight::SEMIBOLD)
+                                        el.font_family(CODE_FONT).font_weight(FontWeight::SEMIBOLD)
                                     })
                                     .when(
                                         matches!(
                                             col.kind,
                                             GridKind::Leaf(LeafKind::Scalar(ScalarType::Bool))
                                         ),
-                                        |el| el.text_size(px(11.5)).font_family("Consolas"),
+                                        |el| el.text_size(px(11.5)).font_family(CODE_FONT),
                                     )
                                     .child(text),
                             ),
@@ -680,13 +673,10 @@ impl LubanEvoApp {
             .text_size(px(11.))
             .text_color(p.muted);
         footer = footer.child(if rows.len() == self.total_rows {
-            format!("{} 行 · 已持久化到 SQLite", self.total_rows)
+            format!("{} 行", self.total_rows)
         } else {
             format!("筛选显示 {} / {} 行", rows.len(), self.total_rows)
         });
-        footer = footer.child(
-            "单击选中行查看右侧详情 · 双击基本类型 / 枚举就地编辑 · 引用 / 列表双击打开选择器",
-        );
 
         let _ = window;
         div()
@@ -805,7 +795,7 @@ impl LubanEvoApp {
                     .child(
                         div()
                             .text_size(px(10.))
-                            .font_family("Consolas")
+                            .font_family(CODE_FONT)
                             .text_color(p.muted)
                             .child(describe_schema_type(&leaf.field.kind)),
                     )
@@ -862,9 +852,9 @@ impl LubanEvoApp {
                             .text_color(p.text)
                             .text_size(px(12.5))
                             .font_family(if matches!(st, ScalarType::String) {
-                                "Microsoft YaHei UI"
+                                UI_FONT
                             } else {
-                                "Consolas"
+                                CODE_FONT
                             })
                             .child(if text.is_empty() {
                                 "（空）".to_string()
@@ -1055,10 +1045,7 @@ impl LubanEvoApp {
                         )
                         .into_any_element()
                 }
-                FieldKind::Object(_) => div()
-                    .text_color(p.muted)
-                    .child("对象字段已展开为上方各项")
-                    .into_any_element(),
+                FieldKind::Object(_) => div().into_any_element(),
             };
             card = card.child(value_row);
             body = body.child(card);
@@ -1107,12 +1094,7 @@ impl LubanEvoApp {
                     ),
             );
         if backlinks.is_empty() {
-            back = back.child(
-                div()
-                    .text_color(p.muted)
-                    .text_size(px(11.))
-                    .child("暂无其他配置表引用此行，可安全删除。"),
-            );
+            // 计数徽标已经说明没有反向引用。
         } else {
             for hit in &backlinks {
                 let t = hit.source_table.clone();
@@ -1150,7 +1132,7 @@ impl LubanEvoApp {
                                 .ml_auto()
                                 .text_color(p.muted)
                                 .text_size(px(10.5))
-                                .font_family("Consolas")
+                                .font_family(CODE_FONT)
                                 .child(format!("via {}", hit.source_field)),
                         ),
                 );
@@ -1438,12 +1420,6 @@ impl LubanEvoApp {
                     )
                     .child(
                         div()
-                            .text_color(p.muted)
-                            .text_size(px(11.))
-                            .child("先定义可复用的表头，再在新建表 / 添加字段时选用。"),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .gap_2()
                             .child(
@@ -1515,9 +1491,6 @@ impl LubanEvoApp {
                                 ),
                             ),
                     );
-                    detail = detail.child(div().text_color(p.muted).text_size(px(12.)).child(
-                        "可复用的表头对象树：被配置表字段选用后，所有叶子字段会展开为表头列。",
-                    ));
                     for field in &obj.fields {
                         detail = detail.child(schema_field_tree(field, 0, &p));
                     }
@@ -1526,11 +1499,6 @@ impl LubanEvoApp {
                         &object_usage(&catalog, &obj.name),
                         &p,
                         cx,
-                    ));
-                    detail = detail.child(info_card(
-                        "对象与表头的关系",
-                        "• 在「添加字段」里选择「自定义对象」即可复用这里定义的对象；\n• 嵌套对象会以 `父字段.子字段` 展平为列；\n• 「列表 · 自定义对象」会以重复子表保存，不会挤在主表里。",
-                        &p,
                     ));
                 }
             }
@@ -1581,7 +1549,7 @@ impl LubanEvoApp {
                     );
                     detail =
                         detail.child(div().text_color(p.muted).text_size(px(12.)).child(format!(
-                            "Protobuf 类型路径：{} · {} 个枚举项",
+                            "{} · {} 项",
                             en.proto_type_name,
                             en.variants.len()
                         )));
@@ -1600,7 +1568,7 @@ impl LubanEvoApp {
                                 .border_color(p.border)
                                 .child(
                                     div()
-                                        .font_family("Consolas")
+                                        .font_family(CODE_FONT)
                                         .text_color(p.text)
                                         .child(vname.clone()),
                                 )
@@ -1610,7 +1578,7 @@ impl LubanEvoApp {
                                 .child(
                                     div()
                                         .ml_auto()
-                                        .font_family("Consolas")
+                                        .font_family(CODE_FONT)
                                         .text_color(p.text2)
                                         .child(num.to_string()),
                                 ),
@@ -1623,18 +1591,23 @@ impl LubanEvoApp {
                         &p,
                         cx,
                     ));
-                    detail = detail.child(info_card(
-                        "枚举值即约束",
-                        "• 枚举字段在表头显示枚举名，单元格用选择器切换；\n• 写入与导出前会校验每个值都在枚举定义中；\n• 删除仍被现有数据使用的枚举项会被保存校验拦截并回滚。",
-                        &p,
-                    ));
                 }
             }
             None => {
-                detail = detail
-                    .child(div().pt_16().flex().flex_col().items_center().gap_2()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(18.)).child("把复杂表头变成可复用的积木"))
-                        .child(div().text_color(p.text2).text_size(px(12.5)).child("先在这里定义值对象或枚举，再在「添加字段」时复用。只用基本类型时可直接在表头选择。")));
+                detail = detail.child(
+                    div()
+                        .pt_16()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(18.))
+                                .child("选择一个对象或枚举"),
+                        ),
+                );
             }
         }
 
@@ -1690,31 +1663,6 @@ fn tag(label: &str, bg: Hsla, fg: Hsla, _p: &super::app::Palette) -> AnyElement 
         .text_color(fg)
         .text_size(px(10.5))
         .child(label.to_string())
-        .into_any_element()
-}
-
-fn info_card(title: &str, body: &str, p: &super::app::Palette) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded(px(8.))
-        .bg(p.panel)
-        .border_1()
-        .border_color(p.border)
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(12.5))
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_color(p.text2)
-                .text_size(px(11.5))
-                .child(body.to_string()),
-        )
         .into_any_element()
 }
 
@@ -1829,7 +1777,8 @@ fn schema_field_tree(field: &FieldSchema, depth: usize, p: &super::app::Palette)
                 div()
                     .text_color(p.accent_text)
                     .text_size(px(11.))
-                    .child(format!("仅允许 {} 中满足 `{}` 的行。", r.target_table, raw)),
+                    .font_family(CODE_FONT)
+                    .child(format!("{} · {}", r.target_table, raw.trim())),
             );
         }
     }
@@ -1844,7 +1793,7 @@ fn schema_field_tree(field: &FieldSchema, depth: usize, p: &super::app::Palette)
     if let Some(en) = enum_for_info {
         col = col.child(
             div()
-                .font_family("Consolas")
+                .font_family(CODE_FONT)
                 .text_size(px(10.5))
                 .text_color(p.muted)
                 .child(
