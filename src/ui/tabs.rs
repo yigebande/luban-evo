@@ -21,6 +21,8 @@ pub(crate) struct TableTabState {
     pub focus_field: Option<String>,
     pub inspector_open: bool,
     pub undo: UndoStack,
+    /// 每标签独立的虚拟列表滚动句柄；切换回来时恢复上次位置。
+    pub scroll: UniformListScrollHandle,
 }
 
 impl TableTabState {
@@ -34,6 +36,7 @@ impl TableTabState {
             focus_field: None,
             inspector_open: false,
             undo: UndoStack::default(),
+            scroll: UniformListScrollHandle::new(),
         }
     }
 }
@@ -71,6 +74,7 @@ impl LubanEvoApp {
         state.focus_field = self.focus_field.clone();
         state.inspector_open = self.inspector_open;
         state.undo = self.undo.clone();
+        state.scroll = self.grid_scroll.clone();
     }
 
     fn clear_transient_ui(&mut self) {
@@ -100,6 +104,7 @@ impl LubanEvoApp {
         self.clear_transient_ui();
         match tab {
             WorkspaceTab::Table(state) => {
+                self.last_table = Some(state.table.clone());
                 self.active_table = Some(state.table);
                 self.view = state.view;
                 self.sort = state.sort;
@@ -108,12 +113,14 @@ impl LubanEvoApp {
                 self.focus_field = state.focus_field;
                 self.inspector_open = state.inspector_open;
                 self.undo = state.undo;
+                let has_saved_scroll = state.scroll.0.borrow().base_handle.offset().y < px(0.);
                 self.quick_filter_input.update(cx, |input, cx| {
                     input.set_value(self.quick_filter.clone(), window, cx)
                 });
-                self.grid_scroll = UniformListScrollHandle::new();
+                self.grid_scroll = state.scroll;
                 self.reload_table();
-                if let Some(pk) = self.selected_pk.clone()
+                if !has_saved_scroll
+                    && let Some(pk) = self.selected_pk.clone()
                     && let Some(table) = self.active_table_schema()
                     && let Some(row) = self.visible_row_index_for_pk(&table, &pk)
                 {
@@ -249,11 +256,16 @@ impl LubanEvoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(index) = self
-            .tabs
-            .iter()
-            .position(|tab| matches!(tab, WorkspaceTab::Table(_)))
-        {
+        let recent = self.last_table.as_deref().and_then(|name| {
+            self.tabs
+                .iter()
+                .position(|tab| tab.table_name() == Some(name))
+        });
+        if let Some(index) = recent.or_else(|| {
+            self.tabs
+                .iter()
+                .position(|tab| matches!(tab, WorkspaceTab::Table(_)))
+        }) {
             self.switch_to_tab(index, window, cx);
             return true;
         }
@@ -347,6 +359,9 @@ impl LubanEvoApp {
         if self.active_table.as_deref() == Some(old_name) {
             self.active_table = Some(new_name.to_string());
             active_changed = true;
+        }
+        if self.last_table.as_deref() == Some(old_name) {
+            self.last_table = Some(new_name.to_string());
         }
         if active_changed {
             self.undo.clear();

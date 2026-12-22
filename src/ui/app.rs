@@ -203,6 +203,8 @@ pub struct LubanEvoApp {
     pub(crate) palette: Palette,
     pub(crate) view: MainView,
     pub(crate) active_table: Option<String>,
+    /// 最近一次查看的表；从 Studio 返回时优先回到它。
+    pub(crate) last_table: Option<String>,
     pub(crate) tabs: Vec<WorkspaceTab>,
     pub(crate) active_tab: usize,
     pub(crate) sidebar_open: bool,
@@ -291,6 +293,7 @@ impl LubanEvoApp {
             dark: false,
             palette: palette(false),
             view,
+            last_table: active_table.clone(),
             active_table,
             tabs,
             active_tab: 0,
@@ -865,6 +868,7 @@ impl LubanEvoApp {
         self.sort = next;
         self.editing = None;
         self.reload_table();
+        self.scroll_to_selected_row();
         cx.notify();
     }
 
@@ -906,6 +910,7 @@ impl LubanEvoApp {
                 self.editing = None;
                 self.selected_pk = Some(pk.to_string());
                 self.reload_table();
+                self.scroll_to_selected_row();
                 self.set_toast(false, format!("已写入 {} 并通过全库校验。", path.join(".")));
                 cx.notify();
                 true

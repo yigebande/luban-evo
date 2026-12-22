@@ -131,7 +131,7 @@ impl AppCommand {
     pub(crate) fn is_checked(self, app: &LubanEvoApp) -> bool {
         match self {
             Self::ToggleSidebar => app.view != MainView::Studio && app.sidebar_open,
-            Self::ToggleInspector => app.inspector_open,
+            Self::ToggleInspector => app.view == MainView::Table && app.inspector_open,
             Self::OpenStudio => app.view == MainView::Studio,
             Self::SetThemeLight => !app.dark,
             Self::SetThemeDark => app.dark,
