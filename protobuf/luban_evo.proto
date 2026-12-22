@@ -46,10 +46,20 @@ message TableMeta {
     optional int32 order = 3;
 }
 
+// `tables.proto` 文件级目录元数据：保存目录树（包括还没有表的空目录）。
+message FolderMeta {
+    // 完整目录路径，例如 "核心"、"核心/道具"；父目录也会被显式记录。
+    repeated string paths = 1;
+}
+
 extend google.protobuf.FieldOptions {
     FieldMeta field = 50001;
 }
 
 extend google.protobuf.MessageOptions {
     TableMeta table = 50001;
+}
+
+extend google.protobuf.FileOptions {
+    FolderMeta folders = 50002;
 }

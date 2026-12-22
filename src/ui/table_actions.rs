@@ -75,6 +75,7 @@ impl LubanEvoApp {
         self.dialog = None;
         self.search.open = false;
         self.drag_hover = None;
+        self.folder_context_menu = None;
         let viewport = window.viewport_size();
         let x = f32::from(position.x).clamp(8.0, (f32::from(viewport.width) - 236.0).max(8.0));
         let y = f32::from(position.y).clamp(8.0, (f32::from(viewport.height) - 286.0).max(8.0));
@@ -160,16 +161,6 @@ impl LubanEvoApp {
             }),
         );
         let target = table_name.clone();
-        let meta_item = menu_item("ctx-table-meta", "表设置…", None, false, false, p).on_click(
-            cx.listener(move |this, _, window, cx| {
-                this.context_menu = None;
-                if this.active_table.as_deref() != Some(target.as_str()) {
-                    this.activate_table(&target, window, cx);
-                }
-                super::dialog::open_table_meta_dialog(this, window, cx);
-            }),
-        );
-        let target = table_name.clone();
         let copy_item = menu_item("ctx-table-copy", "复制表名", None, false, false, p).on_click(
             cx.listener(move |this, _, _, cx| {
                 this.context_menu = None;
@@ -212,8 +203,7 @@ impl LubanEvoApp {
             .child(menu_divider(p))
             .child(open_item)
             .child(structure_item)
-            .child(rename_item)
-            .child(meta_item);
+            .child(rename_item);
 
         if has_folder {
             let target = table_name.clone();
@@ -392,7 +382,7 @@ fn tables_referencing(catalog: &crate::schema::SchemaCatalog, target: &str) -> V
 }
 
 #[inline(never)]
-fn menu_item(
+pub(crate) fn menu_item(
     id: impl Into<ElementId>,
     label: &str,
     hint: Option<&str>,
@@ -431,7 +421,7 @@ fn menu_item(
     }
 }
 
-fn menu_divider(p: Palette) -> AnyElement {
+pub(crate) fn menu_divider(p: Palette) -> AnyElement {
     div()
         .h(px(1.))
         .mx_2()

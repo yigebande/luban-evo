@@ -20,7 +20,8 @@ use super::table_view::row_pk_json;
 
 pub enum Dialog {
     NewTable(NewTableState),
-    TableMeta(TableMetaState),
+    FolderName(FolderNameState),
+    DeleteFolder(DeleteFolderState),
     RenameTable(RenameTableState),
     DeleteTable(DeleteTableState),
     NewRow(NewRowState),
@@ -43,10 +44,18 @@ pub struct NewTableState {
     pub error: Option<String>,
 }
 
-pub struct TableMetaState {
-    pub table_name: String,
-    pub folder: Entity<InputState>,
-    pub desc: Entity<InputState>,
+pub struct FolderNameState {
+    /// 新建目录时的父目录（空串表示根目录）。
+    pub parent: String,
+    /// `Some` 表示重命名已有目录；`None` 表示新建目录。
+    pub old_path: Option<String>,
+    pub name: Entity<InputState>,
+    pub error: Option<String>,
+}
+
+pub struct DeleteFolderState {
+    pub path: String,
+    pub table_count: usize,
     pub error: Option<String>,
 }
 
@@ -1098,28 +1107,90 @@ fn default_pk_field() -> EditableField {
     }
 }
 
-pub(crate) fn open_table_meta_dialog(
+pub(crate) fn open_new_folder_dialog(
     app: &mut LubanEvoApp,
+    parent: Option<&str>,
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
-    let Some(t) = app.active_table_schema() else {
+    let parent = normalize_folder(parent.unwrap_or(""));
+    let name = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(if parent.is_empty() {
+            "目录名，如 核心 或 核心/道具"
+        } else {
+            "目录名，如 子目录 或 子目录/更深"
+        })
+    });
+    name.update(cx, |state, cx| state.focus(window, cx));
+    app.dialog = Some(Dialog::FolderName(FolderNameState {
+        parent,
+        old_path: None,
+        name,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_rename_folder_dialog(
+    app: &mut LubanEvoApp,
+    path: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(path) = app
+        .catalog
+        .folders
+        .iter()
+        .find(|folder| folder.as_str() == path)
+        .cloned()
+    else {
         return;
     };
-    let folder = cx.new(|cx| {
+    let leaf = path.rsplit('/').next().unwrap_or(&path).to_string();
+    let parent = path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default();
+    let name = cx.new(|cx| {
         InputState::new(window, cx)
-            .default_value(t.folder.clone())
-            .placeholder("目录（可选）")
+            .default_value(leaf)
+            .placeholder("目录名")
     });
-    let desc = cx.new(|cx| {
-        InputState::new(window, cx)
-            .default_value(t.desc.clone())
-            .placeholder("说明（可选）")
-    });
-    app.dialog = Some(Dialog::TableMeta(TableMetaState {
-        table_name: t.name,
-        folder,
-        desc,
+    name.update(cx, |state, cx| state.focus(window, cx));
+    app.dialog = Some(Dialog::FolderName(FolderNameState {
+        parent,
+        old_path: Some(path),
+        name,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_delete_folder_dialog(
+    app: &mut LubanEvoApp,
+    path: &str,
+    _window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(path) = app
+        .catalog
+        .folders
+        .iter()
+        .find(|folder| folder.as_str() == path)
+        .cloned()
+    else {
+        return;
+    };
+    let prefix = format!("{path}/");
+    let table_count = app
+        .catalog
+        .tables
+        .iter()
+        .filter(|table| table.folder == path || table.folder.starts_with(&prefix))
+        .count();
+    app.dialog = Some(Dialog::DeleteFolder(DeleteFolderState {
+        path,
+        table_count,
         error: None,
     }));
     cx.notify();
@@ -1443,7 +1514,8 @@ impl LubanEvoApp {
         let p = self.palette;
         let card = match &dialog {
             Dialog::NewTable(d) => self.render_new_table_dialog(d, p, cx),
-            Dialog::TableMeta(d) => self.render_table_meta_dialog(d, p, cx),
+            Dialog::FolderName(d) => self.render_folder_name_dialog(d, p, cx),
+            Dialog::DeleteFolder(d) => self.render_delete_folder_dialog(d, p, cx),
             Dialog::RenameTable(d) => self.render_rename_table_dialog(d, p, cx),
             Dialog::DeleteTable(d) => self.render_delete_table_dialog(d, p, cx),
             Dialog::NewRow(d) => self.render_new_row_dialog(d, p, cx),
@@ -1726,12 +1798,97 @@ impl LubanEvoApp {
             .into_any_element()
     }
 
-    fn render_table_meta_dialog(
+    fn render_folder_name_dialog(
         &mut self,
-        d: &TableMetaState,
+        d: &FolderNameState,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_rename = d.old_path.is_some();
+        let title = if let Some(old_path) = &d.old_path {
+            format!("重命名目录 · {old_path}")
+        } else if d.parent.is_empty() {
+            "新建目录".to_string()
+        } else {
+            format!("新建子目录 · {}", d.parent)
+        };
+        let mut body = div().flex().flex_col().gap_2().p_4().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_color(p.text2)
+                        .text_size(px(11.5))
+                        .child("目录名"),
+                )
+                .child(Input::new(&d.name).small().w_full()),
+        );
+        if is_rename {
+            body = body.child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(11.5))
+                    .child("只改最后一段名称，子目录与其中的表会一起更新"),
+            );
+        }
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("folder-name-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("folder-name-save")
+                        .primary()
+                        .small()
+                        .label(if is_rename { "重命名" } else { "创建" })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_folder_name(window, cx)),
+                        ),
+                ),
+        );
+        modal_card("dialog-folder-name", 460., p, cx)
+            .child(overlay_header(title, "", p))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_delete_folder_dialog(
+        &mut self,
+        d: &DeleteFolderState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let parent = d
+            .path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+        let destination = if parent.is_empty() {
+            "根目录"
+        } else {
+            parent
+        };
         let mut body = div()
             .flex()
             .flex_col()
@@ -1739,19 +1896,22 @@ impl LubanEvoApp {
             .p_4()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(64.)).text_color(p.text2).child("所在目录"))
-                    .child(Input::new(&d.folder).small().w(px(340.))),
+                    .text_color(p.text2)
+                    .text_size(px(12.))
+                    .child(format!("删除目录 {} 及其所有子目录？", d.path)),
             )
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().w(px(64.)).text_color(p.text2).child("表说明"))
-                    .child(Input::new(&d.desc).small().w(px(420.))),
+                    .text_color(p.muted)
+                    .text_size(px(11.5))
+                    .child(if d.table_count > 0 {
+                        format!(
+                            "其中 {} 张表会移到上一级（{destination}），表与数据不会被删除。",
+                            d.table_count
+                        )
+                    } else {
+                        "目录内没有表，只删除目录本身。".to_string()
+                    }),
             );
         if let Some(err) = &d.error {
             body = body.child(
@@ -1768,7 +1928,7 @@ impl LubanEvoApp {
                 .gap_2()
                 .pt_2()
                 .child(
-                    Button::new("table-meta-cancel")
+                    Button::new("delete-folder-cancel")
                         .ghost()
                         .small()
                         .label("取消")
@@ -1778,15 +1938,15 @@ impl LubanEvoApp {
                         })),
                 )
                 .child(
-                    Button::new("table-meta-save")
-                        .primary()
+                    Button::new("delete-folder-confirm")
+                        .danger()
                         .small()
-                        .label("保存")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_table_meta(cx))),
+                        .label("删除目录")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_delete_folder(cx))),
                 ),
         );
-        modal_card("dialog-table-meta", 560., p, cx)
-            .child(overlay_header(format!("表设置 · {}", d.table_name), "", p))
+        modal_card("dialog-delete-folder", 480., p, cx)
+            .child(overlay_header("删除目录", "", p))
             .child(body)
             .into_any_element()
     }
@@ -2794,6 +2954,81 @@ impl LubanEvoApp {
         cx.notify();
     }
 
+    fn save_folder_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Dialog::FolderName(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let parent = d.parent.clone();
+        let old_path = d.old_path.clone();
+        let name = d.name.read(cx).value().trim().to_string();
+        let mut workspace = self.workspace.clone();
+        let result: anyhow::Result<String> = (|| {
+            let saved = if let Some(old_path) = &old_path {
+                workspace.rename_folder(old_path, &name)?
+            } else {
+                workspace.create_folder(&parent, &name)?
+            };
+            self.persist_workspace(workspace, false)?;
+            Ok(saved)
+        })();
+        match result {
+            Ok(saved) => {
+                self.dialog = None;
+                self.folder_context_menu = None;
+                if !self.sidebar.filter.is_empty() {
+                    self.sidebar.filter.clear();
+                    self.sidebar_filter_input
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                }
+                self.set_toast(
+                    false,
+                    if old_path.is_some() {
+                        format!("已重命名目录为 {saved}")
+                    } else {
+                        format!("已创建目录 {saved}")
+                    },
+                );
+            }
+            Err(err) => {
+                if let Some(Dialog::FolderName(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_delete_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::DeleteFolder(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let path = d.path.clone();
+        let mut workspace = self.workspace.clone();
+        let result: anyhow::Result<usize> = (|| {
+            let moved = workspace.delete_folder(&path)?;
+            self.persist_workspace(workspace, false)?;
+            Ok(moved)
+        })();
+        match result {
+            Ok(moved) => {
+                self.dialog = None;
+                self.folder_context_menu = None;
+                let toast = if moved > 0 {
+                    format!("已删除目录 {path}，{moved} 张表已移到上一级")
+                } else {
+                    format!("已删除目录 {path}")
+                };
+                self.set_toast(false, toast);
+            }
+            Err(err) => {
+                if let Some(Dialog::DeleteFolder(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn save_new_table_field(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
             return;
@@ -2927,33 +3162,6 @@ impl LubanEvoApp {
                 field_count, pk_name
             ),
         );
-        cx.notify();
-    }
-
-    fn save_table_meta(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::TableMeta(d)) = self.dialog.as_ref() else {
-            return;
-        };
-        let table_name = d.table_name.clone();
-        let folder = normalize_folder(&d.folder.read(cx).value());
-        let desc = d.desc.read(cx).value().trim().to_string();
-        let mut ws = self.workspace.clone();
-        let result: anyhow::Result<()> = (|| {
-            ws.update_table_meta(&table_name, folder, desc)?;
-            self.persist_workspace(ws, false)
-        })();
-        match result {
-            Ok(()) => {
-                self.dialog = None;
-                self.locate_sidebar_table(&table_name);
-                self.set_toast(false, format!("已更新 {table_name} 的表说明与目录。"));
-            }
-            Err(err) => {
-                if let Some(Dialog::TableMeta(d)) = self.dialog.as_mut() {
-                    d.error = Some(format!("{err:#}"));
-                }
-            }
-        }
         cx.notify();
     }
 
@@ -3371,10 +3579,5 @@ impl LubanEvoApp {
 }
 
 fn normalize_folder(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .split('/')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
+    crate::schema::normalize_folder_path(raw)
 }

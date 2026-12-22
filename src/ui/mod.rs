@@ -9,6 +9,7 @@ pub mod components;
 pub mod dialog;
 pub mod field_form;
 pub mod filter_builder;
+pub mod folder_actions;
 pub mod item_editor;
 pub mod overlays;
 pub mod schema_editor;

@@ -4,8 +4,8 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use prost::Message;
 use prost_reflect::{
-    DescriptorPool, DynamicMessage, EnumDescriptor, ExtensionDescriptor, FieldDescriptor, Kind,
-    MessageDescriptor, Value,
+    DescriptorPool, DynamicMessage, EnumDescriptor, ExtensionDescriptor, FieldDescriptor,
+    FileDescriptor, Kind, MessageDescriptor, Value,
 };
 use prost_types::FileDescriptorSet;
 
@@ -525,6 +525,9 @@ impl TableSchema {
 pub struct SchemaCatalog {
     pub package: String,
     pub tables: Vec<TableSchema>,
+    /// 所有目录（包括尚未包含表的空目录）的完整路径，来自 tables.proto 的
+    /// `(luban_evo.folders)` 文件选项与表自身的 folder 标注。
+    pub folders: Vec<String>,
     /// All reusable value-object messages defined in schema proto files (whether or not yet used by a table)
     pub value_objects: Vec<ObjectSchema>,
     /// All enums defined in schema proto files (top-level + nested inside row/value messages)
@@ -561,6 +564,8 @@ impl SchemaCatalog {
         let package = tables_file.package_name().to_string();
         let field_ext = pool.get_extension_by_name("luban_evo.field");
         let table_ext = pool.get_extension_by_name("luban_evo.table");
+        let folder_ext = pool.get_extension_by_name("luban_evo.folders");
+        let explicit_folders = extract_declared_folders(&tables_file, folder_ext.as_ref());
 
         // 第一步：收集 tables.proto 中的所有表定义以及对应的行消息全名
         let mut raw_tables = Vec::new();
@@ -804,10 +809,18 @@ impl SchemaCatalog {
         // 第三步：校验所有外键引用（存在性、类型匹配、一层引用限制、过滤条件解析）以及拓扑排序防循环引用
         validate_and_resolve_refs(&mut tables, &mut value_objects)?;
         let ordered_tables = topological_sort_tables(tables)?;
+        let mut folder_set: BTreeSet<String> = BTreeSet::new();
+        for table in &ordered_tables {
+            folder_set.extend(folder_ancestors(&table.folder));
+        }
+        for folder in explicit_folders {
+            folder_set.extend(folder_ancestors(&folder));
+        }
 
         Ok(Self {
             package,
             tables: ordered_tables,
+            folders: folder_set.into_iter().collect(),
             value_objects,
             enums,
             fds,
@@ -847,18 +860,9 @@ impl SchemaCatalog {
     }
 
     pub fn all_folders(&self) -> Vec<String> {
-        let mut set = BTreeSet::new();
+        let mut set: BTreeSet<String> = self.folders.iter().cloned().collect();
         for t in &self.tables {
-            if !t.folder.is_empty() {
-                let mut cur = String::new();
-                for seg in t.folder_segments() {
-                    if !cur.is_empty() {
-                        cur.push('/');
-                    }
-                    cur.push_str(seg);
-                    set.insert(cur.clone());
-                }
-            }
+            set.extend(folder_ancestors(&t.folder));
         }
         set.into_iter().collect()
     }
@@ -1032,13 +1036,80 @@ struct ParsedFieldMeta {
     ref_opt: Option<(String, String, Option<String>)>,
 }
 
-fn normalize_folder_path(raw: &str) -> String {
+pub fn normalize_folder_path(raw: &str) -> String {
     raw.replace('\\', "/")
         .split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// 校验用户输入的目录路径并返回规范化结果。允许 `a/b` 这样的多级路径，
+/// 但拒绝空路径、`.` / `..` 段与控制字符。
+pub fn validate_folder_path(raw: &str) -> Result<String> {
+    let normalized = normalize_folder_path(raw);
+    if normalized.is_empty() {
+        bail!("目录名不能为空");
+    }
+    for segment in normalized.split('/') {
+        if segment == "." || segment == ".." {
+            bail!("目录名不能是 . 或 ..");
+        }
+        if segment.chars().any(|c| c.is_control()) {
+            bail!("目录名不能包含控制字符");
+        }
+    }
+    Ok(normalized)
+}
+
+/// 返回一个目录路径的完整祖先链（包括自身），例如 "核心/道具" →
+/// ["核心", "核心/道具"]。根目录（空路径）返回空列表。
+pub fn folder_ancestors(raw: &str) -> Vec<String> {
+    let normalized = normalize_folder_path(raw);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut result = Vec::new();
+    let mut current = String::new();
+    for segment in normalized.split('/') {
+        if !current.is_empty() {
+            current.push('/');
+        }
+        current.push_str(segment);
+        result.push(current.clone());
+    }
+    result
+}
+
+fn extract_declared_folders(
+    file: &FileDescriptor,
+    ext: Option<&ExtensionDescriptor>,
+) -> Vec<String> {
+    let Some(ext) = ext else {
+        return Vec::new();
+    };
+    let options = file.options();
+    if !options.has_extension(ext) {
+        return Vec::new();
+    }
+    let extension_value = options.get_extension(ext);
+    let Value::Message(message) = extension_value.as_ref() else {
+        return Vec::new();
+    };
+    let Some(value) = message.get_field_by_name("paths") else {
+        return Vec::new();
+    };
+    match value.as_ref() {
+        Value::List(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(path) => Some(path.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn extract_table_meta(

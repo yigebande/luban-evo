@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 
 use crate::schema::{
     EnumSchema, ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, RefSchema,
-    ScalarType, SchemaCatalog, TableSchema,
+    ScalarType, SchemaCatalog, TableSchema, folder_ancestors, normalize_folder_path,
+    validate_folder_path,
 };
 
 #[derive(Debug, Clone)]
@@ -76,6 +77,8 @@ pub struct ProtoWorkspace {
     pub top_enums: Vec<EditableEnum>,
     pub messages: Vec<EditableMessage>,
     pub tables: Vec<EditableTable>,
+    /// `tables.proto` 文件级目录元数据（含空目录），始终保存完整祖先链。
+    pub folders: Vec<String>,
 }
 
 impl ProtoWorkspace {
@@ -205,6 +208,7 @@ impl ProtoWorkspace {
             top_enums,
             messages,
             tables,
+            folders: catalog.folders.clone(),
         }
     }
 
@@ -264,7 +268,7 @@ impl ProtoWorkspace {
 
     pub fn add_table(
         &mut self,
-        table: EditableTable,
+        mut table: EditableTable,
         row_fields: Vec<EditableField>,
     ) -> Result<()> {
         validate_proto_type_name(&table.name, "配置表名称")?;
@@ -281,6 +285,7 @@ impl ProtoWorkspace {
             bail!("消息 '{}' 已存在，请更换行结构名称", table.row_message_name);
         }
         validate_fields_basic(&table.row_message_name, &row_fields, true)?;
+        table.folder = normalize_folder_path(&table.folder);
 
         self.messages.push(EditableMessage {
             name: table.row_message_name.clone(),
@@ -288,7 +293,9 @@ impl ProtoWorkspace {
             fields: row_fields,
             nested_enums: Vec::new(),
         });
+        let folder = table.folder.clone();
         self.tables.push(table);
+        self.register_folder_path(&folder);
         Ok(())
     }
 
@@ -303,9 +310,144 @@ impl ProtoWorkspace {
             .iter_mut()
             .find(|t| t.name == table_name)
             .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
-        tbl.folder = normalize_table_folder(&folder);
+        let normalized_folder = normalize_folder_path(&folder);
+        tbl.folder = normalized_folder.clone();
         tbl.desc = desc.trim().to_string();
+        self.register_folder_path(&normalized_folder);
         Ok(())
+    }
+
+    fn all_folder_set(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        for folder in &self.folders {
+            set.extend(folder_ancestors(folder));
+        }
+        for table in &self.tables {
+            set.extend(folder_ancestors(&table.folder));
+        }
+        set
+    }
+
+    fn register_folder_path(&mut self, folder: &str) {
+        let mut set = self.all_folder_set();
+        set.extend(folder_ancestors(folder));
+        self.folders = set.into_iter().collect();
+    }
+
+    /// 新建目录（支持在名称里用 `/` 一次建多级目录）；返回完整目录路径。
+    /// 目录为空也保存在 `tables.proto` 的 `(luban_evo.folders)` 选项里。
+    pub fn create_folder(&mut self, parent: &str, name: &str) -> Result<String> {
+        let parent = normalize_folder_path(parent);
+        let raw_name = name.trim();
+        if raw_name.is_empty() {
+            bail!("请填写目录名");
+        }
+        let relative = validate_folder_path(raw_name)?;
+        let full = if parent.is_empty() {
+            relative
+        } else {
+            format!("{parent}/{relative}")
+        };
+        let all = self.all_folder_set();
+        if all.contains(&full) {
+            bail!("目录 '{full}' 已存在");
+        }
+        if !parent.is_empty() && !all.contains(&parent) {
+            bail!("上级目录 '{parent}' 不存在");
+        }
+        self.folders = all
+            .into_iter()
+            .chain(folder_ancestors(&full))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        Ok(full)
+    }
+
+    /// 重命名目录（只改目录自身最后一段），同步替换其所有子目录路径以及
+    /// 该目录树内每张表的 `folder` 前缀。返回新的完整目录路径。
+    pub fn rename_folder(&mut self, old_path: &str, new_name: &str) -> Result<String> {
+        let old_path = normalize_folder_path(old_path);
+        if old_path.is_empty() {
+            bail!("不能重命名根目录");
+        }
+        let all = self.all_folder_set();
+        if !all.contains(&old_path) {
+            bail!("目录 '{old_path}' 不存在");
+        }
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            bail!("请填写目录名");
+        }
+        if new_name.contains('/') || new_name.contains('\\') {
+            bail!("目录名不能包含 /");
+        }
+        let new_name = validate_folder_path(new_name)?;
+        let parent = old_path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+        let new_path = if parent.is_empty() {
+            new_name
+        } else {
+            format!("{parent}/{new_name}")
+        };
+        if new_path == old_path {
+            return Ok(old_path);
+        }
+        if all.contains(&new_path) {
+            bail!("目录 '{new_path}' 已存在");
+        }
+        let old_prefix = format!("{old_path}/");
+        let rebase = |path: &str| -> Option<String> {
+            if path == old_path {
+                Some(new_path.clone())
+            } else {
+                path.strip_prefix(&old_prefix)
+                    .map(|rest| format!("{new_path}/{rest}"))
+            }
+        };
+        let mut next_folders = BTreeSet::new();
+        for folder in all {
+            next_folders.extend(folder_ancestors(&rebase(&folder).unwrap_or(folder)));
+        }
+        for table in &mut self.tables {
+            if let Some(path) = rebase(&table.folder) {
+                table.folder = path;
+            }
+        }
+        self.folders = next_folders.into_iter().collect();
+        Ok(new_path)
+    }
+
+    /// 删除目录及其所有子目录。目录树内的表不会被删除，而是移到被删目录的
+    /// 上一级目录；返回移动的表数量。
+    pub fn delete_folder(&mut self, path: &str) -> Result<usize> {
+        let path = normalize_folder_path(path);
+        if path.is_empty() {
+            bail!("不能删除根目录");
+        }
+        let all = self.all_folder_set();
+        if !all.contains(&path) {
+            bail!("目录 '{path}' 不存在");
+        }
+        let parent = path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_string())
+            .unwrap_or_default();
+        let prefix = format!("{path}/");
+        let mut moved = 0usize;
+        for table in &mut self.tables {
+            if table.folder == path || table.folder.starts_with(&prefix) {
+                table.folder = parent.clone();
+                moved += 1;
+            }
+        }
+        self.folders = all
+            .into_iter()
+            .filter(|folder| folder != &path && !folder.starts_with(&prefix))
+            .collect();
+        Ok(moved)
     }
 
     /// 侧边栏展示顺序（显式 order 优先，未设置的表排在最后，再按声明顺序）。
@@ -417,7 +559,7 @@ impl ProtoWorkspace {
         target_folder: &str,
         before_table: Option<&str>,
     ) -> Result<bool> {
-        let target_folder = normalize_table_folder(target_folder);
+        let target_folder = normalize_folder_path(target_folder);
         let source_folder = self
             .tables
             .iter()
@@ -441,6 +583,7 @@ impl ProtoWorkspace {
             None
         };
 
+        let folder_for_registry = target_folder.clone();
         let original_order = self.table_names_in_display_order();
         let mut order = original_order.clone();
         order.retain(|name| name != table_name);
@@ -477,6 +620,7 @@ impl ProtoWorkspace {
                 table.order = Some(rank as i32);
             }
         }
+        self.register_folder_path(&folder_for_registry);
         Ok(true)
     }
 
@@ -827,6 +971,14 @@ impl ProtoWorkspace {
         s.push_str("import \"luban_evo.proto\";\n");
         s.push_str("import \"game_config.proto\";\n");
 
+        if !self.folders.is_empty() {
+            s.push_str("\noption (luban_evo.folders) = {\n");
+            for folder in &self.folders {
+                s.push_str(&format!("    paths: \"{}\"\n", escape_proto_str(folder)));
+            }
+            s.push_str("};\n");
+        }
+
         for tbl in &self.tables {
             s.push('\n');
             s.push_str(&format!("message {} {{\n", tbl.name));
@@ -1100,15 +1252,6 @@ fn validate_fields_basic(owner: &str, fields: &[EditableField], allow_list: bool
         }
     }
     Ok(())
-}
-
-fn normalize_table_folder(raw: &str) -> String {
-    raw.replace('\\', "/")
-        .split('/')
-        .map(str::trim)
-        .filter(|segment| !segment.is_empty())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 fn editable_field_targets(field_type: &EditableFieldType, table_name: &str) -> bool {

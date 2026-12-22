@@ -98,13 +98,6 @@ impl LubanEvoApp {
             .on_click(cx.listener(|this, _, window, cx| {
                 super::dialog::open_add_field_dialog(this, window, cx);
             }));
-        let meta_btn = Button::new("table-meta")
-            .ghost()
-            .small()
-            .label("表设置")
-            .on_click(cx.listener(|this, _, window, cx| {
-                super::dialog::open_table_meta_dialog(this, window, cx);
-            }));
         let structure_table = table.name.clone();
         let structure_btn = Button::new("table-structure")
             .outline()
@@ -168,13 +161,37 @@ impl LubanEvoApp {
                             )),
                     )
                     .child(
-                        div()
-                            .text_color(p.muted)
-                            .text_size(px(12.))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(table.desc.clone()),
+                        if let Some(input) = self
+                            .table_desc_edit
+                            .as_ref()
+                            .filter(|edit| edit.table_name == table.name)
+                            .map(|edit| edit.input.clone())
+                        {
+                            Input::new(&input).small().w(px(360.)).into_any_element()
+                        } else {
+                            div()
+                                .id("table-desc-edit")
+                                .cursor_text()
+                                .rounded(px(4.))
+                                .px_1()
+                                .py(px(1.))
+                                .max_w(px(520.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .text_color(p.muted)
+                                .text_size(px(12.))
+                                .hover(|s| s.bg(p.hover))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_table_desc_edit(window, cx);
+                                }))
+                                .child(if table.desc.trim().is_empty() {
+                                    "添加表说明…".to_string()
+                                } else {
+                                    table.desc.clone()
+                                })
+                                .into_any_element()
+                        },
                     ),
             )
             .child(
@@ -187,7 +204,6 @@ impl LubanEvoApp {
                     .child(undo_btn)
                     .child(redo_btn)
                     .child(structure_btn)
-                    .child(meta_btn)
                     .child(add_field_btn)
                     .child(add_row_btn),
             );

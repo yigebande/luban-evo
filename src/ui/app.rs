@@ -22,6 +22,7 @@ use super::EditorConfig;
 use super::components::{Button, CODE_FONT, UI_FONT};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
+use super::folder_actions::FolderContextMenu;
 use super::overlays::{EnumPicker, ExportMenu, Overlay, RefPicker};
 use super::schema_editor::{SchemaFieldDrop, TableSchemaDraft};
 use super::table_actions::{TableContextMenu, TableDragPayload, TableDragPreview, TableDropHover};
@@ -188,6 +189,11 @@ pub struct CellEdit {
     pub input: Entity<InputState>,
 }
 
+pub struct TableDescEdit {
+    pub table_name: String,
+    pub input: Entity<InputState>,
+}
+
 pub struct LubanEvoApp {
     pub(crate) config: EditorConfig,
     pub(crate) catalog: SchemaCatalog,
@@ -214,10 +220,12 @@ pub struct LubanEvoApp {
     pub(crate) inspector_open: bool,
     pub(crate) focus_field: Option<String>,
     pub(crate) editing: Option<CellEdit>,
+    pub(crate) table_desc_edit: Option<TableDescEdit>,
     pub(crate) studio_selected: Option<StudioSelection>,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) context_menu: Option<TableContextMenu>,
+    pub(crate) folder_context_menu: Option<FolderContextMenu>,
     pub(crate) drag_hover: Option<TableDropHover>,
     pub(crate) schema_drafts: BTreeMap<String, TableSchemaDraft>,
     pub(crate) schema_field_drop: Option<SchemaFieldDrop>,
@@ -291,10 +299,12 @@ impl LubanEvoApp {
             inspector_open: false,
             focus_field: None,
             editing: None,
+            table_desc_edit: None,
             studio_selected: None,
             overlay: None,
             dialog: None,
             context_menu: None,
+            folder_context_menu: None,
             drag_hover: None,
             schema_drafts: BTreeMap::new(),
             schema_field_drop: None,
@@ -591,6 +601,7 @@ impl LubanEvoApp {
         self.selected_pk = None;
         self.focus_field = None;
         self.editing = None;
+        self.table_desc_edit = None;
         self.inspector_open = false;
         self.overlay = None;
         self.reload_table();
@@ -782,6 +793,67 @@ impl LubanEvoApp {
         self.commit_cell_value(&pk, &path, value, cx);
     }
 
+    /// 表页标题行里的表说明：点击后在原位变成输入框，Enter 或失焦保存。
+    pub(crate) fn start_table_desc_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(table) = self.active_table_schema() else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(table.desc.clone())
+                .placeholder("表说明（可选）")
+        });
+        let sub = cx.subscribe(&input, |this, _state, event, cx| match event {
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                this.commit_table_desc_edit(cx);
+            }
+            _ => {}
+        });
+        self._subs.push(sub);
+        input.update(cx, |state, cx| state.focus(window, cx));
+        self.table_desc_edit = Some(TableDescEdit {
+            table_name: table.name.clone(),
+            input,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn commit_table_desc_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = self.table_desc_edit.as_ref() else {
+            return;
+        };
+        let table_name = edit.table_name.clone();
+        let raw = edit.input.read(cx).value().trim().to_string();
+        let Some(table) = self.catalog.find_table(&table_name).cloned() else {
+            self.table_desc_edit = None;
+            cx.notify();
+            return;
+        };
+        if raw == table.desc {
+            self.table_desc_edit = None;
+            cx.notify();
+            return;
+        }
+        let mut workspace = self.workspace.clone();
+        let result: anyhow::Result<()> = (|| {
+            workspace.update_table_meta(&table_name, table.folder.clone(), raw.clone())?;
+            self.persist_workspace(workspace, false)
+        })();
+        match result {
+            Ok(()) => {
+                self.table_desc_edit = None;
+                self.set_toast(false, format!("已更新 {table_name} 的表说明"));
+            }
+            Err(err) => self.set_toast(true, format!("保存表说明失败：{err:#}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_table_desc_edit(&mut self, cx: &mut Context<Self>) {
+        self.table_desc_edit = None;
+        cx.notify();
+    }
+
     /// Apply one undo/redo entry directly to SQLite. Returns the primary key to select afterwards
     /// (or `None` when the row no longer exists, e.g. after undoing an insert).
     fn apply_history_entry(
@@ -842,6 +914,7 @@ impl LubanEvoApp {
         self.overlay = None;
         self.dialog = None;
         self.editing = None;
+        self.table_desc_edit = None;
         self.view = MainView::Table;
         self.sort = None;
         self.quick_filter.clear();
@@ -1391,7 +1464,10 @@ impl LubanEvoApp {
             return;
         }
         if key == "escape" {
-            if self.context_menu.is_some() {
+            if self.folder_context_menu.is_some() {
+                self.folder_context_menu = None;
+                cx.notify();
+            } else if self.context_menu.is_some() {
                 self.context_menu = None;
                 cx.notify();
             } else if self.overlay.is_some() {
@@ -1409,6 +1485,8 @@ impl LubanEvoApp {
             } else if self.editing.is_some() {
                 self.editing = None;
                 cx.notify();
+            } else if self.table_desc_edit.is_some() {
+                self.cancel_table_desc_edit(cx);
             }
             return;
         }
@@ -1425,18 +1503,7 @@ impl LubanEvoApp {
 }
 
 pub fn all_folder_paths(catalog: &SchemaCatalog) -> HashSet<String> {
-    let mut set = HashSet::new();
-    for t in &catalog.tables {
-        let mut cur = String::new();
-        for seg in t.folder_segments() {
-            if !cur.is_empty() {
-                cur.push('/');
-            }
-            cur.push_str(seg);
-            set.insert(cur.clone());
-        }
-    }
-    set
+    catalog.all_folders().into_iter().collect()
 }
 
 pub fn table_mentions_target(fields: &[crate::schema::FieldSchema], target: &str) -> bool {
@@ -1497,6 +1564,7 @@ impl Render for LubanEvoApp {
         let overlays = self.render_overlays(window, cx);
         let dialog = self.render_dialog(window, cx);
         let context_menu = self.render_table_context_menu(window, cx);
+        let folder_context_menu = self.render_folder_context_menu(window, cx);
 
         div()
             .relative()
@@ -1526,6 +1594,7 @@ impl Render for LubanEvoApp {
             .children(overlays)
             .when_some(dialog, |el, dialog| el.child(dialog))
             .when_some(context_menu, |el, menu| el.child(menu))
+            .when_some(folder_context_menu, |el, menu| el.child(menu))
     }
 }
 
@@ -1699,6 +1768,12 @@ impl LubanEvoApp {
         let catalog = self.catalog.clone();
 
         let mut tree = FolderNode::default();
+        if filter.is_empty() {
+            for folder in &catalog.folders {
+                let segments: Vec<&str> = folder.split('/').collect();
+                tree.insert_folder(&segments);
+            }
+        }
         for tbl in catalog.tables_in_display_order() {
             if !filter.is_empty() {
                 let hit = tbl.name.to_lowercase().contains(&filter)
@@ -1830,14 +1905,35 @@ impl LubanEvoApp {
                             .w_full(),
                     )
                     .child(
-                        Button::new("sidebar-new-table")
-                            .outline()
-                            .small()
-                            .label("＋ 新建表")
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
                             .w_full()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                super::dialog::open_new_table_dialog(this, window, cx);
-                            })),
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Button::new("sidebar-new-table")
+                                        .outline()
+                                        .small()
+                                        .label("＋ 新建表")
+                                        .w_full()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            super::dialog::open_new_table_dialog(this, window, cx);
+                                        })),
+                                ),
+                            )
+                            .child(
+                                Button::new("sidebar-new-folder")
+                                    .outline()
+                                    .small()
+                                    .label("＋ 目录")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        super::dialog::open_new_folder_dialog(
+                                            this, None, window, cx,
+                                        );
+                                    })),
+                            ),
                     )
                     .child(
                         div()
@@ -1980,6 +2076,7 @@ impl LubanEvoApp {
             let is_expanded = force_expand || expanded.contains(&full_path);
             let count = child.total_tables();
             let path_for_click = full_path.clone();
+            let path_for_menu = full_path.clone();
             let folder_drop_path = full_path.clone();
             let folder_drop_hover =
                 dragging && drop_hover == Some(TableDropHover::InFolder(full_path.clone()));
@@ -2027,6 +2124,16 @@ impl LubanEvoApp {
                     ))
                     .on_drop(cx.listener(|this, drag: &TableDragPayload, _, cx| {
                         this.finish_table_drag(&drag.table_name, cx);
+                    }))
+                    .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.is_right_click() {
+                            this.open_folder_context_menu(
+                                &path_for_menu,
+                                event.position(),
+                                window,
+                                cx,
+                            );
+                        }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if this.sidebar.expanded.contains(&path_for_click) {
@@ -2215,6 +2322,15 @@ pub struct FolderNode {
 }
 
 impl FolderNode {
+    pub fn insert_folder(&mut self, segments: &[&str]) {
+        if let Some((first, rest)) = segments.split_first() {
+            self.children
+                .entry((*first).to_string())
+                .or_default()
+                .insert_folder(rest);
+        }
+    }
+
     pub fn insert(&mut self, segments: &[&str], table_name: String) {
         if let Some((first, rest)) = segments.split_first() {
             self.children
