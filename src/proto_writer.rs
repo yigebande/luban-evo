@@ -839,21 +839,6 @@ impl ProtoWorkspace {
         Ok(())
     }
 
-    pub fn update_table_field_export(
-        &mut self,
-        table_name: &str,
-        field_name: &str,
-        export: ExportTarget,
-    ) -> Result<()> {
-        let changed =
-            self.update_field_export_by_path(table_name, &[field_name.to_string()], export)?;
-        if !changed {
-            // 与旧实现一致：无论是否原本就是目标值，都确认字段存在。
-            return Ok(());
-        }
-        Ok(())
-    }
-
     /// 按字段路径更新导出端（支持表头展平出来的值对象子字段）。
     /// 返回 false 表示目标字段已经是该导出端（无需写盘）。
     pub fn update_field_export_by_path(
@@ -903,46 +888,6 @@ impl ProtoWorkspace {
             msg_name = next;
         }
         Ok(false)
-    }
-
-    pub fn update_table_field_meta(
-        &mut self,
-        table_name: &str,
-        field_name: &str,
-        export: ExportTarget,
-        index: bool,
-        desc: String,
-        new_filter: Option<String>,
-    ) -> Result<()> {
-        let row_name = self
-            .tables
-            .iter()
-            .find(|t| t.name == table_name)
-            .map(|t| t.row_message_name.clone())
-            .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
-        let msg = self
-            .messages
-            .iter_mut()
-            .find(|m| m.name == row_name)
-            .ok_or_else(|| anyhow::anyhow!("未找到行消息: {row_name}"))?;
-        let field = msg
-            .fields
-            .iter_mut()
-            .find(|f| f.name == field_name)
-            .ok_or_else(|| anyhow::anyhow!("表 {table_name} 中未找到字段 '{field_name}'"))?;
-        field.export = export;
-        field.index = index;
-        field.desc = desc;
-        if let Some(filter_str) = new_filter {
-            match &mut field.field_type {
-                EditableFieldType::Ref { filter, .. }
-                | EditableFieldType::ListRef { filter, .. } => {
-                    *filter = filter_str.trim().to_string();
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
     pub fn render_game_config_proto(&self) -> String {

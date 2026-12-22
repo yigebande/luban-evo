@@ -9,7 +9,7 @@ use luban_evo::proto_writer::{
     EditableEnum, EditableField, EditableFieldType, EditableTable, ProtoWorkspace,
 };
 use luban_evo::schema::{
-    ExportScope, ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog,
+    ExportScope, ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog, parse_ref_filter,
 };
 use luban_evo::storage::{ConfigDb, SortDir};
 use luban_evo::ui::field_form::{FieldDraft, FieldTypeChoice};
@@ -491,4 +491,69 @@ fn field_draft_scope_allows_table_lists_but_not_object_lists_or_self_refs() {
     reference.normalize_excluding(&catalog, Some("ItemTable"));
     assert!(!reference.ref_table.is_empty());
     assert_ne!(reference.ref_table, "ItemTable");
+}
+
+#[test]
+fn ref_candidates_filter_in_rust_without_changing_semantics() {
+    let catalog = load_catalog();
+    let db = seeded_db(&catalog);
+    let tool = catalog.find_table("ToolTable").unwrap();
+    let FieldKind::Ref(base) = &tool.find_field("item_id").unwrap().kind else {
+        panic!("ToolTable.item_id 应为引用字段");
+    };
+    let items = catalog.find_table("ItemTable").unwrap();
+
+    let candidates = db.query_ref_candidates(&catalog, base).unwrap();
+    let pks: Vec<&str> = candidates.iter().map(|c| c.pk_display.as_str()).collect();
+    assert_eq!(pks, ["2001", "2002"]);
+    assert!(candidates.iter().all(|c| !c.display_name.is_empty()));
+
+    let mut range = base.clone();
+    range.raw_filter = Some("kind IN (Material, Consumable)".to_string());
+    range.filter = Some(
+        parse_ref_filter(
+            "ToolTable",
+            "item_id",
+            items,
+            "kind IN (Material, Consumable)",
+        )
+        .unwrap(),
+    );
+    let pks: Vec<String> = db
+        .query_ref_candidates(&catalog, &range)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.pk_display)
+        .collect();
+    assert_eq!(pks, ["1002", "1003"]);
+
+    let mut golden = base.clone();
+    golden.raw_filter = Some("quality = Golden".to_string());
+    golden.filter =
+        Some(parse_ref_filter("ToolTable", "item_id", items, "quality = Golden").unwrap());
+    let pks: Vec<String> = db
+        .query_ref_candidates(&catalog, &golden)
+        .unwrap()
+        .into_iter()
+        .map(|c| c.pk_display)
+        .collect();
+    assert_eq!(pks, ["2002"]);
+}
+
+#[test]
+fn repeated_children_are_loaded_in_a_single_batch_and_keep_sequence_order() {
+    let catalog = load_catalog();
+    let db = seeded_db(&catalog);
+    let tasks = db
+        .query_rows_sorted(&catalog, "TaskTable", None, None)
+        .unwrap();
+    let rewards = tasks[0]["rewards"].as_array().unwrap();
+    assert_eq!(rewards.len(), 2);
+    assert_eq!(rewards[0]["item_id"], 1001);
+    assert_eq!(rewards[1]["item_id"], 2001);
+    let activity = db
+        .query_rows_sorted(&catalog, "ActivityTable", None, None)
+        .unwrap();
+    assert_eq!(activity[0]["task_ids"], serde_json::json!([4001, 4002]));
+    assert_eq!(activity[0]["final_rewards"].as_array().unwrap().len(), 2);
 }

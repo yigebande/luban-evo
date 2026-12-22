@@ -2,8 +2,9 @@
 
 use gpui_kit::*;
 
-use super::app::{LubanEvoApp, Palette};
-use super::components::{CODE_FONT, active_palette};
+use super::app::LubanEvoApp;
+use super::components::{CODE_FONT, active_palette, popover_shadow};
+use super::menus::{menu_divider, menu_item};
 
 #[derive(Clone, Debug)]
 pub(crate) struct TableContextMenu {
@@ -68,6 +69,9 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) {
         if self.catalog.find_table(table_name).is_none() {
+            return;
+        }
+        if !self.flush_pending_edits(cx) {
             return;
         }
         // 菜单是互斥浮层：打开时关闭会与之竞争焦点的临时状态。
@@ -150,8 +154,7 @@ impl LubanEvoApp {
         let structure_item = menu_item("ctx-table-structure", "表结构…", None, false, false, p)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.context_menu = None;
-                this.activate_table(&target, window, cx);
-                this.open_table_structure(&target, cx);
+                this.open_table_structure(&target, window, cx);
             }));
         let target = table_name.clone();
         let rename_item = menu_item("ctx-table-rename", "重命名…", None, false, false, p).on_click(
@@ -184,13 +187,7 @@ impl LubanEvoApp {
             .border_color(p.border_strong)
             .rounded(px(9.))
             .overflow_hidden()
-            .shadow(vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, if p.dark { 0.46 } else { 0.17 }),
-                offset: point(px(0.), px(10.)),
-                blur_radius: px(30.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(popover_shadow(&p))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -379,53 +376,4 @@ fn tables_referencing(catalog: &crate::schema::SchemaCatalog, target: &str) -> V
         })
         .map(|table| table.name.clone())
         .collect()
-}
-
-#[inline(never)]
-pub(crate) fn menu_item(
-    id: impl Into<ElementId>,
-    label: &str,
-    hint: Option<&str>,
-    danger: bool,
-    disabled: bool,
-    p: Palette,
-) -> Stateful<Div> {
-    let fg = if danger { p.danger } else { p.text };
-    let hover_bg = if danger { p.danger_soft } else { p.hover };
-    let mut item = div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .h(px(30.))
-        .mx_1()
-        .px_2()
-        .rounded(px(5.))
-        .text_size(px(12.))
-        .text_color(fg)
-        .child(div().flex_1().child(label.to_string()));
-    if let Some(hint) = hint {
-        item = item.child(
-            div()
-                .flex_none()
-                .text_color(p.muted)
-                .text_size(px(10.))
-                .child(hint.to_string()),
-        );
-    }
-    if disabled {
-        item.opacity(0.42).cursor(CursorStyle::OperationNotAllowed)
-    } else {
-        item.cursor_pointer().hover(move |style| style.bg(hover_bg))
-    }
-}
-
-pub(crate) fn menu_divider(p: Palette) -> AnyElement {
-    div()
-        .h(px(1.))
-        .mx_2()
-        .my_1()
-        .bg(p.border)
-        .into_any_element()
 }

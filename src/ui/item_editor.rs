@@ -264,24 +264,26 @@ impl LubanEvoApp {
         let mut updates: Vec<(Vec<String>, JsonValue)> = Vec::new();
         let mut error: Option<String> = None;
         for leaf in &state.leaves {
-            if let ItemLeafKind::Scalar { scalar, editable } = &leaf.kind {
-                if *editable {
-                    let raw = leaf
-                        .input
-                        .as_ref()
-                        .map(|input| input.read(cx).value().to_string())
-                        .unwrap_or_default();
-                    match parse_scalar_str(*scalar, &raw) {
-                        Some(value) => updates.push((leaf.path.clone(), value)),
-                        None => {
-                            error = Some(format!(
-                                "字段 `{}` 的值无法解析为 {}：{}",
-                                leaf.label,
-                                scalar.display_name(),
-                                raw.trim()
-                            ));
-                            break;
-                        }
+            if let ItemLeafKind::Scalar {
+                scalar,
+                editable: true,
+            } = &leaf.kind
+            {
+                let raw = leaf
+                    .input
+                    .as_ref()
+                    .map(|input| input.read(cx).value().to_string())
+                    .unwrap_or_default();
+                match parse_scalar_str(*scalar, &raw) {
+                    Some(value) => updates.push((leaf.path.clone(), value)),
+                    None => {
+                        error = Some(format!(
+                            "字段 `{}` 的值无法解析为 {}：{}",
+                            leaf.label,
+                            scalar.display_name(),
+                            raw.trim()
+                        ));
+                        break;
                     }
                 }
             }

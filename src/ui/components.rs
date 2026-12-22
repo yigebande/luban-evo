@@ -6,7 +6,8 @@
 
 use std::cell::RefCell;
 
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::{Icon, Sizable, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -17,6 +18,8 @@ use super::app::{LubanEvoApp, Palette};
 pub const UI_FONT: &str = "Noto Sans SC";
 /// 英文代码、字段名、类型与数字统一使用 Consolas。
 pub const CODE_FONT: &str = "Consolas";
+
+type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 thread_local! {
     /// The currently active palette for the lightweight `Button` wrapper (GPUI renders on this thread).
@@ -30,6 +33,22 @@ pub fn set_active_palette(p: Palette) {
 
 pub fn active_palette() -> Palette {
     ACTIVE_PALETTE.with(|slot| slot.borrow().unwrap_or_else(|| super::app::palette(false)))
+}
+
+/// 统一尺寸与着色的 Lucide 图标；全应用只从这里取图标，避免各处字号漂移。
+pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
+    Icon::new(name).with_size(px(size)).text_color(color)
+}
+
+/// 浮层（对话框、菜单、右键菜单）共用的一组低对比投影。
+pub fn popover_shadow(p: &Palette) -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, if p.dark { 0.44 } else { 0.16 }),
+        offset: point(px(0.), px(10.)),
+        blur_radius: px(30.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
 }
 
 /// 将 `gpui-component` 全局主题（Input / Scrollbar / Focus Ring 等）与本地 DBX 调色板同步，
@@ -118,6 +137,7 @@ pub enum BackdropTarget {
 pub fn ui_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
+    icon: Option<IconName>,
     variant: BtnVariant,
     compact: bool,
     disabled: bool,
@@ -191,7 +211,18 @@ pub fn ui_btn(
     } else {
         div().child(label.clone()).into_any_element()
     };
-    el = el.child(label_el);
+    if let Some(icon) = icon {
+        el = el
+            .gap(px(5.))
+            .child(
+                Icon::new(icon)
+                    .with_size(px(if compact { 13. } else { 14. }))
+                    .text_color(fg),
+            )
+            .child(label_el);
+    } else {
+        el = el.child(label_el);
+    }
 
     if disabled {
         el = el.cursor(CursorStyle::OperationNotAllowed).opacity(0.65);
@@ -221,7 +252,8 @@ pub struct Button {
     compact: bool,
     disabled: bool,
     full_width: bool,
-    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
+    icon: Option<IconName>,
+    on_click: Option<ClickHandler>,
 }
 
 impl Button {
@@ -233,12 +265,18 @@ impl Button {
             compact: false,
             disabled: false,
             full_width: false,
+            icon: None,
             on_click: None,
         }
     }
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = label.into();
+        self
+    }
+
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
         self
     }
 
@@ -303,16 +341,17 @@ impl IntoElement for Button {
             compact,
             disabled,
             full_width,
+            icon,
             on_click,
         } = self;
-        let mut el = ui_btn(id, label, variant, compact, disabled, &p);
+        let mut el = ui_btn(id, label, icon, variant, compact, disabled, &p);
         if full_width {
             el = el.w_full();
         }
-        if let Some(handler) = on_click {
-            if !disabled {
-                el = el.on_click(move |event, window, cx| handler(event, window, cx));
-            }
+        if let Some(handler) = on_click
+            && !disabled
+        {
+            el = el.on_click(move |event, window, cx| handler(event, window, cx));
         }
         el.into_any_element()
     }
@@ -331,22 +370,7 @@ pub fn ui_chip(
     } else {
         BtnVariant::Outline
     };
-    ui_btn(id, label, variant, true, false, p)
-}
-
-#[inline(never)]
-pub fn pill(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> AnyElement {
-    div()
-        .flex_none()
-        .px(px(6.))
-        .py(px(1.5))
-        .rounded(px(4.))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(10.5))
-        .whitespace_nowrap()
-        .child(label.into())
-        .into_any_element()
+    ui_btn(id, label, None, variant, true, false, p)
 }
 
 /// 图标按钮的轻量悬停提示（VSCode 风格图标操作的可读性补充）。
@@ -384,54 +408,6 @@ pub fn icon_button(id: impl Into<ElementId>, tooltip: &'static str, p: Palette) 
         .cursor_pointer()
         .hover(move |style| style.bg(p.hover))
         .tooltip(move |_, cx| cx.new(|_| TextTooltip { text: tooltip }).into())
-}
-
-/// 为枚举值提供克制的低饱和度语义色，兼顾可读性与“皮肤无感”。
-pub fn enum_pill_colors(p: &Palette, variant_name: &str) -> (Hsla, Hsla) {
-    let lower = variant_name.to_ascii_lowercase();
-    if p.dark {
-        match lower.as_str() {
-            "unknown" | "none" => (rgb(0x1f2733).into(), p.muted),
-            "white" | "common" => (rgb(0x252f3f).into(), rgb(0xd7e1ee).into()),
-            "green" | "uncommon" | "consumable" | "food" => {
-                (rgb(0x153528).into(), rgb(0x6ee7b7).into())
-            }
-            "blue" | "rare" | "tool" => (rgb(0x172b47).into(), rgb(0x7db4ff).into()),
-            "purple" | "epic" | "material" | "scroll" => {
-                (rgb(0x2b1f42).into(), rgb(0xc4b5fd).into())
-            }
-            "golden" | "gold" | "legendary" | "currency" => {
-                (rgb(0x3a2c16).into(), rgb(0xf6c46b).into())
-            }
-            _ => (rgb(0x1e2736).into(), p.text2),
-        }
-    } else {
-        match lower.as_str() {
-            "unknown" | "none" => (rgb(0xedf1f6).into(), p.muted),
-            "white" | "common" => (rgb(0xe8eef5).into(), rgb(0x3b4a5e).into()),
-            "green" | "uncommon" | "consumable" | "food" => {
-                (rgb(0xdef5ea).into(), rgb(0x117a50).into())
-            }
-            "blue" | "rare" | "tool" => (rgb(0xe1edff).into(), rgb(0x1d54c8).into()),
-            "purple" | "epic" | "material" | "scroll" => {
-                (rgb(0xf0e9ff).into(), rgb(0x6b35c9).into())
-            }
-            "golden" | "gold" | "legendary" | "currency" => {
-                (rgb(0xfff1d6).into(), rgb(0xa35f0c).into())
-            }
-            _ => (rgb(0xeaf0f7).into(), p.text2),
-        }
-    }
-}
-
-#[inline(never)]
-pub fn field_label(text: &str, p: &Palette) -> AnyElement {
-    div()
-        .text_color(p.text2)
-        .text_size(px(11.5))
-        .flex_none()
-        .child(text.to_string())
-        .into_any_element()
 }
 
 /// 统一的半透明模态遮罩：按 `BackdropTarget` 准确关闭对应的浮层、弹窗或搜索框。
@@ -486,13 +462,7 @@ pub fn modal_card(
         .border_color(p.border_strong)
         .rounded(px(10.))
         .overflow_hidden()
-        .shadow(vec![gpui_kit::BoxShadow {
-            color: hsla(0.0, 0.0, 0.0, if p.dark { 0.42 } else { 0.16 }),
-            offset: point(px(0.), px(14.)),
-            blur_radius: px(36.),
-            spread_radius: px(0.),
-            inset: false,
-        }])
+        .shadow(popover_shadow(&p))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|_, _, _, cx| {

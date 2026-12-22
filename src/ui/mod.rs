@@ -1,20 +1,23 @@
-//! luban-evo 可视化多维配置表编辑器 —— Rust GPUI 实现（参考 DBX 的紧凑数据库客户端界面）。
+//! luban-evo 可视化多维配置表编辑器 —— Rust GPUI 实现。
 //!
 //! 入口：`luban-evo ui [--table <TableName>]`。
-//! 视觉与交互遵循 `.agents/skills/wugan-design/SKILL.md` 的五原则：克制的白色数据工作台，
-//! 左侧库树、中间高密度数据网格、右侧属性抽屉，表头内直接修改导出端。
+//! 视觉与交互遵循 `.agents/skills/wugan-design/SKILL.md` 的五原则：Zed 式层级（菜单栏 / 活动栏 /
+//! 资源管理器 / 标签页 / 编辑器画布 / 检查器 / 状态栏）与 DBX 式高密度数据网格。
 
 pub mod app;
+pub mod commands;
 pub mod components;
 pub mod dialog;
 pub mod field_form;
 pub mod filter_builder;
 pub mod folder_actions;
 pub mod item_editor;
+pub mod menus;
 pub mod overlays;
 pub mod schema_editor;
 pub mod table_actions;
 pub mod table_view;
+pub mod tabs;
 pub mod views;
 
 use std::path::PathBuf;
@@ -64,9 +67,9 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
                 let sidebar_filter_input =
                     cx.new(|cx| InputState::new(window, cx).placeholder("筛选表 / 目录"));
                 let quick_filter_input =
-                    cx.new(|cx| InputState::new(window, cx).placeholder("筛选主键 / name"));
+                    cx.new(|cx| InputState::new(window, cx).placeholder("筛选当前表…"));
                 let search_input =
-                    cx.new(|cx| InputState::new(window, cx).placeholder("搜索主键 ID / name"));
+                    cx.new(|cx| InputState::new(window, cx).placeholder("搜索主键 ID / 名称"));
                 cx.new(|cx| {
                     match LubanEvoApp::new(
                         cx,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -784,12 +784,11 @@ impl ConfigDb {
             if let Some(filter) = &r.filter {
                 let mut passed = true;
                 for clause in &filter.clauses {
-                    let sql = format!(
-                        r#"SELECT "{}" FROM "{}" WHERE "{}" = ?1"#,
-                        clause.column, target.name, target.primary_key_field
-                    );
-                    let actual: SqlValue =
-                        self.conn.query_row(&sql, [&pk_sql], |row| row.get(0))?;
+                    let Some(field) = target.find_field(&clause.column) else {
+                        passed = false;
+                        break;
+                    };
+                    let actual = filter_actual_for_row(target, field, &row_json)?;
                     if !evaluate_filter_clause(clause, &actual) {
                         passed = false;
                         break;
@@ -1642,6 +1641,27 @@ pub fn evaluate_filter_clause(clause: &FilterClause, actual: &SqlValue) -> bool 
     }
 }
 
+fn filter_actual_for_row(
+    table: &TableSchema,
+    field: &FieldSchema,
+    row: &JsonValue,
+) -> Result<SqlValue> {
+    match &field.kind {
+        FieldKind::Enum(en) => match row.get(&field.name) {
+            None | Some(JsonValue::Null) => Ok(SqlValue::Integer(0)),
+            Some(value) => Ok(SqlValue::Integer(en.resolve_json(value)? as i64)),
+        },
+        FieldKind::Scalar(scalar) => {
+            scalar_json_to_sql(&table.name, &field.name, *scalar, row.get(&field.name))
+        }
+        _ => bail!(
+            "表 {} 的字段 '{}' 不属于可过滤的标量或枚举类型",
+            table.name,
+            field.name
+        ),
+    }
+}
+
 fn filter_val_eq(expected: &FilterValue, actual: &SqlValue) -> bool {
     match (expected, actual) {
         (FilterValue::Int(exp), SqlValue::Integer(act)) => exp == act,
@@ -1997,6 +2017,13 @@ pub fn query_rows_conn(
         .with_context(|| format!("执行查询失败: {sql}"))?;
     let mut rows = stmt.query([])?;
 
+    // 一次扫完所有 repeated 子表并按父主键分组，避免每行 × 每个列表字段反复 prepare / query。
+    let child_fields = list_fields(table);
+    let child_maps = child_fields
+        .iter()
+        .map(|(field, item_kind)| load_list_children(conn, &table.name, field, item_kind))
+        .collect::<Result<Vec<_>>>()?;
+
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
         let mut obj = JsonMap::new();
@@ -2013,72 +2040,97 @@ pub fn query_rows_conn(
 
         let pk = pk_val.ok_or_else(|| anyhow!("读取表 {} 主键失败", table.name))?;
 
-        // 还原 repeated 子表数据
-        for (lf, item_kind) in list_fields(table) {
-            let child = child_table_name(&table.name, &lf.name);
-            let mut arr = Vec::new();
-
-            match item_kind {
-                ListItemKind::Scalar(st) => {
-                    let mut c_stmt = conn.prepare(&format!(
-                        r#"SELECT "value" FROM "{child}" WHERE "_parent_id" = ?1 ORDER BY "_seq" ASC"#
-                    ))?;
-                    let mut c_rows = c_stmt.query([&pk])?;
-                    while let Some(cr) = c_rows.next()? {
-                        let v: SqlValue = cr.get(0)?;
-                        arr.push(sql_to_json(&LeafKind::Scalar(*st), &v)?);
-                    }
-                }
-                ListItemKind::Enum(en) => {
-                    let mut c_stmt = conn.prepare(&format!(
-                        r#"SELECT "value" FROM "{child}" WHERE "_parent_id" = ?1 ORDER BY "_seq" ASC"#
-                    ))?;
-                    let mut c_rows = c_stmt.query([&pk])?;
-                    while let Some(cr) = c_rows.next()? {
-                        let v: SqlValue = cr.get(0)?;
-                        arr.push(sql_to_json(&LeafKind::Enum(en.clone()), &v)?);
-                    }
-                }
-                ListItemKind::Ref(r) => {
-                    let mut c_stmt = conn.prepare(&format!(
-                        r#"SELECT "value" FROM "{child}" WHERE "_parent_id" = ?1 ORDER BY "_seq" ASC"#
-                    ))?;
-                    let mut c_rows = c_stmt.query([&pk])?;
-                    while let Some(cr) = c_rows.next()? {
-                        let v: SqlValue = cr.get(0)?;
-                        arr.push(sql_to_json(&LeafKind::Ref(r.clone()), &v)?);
-                    }
-                }
-                ListItemKind::Object(sub_obj) => {
-                    let sub_cols = flatten_fields(&sub_obj.fields, "", &[]);
-                    let sub_cols_sql: Vec<String> = sub_cols
-                        .iter()
-                        .map(|c| format!(r#""{}""#, c.col_name))
-                        .collect();
-                    let mut c_stmt = conn.prepare(&format!(
-                        r#"SELECT {} FROM "{child}" WHERE "_parent_id" = ?1 ORDER BY "_seq" ASC"#,
-                        sub_cols_sql.join(", ")
-                    ))?;
-                    let mut c_rows = c_stmt.query([&pk])?;
-                    while let Some(cr) = c_rows.next()? {
-                        let mut item_map = JsonMap::new();
-                        for (idx, sc) in sub_cols.iter().enumerate() {
-                            let v: SqlValue = cr.get(idx)?;
-                            let jv = sql_to_json(&sc.kind, &v)?;
-                            insert_json_path(&mut item_map, &sc.path, jv);
-                        }
-                        arr.push(JsonValue::Object(item_map));
-                    }
-                }
-            }
-
-            obj.insert(lf.name.clone(), JsonValue::Array(arr));
+        let pk_key = format_pk_plain(&pk);
+        for ((field, _), grouped) in child_fields.iter().zip(child_maps.iter()) {
+            obj.insert(
+                field.name.clone(),
+                JsonValue::Array(grouped.get(&pk_key).cloned().unwrap_or_default()),
+            );
         }
 
         out.push(JsonValue::Object(obj));
     }
 
     Ok(out)
+}
+
+fn load_list_children(
+    conn: &Connection,
+    parent_table: &str,
+    field: &FieldSchema,
+    item_kind: &ListItemKind,
+) -> Result<HashMap<String, Vec<JsonValue>>> {
+    let child = child_table_name(parent_table, &field.name);
+    let mut grouped: HashMap<String, Vec<JsonValue>> = HashMap::new();
+    match item_kind {
+        ListItemKind::Scalar(scalar) => {
+            let mut stmt = conn.prepare(&format!(
+                r#"SELECT "_parent_id", "value" FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let parent: SqlValue = row.get(0)?;
+                let value: SqlValue = row.get(1)?;
+                grouped
+                    .entry(format_pk_plain(&parent))
+                    .or_default()
+                    .push(sql_to_json(&LeafKind::Scalar(*scalar), &value)?);
+            }
+        }
+        ListItemKind::Enum(enumeration) => {
+            let mut stmt = conn.prepare(&format!(
+                r#"SELECT "_parent_id", "value" FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let parent: SqlValue = row.get(0)?;
+                let value: SqlValue = row.get(1)?;
+                grouped
+                    .entry(format_pk_plain(&parent))
+                    .or_default()
+                    .push(sql_to_json(&LeafKind::Enum(enumeration.clone()), &value)?);
+            }
+        }
+        ListItemKind::Ref(reference) => {
+            let mut stmt = conn.prepare(&format!(
+                r#"SELECT "_parent_id", "value" FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let parent: SqlValue = row.get(0)?;
+                let value: SqlValue = row.get(1)?;
+                grouped
+                    .entry(format_pk_plain(&parent))
+                    .or_default()
+                    .push(sql_to_json(&LeafKind::Ref(reference.clone()), &value)?);
+            }
+        }
+        ListItemKind::Object(object) => {
+            let sub_cols = flatten_fields(&object.fields, "", &[]);
+            let sub_cols_sql: Vec<String> = sub_cols
+                .iter()
+                .map(|column| format!(r#""{}""#, column.col_name))
+                .collect();
+            let mut stmt = conn.prepare(&format!(
+                r#"SELECT "_parent_id", {} FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#,
+                sub_cols_sql.join(", ")
+            ))?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let parent: SqlValue = row.get(0)?;
+                let mut item = JsonMap::new();
+                for (index, column) in sub_cols.iter().enumerate() {
+                    let value: SqlValue = row.get(index + 1)?;
+                    insert_json_path(&mut item, &column.path, sql_to_json(&column.kind, &value)?);
+                }
+                grouped
+                    .entry(format_pk_plain(&parent))
+                    .or_default()
+                    .push(JsonValue::Object(item));
+            }
+        }
+    }
+    Ok(grouped)
 }
 
 fn extract_json_path<'a>(root: &'a JsonValue, path: &[String]) -> Option<&'a JsonValue> {

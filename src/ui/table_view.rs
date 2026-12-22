@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::schema::{
-    EnumSchema, ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, RefSchema,
-    ScalarType, TableSchema,
+    ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, RefSchema, ScalarType,
+    TableSchema,
 };
 use crate::storage::{LeafKind, SortDir, flatten_fields};
 
@@ -46,14 +46,6 @@ pub struct SortSpec {
     pub dir: SortDir,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GridKindTag {
-    Scalar,
-    Enum,
-    Ref,
-    List,
-}
-
 #[derive(Debug, Clone)]
 pub enum GridKind {
     Leaf(LeafKind),
@@ -69,35 +61,12 @@ pub struct GridColumn {
     pub label: String,
     pub kind: GridKind,
     pub primary_key: bool,
-    pub auto_increment: bool,
     pub export: ExportTarget,
     pub desc: String,
     pub sortable: bool,
-    pub field_kind: FieldKind,
 }
 
 impl GridColumn {
-    pub fn tag(&self) -> GridKindTag {
-        match &self.kind {
-            GridKind::Leaf(LeafKind::Scalar(_)) => GridKindTag::Scalar,
-            GridKind::Leaf(LeafKind::Enum(_)) => GridKindTag::Enum,
-            GridKind::Leaf(LeafKind::Ref(_)) => GridKindTag::Ref,
-            GridKind::List(_) => GridKindTag::List,
-        }
-    }
-
-    /// 可在表格单元格内直接键入/切换的叶子类型（基本类型非 bytes 或枚举）。
-    pub fn inline_editable(&self) -> bool {
-        if self.primary_key {
-            return false;
-        }
-        match &self.kind {
-            GridKind::Leaf(LeafKind::Scalar(st)) => *st != ScalarType::Bytes,
-            GridKind::Leaf(LeafKind::Enum(_)) => true,
-            _ => false,
-        }
-    }
-
     pub fn type_label(&self) -> String {
         match &self.kind {
             GridKind::Leaf(LeafKind::Scalar(st)) => st.display_name().to_string(),
@@ -112,13 +81,6 @@ impl GridColumn {
                 },
                 _ => "list".to_string(),
             },
-        }
-    }
-
-    pub fn enum_schema(&self) -> Option<&EnumSchema> {
-        match &self.kind {
-            GridKind::Leaf(LeafKind::Enum(en)) => Some(en),
-            _ => None,
         }
     }
 }
@@ -144,13 +106,9 @@ pub fn build_grid_columns(table: &TableSchema) -> Vec<GridColumn> {
     let mut cols = Vec::new();
     for fc in flatten_fields(&table.fields, "", &[]) {
         let field = find_field_by_path(&table.fields, &fc.path);
-        let (export, desc, field_kind) = match field {
-            Some(f) => (f.export, f.desc.clone(), f.kind.clone()),
-            None => (
-                ExportTarget::Both,
-                String::new(),
-                FieldKind::Scalar(ScalarType::Int32),
-            ),
+        let (export, desc) = match field {
+            Some(f) => (f.export, f.desc.clone()),
+            None => (ExportTarget::Both, String::new()),
         };
         let sortable = match &fc.kind {
             LeafKind::Scalar(st) => !matches!(st, ScalarType::Bytes),
@@ -164,11 +122,9 @@ pub fn build_grid_columns(table: &TableSchema) -> Vec<GridColumn> {
             label: fc.path.join("."),
             kind: GridKind::Leaf(fc.kind.clone()),
             primary_key: fc.primary_key,
-            auto_increment: fc.auto_increment,
             export,
             desc,
             sortable,
-            field_kind,
         });
     }
     for f in &table.fields {
@@ -179,11 +135,9 @@ pub fn build_grid_columns(table: &TableSchema) -> Vec<GridColumn> {
                 label: f.name.clone(),
                 kind: GridKind::List(f.clone()),
                 primary_key: false,
-                auto_increment: false,
                 export: f.export,
                 desc: f.desc.clone(),
                 sortable: false,
-                field_kind: f.kind.clone(),
             });
         }
     }
@@ -497,13 +451,6 @@ mod tests {
                 .find(|c| c.label == "name")
                 .unwrap()
                 .sortable
-        );
-        assert!(
-            item_cols
-                .iter()
-                .find(|c| c.label == "id")
-                .unwrap()
-                .auto_increment
         );
         let tool = catalog.find_table("ToolTable").unwrap();
         let tool_cols = build_grid_columns(tool);

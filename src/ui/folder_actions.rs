@@ -4,8 +4,8 @@
 use gpui_kit::*;
 
 use super::app::LubanEvoApp;
-use super::components::CODE_FONT;
-use super::table_actions::{menu_divider, menu_item};
+use super::components::{CODE_FONT, popover_shadow};
+use super::menus::{menu_divider, menu_item};
 
 #[derive(Clone, Debug)]
 pub(crate) struct FolderContextMenu {
@@ -45,6 +45,9 @@ impl LubanEvoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.flush_pending_edits(cx) {
+            return;
+        }
         self.overlay = None;
         self.dialog = None;
         self.search.open = false;
@@ -130,13 +133,7 @@ impl LubanEvoApp {
             .border_color(p.border_strong)
             .rounded(px(9.))
             .overflow_hidden()
-            .shadow(vec![BoxShadow {
-                color: hsla(0.0, 0.0, 0.0, if p.dark { 0.46 } else { 0.17 }),
-                offset: point(px(0.), px(10.)),
-                blur_radius: px(30.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+            .shadow(popover_shadow(&p))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),

@@ -51,14 +51,6 @@ impl ExportTarget {
         }
     }
 
-    pub fn display_label(&self) -> &'static str {
-        match self {
-            Self::Client => "c (仅前端)",
-            Self::Server => "s (仅后端)",
-            Self::Both => "c,s (前后端)",
-        }
-    }
-
     pub fn includes_client(&self) -> bool {
         matches!(self, Self::Client | Self::Both)
     }
@@ -267,10 +259,6 @@ impl FilterOp {
             Self::In => "IN (属于集合)",
             Self::NotIn => "NOT IN (排除集合)",
         }
-    }
-
-    pub fn is_ordering(&self) -> bool {
-        matches!(self, Self::Gt | Self::Ge | Self::Lt | Self::Le)
     }
 
     pub fn is_set_op(&self) -> bool {
@@ -1878,10 +1866,10 @@ fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
 
 fn unquote_value(raw: &str) -> String {
     let t = raw.trim();
-    if t.len() >= 2
-        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
-    {
-        t[1..t.len() - 1].to_string()
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        t[1..t.len() - 1].replace("''", "'")
+    } else if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        t[1..t.len() - 1].replace("\"\"", "\"")
     } else {
         t.to_string()
     }

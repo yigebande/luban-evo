@@ -1,10 +1,8 @@
 //! 引用条件草稿模型：可视化条件构造器与 `RefSchema` 解析结果之间的转换。
 
-use crate::schema::{
-    FieldKind, FilterOp, FilterValue, RefFilter, RefSchema, ScalarType, TableSchema,
-};
+use crate::schema::{FieldKind, FilterOp, FilterValue, RefFilter, ScalarType, TableSchema};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterClauseDraft {
     pub column: String,
     pub op: FilterOp,
@@ -12,7 +10,7 @@ pub struct FilterClauseDraft {
     pub multi_values: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterDraft {
     pub clauses: Vec<FilterClauseDraft>,
 }
@@ -95,13 +93,12 @@ impl FilterDraft {
                 let vals: Vec<String> = c
                     .multi_values
                     .iter()
-                    .map(|v| v.trim())
-                    .filter(|v| !v.is_empty())
+                    .filter(|v| is_string || !v.trim().is_empty())
                     .map(|v| {
                         if is_string {
-                            format!("'{}'", v.replace('\'', ""))
+                            format!("'{}'", v.replace('\'', "''"))
                         } else {
-                            v.to_string()
+                            v.trim().to_string()
                         }
                     })
                     .collect();
@@ -115,12 +112,16 @@ impl FilterDraft {
                     vals.join(", ")
                 ));
             } else {
-                let val = c.single_value.trim();
+                let val = if is_string {
+                    c.single_value.as_str()
+                } else {
+                    c.single_value.trim()
+                };
                 if val.is_empty() && !is_string {
                     continue;
                 }
                 let formatted = if is_string {
-                    format!("'{}'", val.replace('\'', ""))
+                    format!("'{}'", val.replace('\'', "''"))
                 } else {
                     val.to_string()
                 };
@@ -145,11 +146,23 @@ pub fn default_value_for_field(f: &crate::schema::FieldSchema) -> String {
     }
 }
 
-pub fn field_filterable(table: &TableSchema, column: &str) -> bool {
-    table
-        .find_field(column)
-        .is_some_and(|f| !FilterOp::allowed_for_kind(&f.kind).is_empty())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
 
-#[allow(dead_code)]
-pub fn _ref_filter_type_check(_: &RefSchema) {}
+    #[test]
+    fn string_filter_roundtrip_keeps_quotes_and_padding() {
+        let catalog = crate::schema::SchemaCatalog::load(Path::new("protobuf"), "tables.proto")
+            .expect("proto 应合法");
+        let item = catalog.find_table("ItemTable").expect("ItemTable 应存在");
+
+        let quoted = FilterDraft::from_raw_str("name = 'O''Brien'", Some(item));
+        assert_eq!(quoted.clauses[0].single_value, "O'Brien");
+        assert_eq!(quoted.to_filter_expr(item), "name = 'O''Brien'");
+
+        let spaced = FilterDraft::from_raw_str("name = ' padded '", Some(item));
+        assert_eq!(spaced.clauses[0].single_value, " padded ");
+        assert_eq!(spaced.to_filter_expr(item), "name = ' padded '");
+    }
+}

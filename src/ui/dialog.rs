@@ -1,5 +1,6 @@
 //! 表头字段表单、引用条件构造器与所有配置弹窗（GPUI 视图 / 浮层）。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -10,7 +11,7 @@ use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog
 
 use super::app::{LubanEvoApp, MainView, Palette, WorkspaceDbMigration, export_colors};
 use super::components::{
-    BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header,
+    BackdropTarget, Button, CODE_FONT, icon, modal_backdrop, modal_card, overlay_header,
 };
 use super::field_form::{
     FieldDraft, FieldTypeChoice, describe_editable_type, describe_schema_type,
@@ -31,6 +32,7 @@ pub enum Dialog {
     AddObjectField(AddObjectFieldState),
     NewEnum(EnumFormState),
     NewObject(NewObjectState),
+    Help,
 }
 
 pub struct NewTableState {
@@ -149,6 +151,13 @@ fn apply_auto_increment_start(field: &mut EditableField, raw: &str) -> Result<()
     Ok(())
 }
 
+fn focus_form_name(form: &Entity<FieldForm>, window: &mut Window, cx: &mut Context<LubanEvoApp>) {
+    form.update(cx, |form, cx| {
+        form.name_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    });
+}
+
 // =========================================================================
 // FieldForm：可复用的表头字段表单实体
 // =========================================================================
@@ -211,6 +220,7 @@ impl ClauseEditor {
 }
 
 impl FieldForm {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -397,8 +407,12 @@ impl FieldForm {
     }
 
     fn set_ref_target(&mut self, name: &str) {
+        if self.draft.ref_table == name {
+            return;
+        }
         self.draft.ref_table = name.to_string();
         self.draft.filter = FilterDraft::default();
+        self.draft.original_filter = None;
         self.draft
             .normalize_excluding(&self.catalog, self.source_table.as_deref());
         self.clause_editor = None;
@@ -1074,11 +1088,15 @@ pub(crate) fn open_new_table_dialog(
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
+    if !app.flush_pending_edits(cx) {
+        return;
+    }
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("表名"));
     let row_name = cx.new(|cx| InputState::new(window, cx).placeholder("行结构名"));
     let list_field = cx.new(|cx| InputState::new(window, cx).placeholder("列表字段名"));
     let folder = cx.new(|cx| InputState::new(window, cx).placeholder("目录（可选）"));
     let desc = cx.new(|cx| InputState::new(window, cx).placeholder("说明（可选）"));
+    name.update(cx, |state, cx| state.focus(window, cx));
     app.dialog = Some(Dialog::NewTable(NewTableState {
         name,
         row_name,
@@ -1113,6 +1131,9 @@ pub(crate) fn open_new_folder_dialog(
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
+    if !app.flush_pending_edits(cx) {
+        return;
+    }
     let parent = normalize_folder(parent.unwrap_or(""));
     let name = cx.new(|cx| {
         InputState::new(window, cx).placeholder(if parent.is_empty() {
@@ -1259,6 +1280,7 @@ pub(crate) fn open_new_row_dialog(
     cx: &mut Context<LubanEvoApp>,
 ) {
     let pk_input = cx.new(|cx| InputState::new(window, cx).placeholder("主键值"));
+    pk_input.update(cx, |state, cx| state.focus(window, cx));
     app.dialog = Some(Dialog::NewRow(NewRowState {
         table_name: table_name.to_string(),
         pk_input,
@@ -1272,9 +1294,28 @@ pub(crate) fn open_add_field_dialog(
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
+    if !app.flush_pending_edits(cx) {
+        return;
+    }
     let Some(table) = app.active_table_schema() else {
         return;
     };
+    let has_pending_draft = app
+        .schema_drafts
+        .get(&table.name)
+        .is_some_and(|draft| draft.is_dirty());
+    if has_pending_draft && app.view == MainView::Table {
+        // 数据页「添加字段」原本立即写库，会静默冲掉同表尚未保存的结构草稿。
+        // 与其丢改动，不如带用户回到结构页，让本次添加也进入草稿，由用户显式保存。
+        app.view = MainView::Schema;
+        if let Some(super::tabs::WorkspaceTab::Table(state)) = app.tabs.get_mut(app.active_tab) {
+            state.view = MainView::Schema;
+        }
+        app.set_toast(
+            false,
+            "检测到未保存的表结构草稿，已切回表结构页；本次添加会先进入草稿。",
+        );
+    }
     let draft_mode =
         app.view == MainView::Schema && app.active_table.as_deref() == Some(table.name.as_str());
     if draft_mode {
@@ -1293,6 +1334,7 @@ pub(crate) fn open_add_field_dialog(
     let source = Some(table.name.clone());
     let form =
         cx.new(|cx| FieldForm::new(window, cx, number, false, true, catalog, palette, source));
+    focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::AddField(AddFieldState {
         table_name: table.name,
         form,
@@ -1339,6 +1381,7 @@ pub(crate) fn open_edit_field_dialog(
             Some(table_name.to_string()),
         )
     });
+    focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::EditField(EditFieldState {
         table_name: table_name.to_string(),
         field_name: field_name.to_string(),
@@ -1401,6 +1444,7 @@ pub(crate) fn open_add_object_field_dialog(
     let palette = app.palette;
     let form =
         cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, None));
+    focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::AddObjectField(AddObjectFieldState {
         object_name: obj.name.clone(),
         form,
@@ -1415,6 +1459,7 @@ pub(crate) fn open_new_object_dialog(
     cx: &mut Context<LubanEvoApp>,
 ) {
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("对象名"));
+    name.update(cx, |state, cx| state.focus(window, cx));
     app.dialog = Some(Dialog::NewObject(NewObjectState {
         name,
         fields: Vec::new(),
@@ -1459,6 +1504,7 @@ pub(crate) fn open_new_enum_dialog(
     cx: &mut Context<LubanEvoApp>,
 ) {
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("枚举名"));
+    name.update(cx, |state, cx| state.focus(window, cx));
     let variant = enum_variant_inputs(window, cx, "Unknown", "0");
     app.dialog = Some(Dialog::NewEnum(EnumFormState {
         original: None,
@@ -1486,6 +1532,7 @@ pub(crate) fn open_edit_enum_dialog(
         return;
     };
     let name = cx.new(|cx| InputState::new(window, cx).default_value(en.name.clone()));
+    name.update(cx, |state, cx| state.focus(window, cx));
     let mut variants = Vec::new();
     for (n, v) in &en.variants {
         variants.push(enum_variant_inputs(window, cx, n, &v.to_string()));
@@ -1525,6 +1572,7 @@ impl LubanEvoApp {
             Dialog::AddObjectField(d) => self.render_add_object_field_dialog(d, p, cx),
             Dialog::NewEnum(d) => self.render_enum_dialog(d, p, cx),
             Dialog::NewObject(d) => self.render_new_object_dialog(d, p, cx),
+            Dialog::Help => self.render_help_dialog(p, cx),
         };
         self.dialog = Some(dialog);
         Some(modal_backdrop(
@@ -1534,6 +1582,158 @@ impl LubanEvoApp {
             cx,
             card,
         ))
+    }
+
+    fn render_help_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let row = |label: &str, shortcut: &str| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .w_full()
+                .py(px(5.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.text2)
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(10.5))
+                        .text_color(p.text)
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.))
+                        .bg(p.header)
+                        .border_1()
+                        .border_color(p.border)
+                        .whitespace_nowrap()
+                        .child(shortcut.to_string()),
+                )
+        };
+        let section = |title: &str, rows: Vec<AnyElement>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.muted)
+                        .pb(px(2.))
+                        .child(title.to_string()),
+                )
+                .children(rows)
+        };
+
+        let common = section(
+            "通用与导航",
+            vec![
+                row("搜索全库主键 / name", "Ctrl+K").into_any_element(),
+                row("显示 / 隐藏侧栏", "Ctrl+B").into_any_element(),
+                row("显示 / 隐藏属性面板", "Ctrl+Shift+I").into_any_element(),
+                row("快捷键与关于", "F1").into_any_element(),
+            ],
+        );
+        let editing = section(
+            "编辑",
+            vec![
+                row("撤销行级编辑", "Ctrl+Z").into_any_element(),
+                row("重做行级编辑", "Ctrl+Shift+Z / Ctrl+Y").into_any_element(),
+                row("新增一行", "Ctrl+Enter").into_any_element(),
+                row("在当前筛选结果中上下选行", "↑ / ↓").into_any_element(),
+            ],
+        );
+        let tabs = section(
+            "标签页",
+            vec![
+                row("下一个 / 上一个标签", "Ctrl+Tab / Ctrl+Shift+Tab").into_any_element(),
+                row("关闭当前标签", "Ctrl+W").into_any_element(),
+                row("新建配置表", "Ctrl+N").into_any_element(),
+                row("新建目录", "Ctrl+Shift+N").into_any_element(),
+            ],
+        );
+        let tips = section(
+            "提示",
+            vec![
+                "双击单元格可直接编辑；引用、枚举、列表打开专用选择器。".into_any_element(),
+                "Esc 逐层关闭菜单 / 浮层 / 编辑状态；表结构改动需显式保存。".into_any_element(),
+                "导出的 c / s 范围可在状态栏或「构建」菜单切换。".into_any_element(),
+            ],
+        );
+
+        let card = modal_card("dialog-help", 640., p, cx)
+            .child(overlay_header(
+                "快捷键与关于",
+                "luban-evo 0.1.0 · Protobuf 表头 + SQLite 存储 + Rust GPUI 本地编辑",
+                p,
+            ))
+            .child(
+                div()
+                    .id("help-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .px_4()
+                    .py_4()
+                    .overflow_y_scroll()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap_6()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .flex_1()
+                                    .child(common)
+                                    .child(editing),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_4()
+                                    .flex_1()
+                                    .child(tabs)
+                                    .child(tips),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .px_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(
+                        Button::new("help-close")
+                            .primary()
+                            .small()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        modal_backdrop(
+            "help-backdrop",
+            BackdropTarget::Dialog,
+            p,
+            cx,
+            card.into_any_element(),
+        )
     }
 
     fn render_new_table_dialog(
@@ -1684,11 +1884,11 @@ impl LubanEvoApp {
                         .compact()
                         .label("移除")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Dialog::NewTable(d)) = this.dialog.as_mut() {
-                                if idx < d.fields.len() {
-                                    d.fields.remove(idx);
-                                    d.error = None;
-                                }
+                            if let Some(Dialog::NewTable(d)) = this.dialog.as_mut()
+                                && idx < d.fields.len()
+                            {
+                                d.fields.remove(idx);
+                                d.error = None;
                             }
                             cx.notify();
                         })),
@@ -1789,7 +1989,10 @@ impl LubanEvoApp {
                         .primary()
                         .small()
                         .label("创建配置表")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_new_table(cx))),
+                        .disabled(d.form.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_new_table(window, cx)),
+                        ),
                 ),
         );
         modal_card("dialog-new-table", 820., p, cx)
@@ -2124,7 +2327,7 @@ impl LubanEvoApp {
                         .primary()
                         .small()
                         .label("创建行")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_new_row(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.save_new_row(window, cx))),
                 ),
         );
         modal_card("dialog-new-row", 520., p, cx)
@@ -2140,14 +2343,6 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
-        if d.form.read(cx).changes_storage_type() {
-            body = body.child(
-                div()
-                    .text_color(p.warn)
-                    .text_size(px(11.))
-                    .child("改变类型会重置该列数据"),
-            );
-        }
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -2201,6 +2396,27 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        if d.form.read(cx).changes_storage_type() {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .bg(p.warn_soft)
+                    .px_3()
+                    .py_2()
+                    .text_color(p.warn)
+                    .text_size(px(11.))
+                    .child(icon(IconName::TriangleAlert, 13., p.warn))
+                    .child(if d.draft_mode {
+                        "字段类型已变更：保存表结构后，仅该字段的数据会被重置。"
+                    } else {
+                        "改变字段类型会重置该字段的数据；其他字段的数据会保留。"
+                    }),
+            );
+        }
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -2470,10 +2686,11 @@ impl LubanEvoApp {
                                 .compact()
                                 .label("×")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(Dialog::NewEnum(d)) = this.dialog.as_mut() {
-                                        if idx < d.variants.len() && d.variants.len() > 1 {
-                                            d.variants.remove(idx);
-                                        }
+                                    if let Some(Dialog::NewEnum(d)) = this.dialog.as_mut()
+                                        && idx < d.variants.len()
+                                        && d.variants.len() > 1
+                                    {
+                                        d.variants.remove(idx);
                                     }
                                     cx.notify();
                                 })),
@@ -2627,10 +2844,10 @@ impl LubanEvoApp {
                                 .compact()
                                 .label("移除")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(Dialog::NewObject(d)) = this.dialog.as_mut() {
-                                        if idx < d.fields.len() {
-                                            d.fields.remove(idx);
-                                        }
+                                    if let Some(Dialog::NewObject(d)) = this.dialog.as_mut()
+                                        && idx < d.fields.len()
+                                    {
+                                        d.fields.remove(idx);
                                     }
                                     cx.notify();
                                 })),
@@ -2730,7 +2947,10 @@ impl LubanEvoApp {
                         .primary()
                         .small()
                         .label("创建值对象")
-                        .on_click(cx.listener(|this, _, _, cx| this.save_new_object(cx))),
+                        .disabled(d.form.is_some())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_new_object(window, cx)),
+                        ),
                 ),
         );
         modal_card("dialog-new-object", 860., p, cx)
@@ -2753,9 +2973,10 @@ impl LubanEvoApp {
         let form =
             cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, None));
         if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
-            d.form = Some(form);
+            d.form = Some(form.clone());
             d.error = None;
         }
+        focus_form_name(&form, window, cx);
         cx.notify();
     }
 
@@ -2786,18 +3007,18 @@ impl LubanEvoApp {
         cx.notify();
     }
 
-    fn save_new_object(&mut self, cx: &mut Context<Self>) {
+    fn save_new_object(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::NewObject(d)) = self.dialog.as_ref() else {
             return;
         };
+        if d.form.is_some() {
+            return;
+        }
         let name = d.name.read(cx).value().trim().to_string();
         let fields = d.fields.clone();
         let mut error: Option<String> = None;
         let result: anyhow::Result<()> = (|| {
-            if let Err(err) = crate::proto_writer::validate_proto_type_name(&name, "值对象名称")
-            {
-                return Err(err);
-            }
+            crate::proto_writer::validate_proto_type_name(&name, "值对象名称")?;
             if fields.is_empty() {
                 anyhow::bail!("值对象至少需要一个字段");
             }
@@ -2829,7 +3050,7 @@ impl LubanEvoApp {
             return;
         }
         self.dialog = None;
-        self.view = super::app::MainView::Studio;
+        self.open_studio_tab(window, cx);
         self.studio_selected = Some(super::app::StudioSelection::Object(name.clone()));
         self.set_toast(
             false,
@@ -2948,9 +3169,10 @@ impl LubanEvoApp {
         let form =
             cx.new(|cx| FieldForm::new(window, cx, number, true, true, catalog, palette, None));
         if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
-            d.form = Some(form);
+            d.form = Some(form.clone());
             d.error = None;
         }
+        focus_form_name(&form, window, cx);
         cx.notify();
     }
 
@@ -3078,10 +3300,13 @@ impl LubanEvoApp {
         cx.notify();
     }
 
-    fn save_new_table(&mut self, cx: &mut Context<Self>) {
+    fn save_new_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
             return;
         };
+        if d.form.is_some() {
+            return;
+        }
         let table_name = d.name.read(cx).value().trim().to_string();
         let row_name = d.row_name.read(cx).value().trim().to_string();
         let list_field = d.list_field.read(cx).value().trim().to_string();
@@ -3146,15 +3371,9 @@ impl LubanEvoApp {
             return;
         }
         self.dialog = None;
-        self.active_table = Some(table_name.clone());
-        self.view = super::app::MainView::Table;
-        self.sort = None;
-        self.quick_filter.clear();
-        self.selected_pk = None;
-        self.inspector_open = false;
         self.overlay = None;
+        let _ = self.open_table_tab(&table_name, window, cx);
         self.locate_sidebar_table(&table_name);
-        self.reload_table();
         self.set_toast(
             false,
             format!(
@@ -3193,9 +3412,7 @@ impl LubanEvoApp {
                 self.dialog = None;
                 self.context_menu = None;
                 if was_active {
-                    self.active_table = Some(new_name.clone());
                     self.locate_sidebar_table(&new_name);
-                    self.reload_table();
                 }
                 self.set_toast(false, format!("已将 {old_name} 重命名为 {new_name}"));
             }
@@ -3216,7 +3433,6 @@ impl LubanEvoApp {
         if !d.referencing_tables.is_empty() {
             return;
         }
-        let was_active = self.active_table.as_deref() == Some(table_name.as_str());
         let mut workspace = self.workspace.clone();
         let result: anyhow::Result<()> = (|| {
             workspace.delete_table(&table_name)?;
@@ -3231,19 +3447,7 @@ impl LubanEvoApp {
             Ok(()) => {
                 self.dialog = None;
                 self.context_menu = None;
-                if was_active {
-                    self.sort = None;
-                    self.quick_filter.clear();
-                    self.quick_filter_input
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                    self.selected_pk = None;
-                    self.focus_field = None;
-                    self.inspector_open = false;
-                    self.reload_table();
-                    if let Some(active) = self.active_table.clone() {
-                        self.locate_sidebar_table(&active);
-                    }
-                }
+                self.remove_table_tabs(&table_name, window, cx);
                 self.set_toast(false, format!("已删除配置表 {table_name}"));
             }
             Err(err) => {
@@ -3255,7 +3459,7 @@ impl LubanEvoApp {
         cx.notify();
     }
 
-    fn save_new_row(&mut self, cx: &mut Context<Self>) {
+    fn save_new_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::NewRow(d)) = self.dialog.as_ref() else {
             return;
         };
@@ -3274,7 +3478,7 @@ impl LubanEvoApp {
             cx.notify();
             return;
         };
-        match self.insert_default_row(&table, Some(pk_json), cx) {
+        match self.insert_default_row(&table, Some(pk_json), window, cx) {
             Ok(pk) => {
                 self.dialog = None;
                 self.set_toast(false, format!("已新增行 #{pk}"));

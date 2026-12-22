@@ -1,9 +1,7 @@
 //! 表头字段草稿模型（与具体 UI 框架无关）：新建表、添加字段、定义值对象共用。
 
 use crate::proto_writer::{EditableField, EditableFieldType};
-use crate::schema::{
-    ExportTarget, FieldKind, FieldSchema, ListItemKind, ScalarType, SchemaCatalog,
-};
+use crate::schema::{ExportTarget, FieldKind, ListItemKind, ScalarType, SchemaCatalog};
 
 use super::filter_builder::FilterDraft;
 
@@ -52,10 +50,6 @@ impl FieldTypeChoice {
             Self::ListScalar | Self::ListEnum | Self::ListRef | Self::ListObject
         )
     }
-
-    pub fn is_ref(self) -> bool {
-        matches!(self, Self::Ref | Self::ListRef)
-    }
 }
 
 /// 字段草稿：在真正写入 proto 前允许用户反复调整（不会污染真实表头）。
@@ -70,6 +64,8 @@ pub struct FieldDraft {
     pub ref_field: String,
     pub ref_scalar: ScalarType,
     pub filter: FilterDraft,
+    /// 原始过滤表达式与解析后的子句快照；用户没改条件时原样写回，避免有损重写。
+    pub original_filter: Option<(String, FilterDraft)>,
     pub object_name: String,
     pub export: ExportTarget,
     pub desc: String,
@@ -77,7 +73,6 @@ pub struct FieldDraft {
     pub primary_key: bool,
     pub auto_increment: bool,
     pub auto_increment_start: i64,
-    pub error: Option<String>,
 }
 
 impl FieldDraft {
@@ -92,6 +87,7 @@ impl FieldDraft {
             ref_field: String::new(),
             ref_scalar: ScalarType::Int32,
             filter: FilterDraft::default(),
+            original_filter: None,
             object_name: String::new(),
             export: ExportTarget::Both,
             desc: String::new(),
@@ -99,7 +95,6 @@ impl FieldDraft {
             primary_key: false,
             auto_increment: false,
             auto_increment_start: 1,
-            error: None,
         }
     }
 
@@ -144,6 +139,9 @@ impl FieldDraft {
                 draft.ref_table = target_table.clone();
                 draft.ref_field = target_field.clone();
                 draft.filter = FilterDraft::from_raw_str(filter, catalog.find_table(target_table));
+                if !filter.trim().is_empty() {
+                    draft.original_filter = Some((filter.clone(), draft.filter.clone()));
+                }
             }
             EditableFieldType::Object(name) => {
                 draft.type_choice = FieldTypeChoice::Object;
@@ -168,6 +166,9 @@ impl FieldDraft {
                 draft.ref_table = target_table.clone();
                 draft.ref_field = target_field.clone();
                 draft.filter = FilterDraft::from_raw_str(filter, catalog.find_table(target_table));
+                if !filter.trim().is_empty() {
+                    draft.original_filter = Some((filter.clone(), draft.filter.clone()));
+                }
             }
             EditableFieldType::ListObject(name) => {
                 draft.type_choice = FieldTypeChoice::ListObject;
@@ -218,18 +219,17 @@ impl FieldDraft {
                     self.ref_field.clear();
                 }
             }
-            FieldTypeChoice::Object | FieldTypeChoice::ListObject => {
+            FieldTypeChoice::Object | FieldTypeChoice::ListObject
                 if !catalog
                     .value_objects
                     .iter()
-                    .any(|o| o.name == self.object_name)
-                {
-                    self.object_name = catalog
-                        .value_objects
-                        .first()
-                        .map(|o| o.name.clone())
-                        .unwrap_or_default();
-                }
+                    .any(|object| object.name == self.object_name) =>
+            {
+                self.object_name = catalog
+                    .value_objects
+                    .first()
+                    .map(|object| object.name.clone())
+                    .unwrap_or_default();
             }
             _ => {}
         }
@@ -372,7 +372,10 @@ impl FieldDraft {
         let Some(target) = catalog.find_table(&self.ref_table) else {
             return Err("尚未选择要引用的目标表".into());
         };
-        let expr = self.filter.to_filter_expr(target);
+        let expr = match &self.original_filter {
+            Some((raw, parsed)) if parsed == &self.filter => raw.trim().to_string(),
+            _ => self.filter.to_filter_expr(target),
+        };
         Ok((
             target.name.clone(),
             target.primary_key_field.clone(),
@@ -466,18 +469,6 @@ pub fn describe_schema_type(kind: &FieldKind) -> String {
             }
             ListItemKind::Object(obj) => format!("list<object {}>", obj.name),
         },
-    }
-}
-
-/// 只读读取字段的引用过滤表达式（Ref / ListRef）。
-pub fn ref_filter_raw(field: &FieldSchema) -> Option<String> {
-    match &field.kind {
-        FieldKind::Ref(r) => r.raw_filter.clone(),
-        FieldKind::List(item) => match item.as_ref() {
-            ListItemKind::Ref(r) => r.raw_filter.clone(),
-            _ => None,
-        },
-        _ => None,
     }
 }
 

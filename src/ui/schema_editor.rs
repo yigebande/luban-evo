@@ -224,12 +224,26 @@ impl LubanEvoApp {
         }
     }
 
-    pub(crate) fn open_table_structure(&mut self, table_name: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_table_structure(
+        &mut self,
+        table_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.catalog.find_table(table_name).is_none() {
+            return;
+        }
+        if !self.flush_pending_edits(cx) {
+            return;
+        }
+        if !self.open_table_tab(table_name, window, cx) {
             return;
         }
         self.view = MainView::Schema;
         self.active_table = Some(table_name.to_string());
+        if let Some(super::tabs::WorkspaceTab::Table(state)) = self.tabs.get_mut(self.active_tab) {
+            state.view = MainView::Schema;
+        }
         self.ensure_schema_draft(table_name);
         self.editing = None;
         self.overlay = None;

@@ -1,5 +1,6 @@
 //! 浮层：全库搜索、枚举 / 引用选择器、导出端菜单、列表编辑与标量输入。
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -11,7 +12,7 @@ use crate::storage::{GlobalSearchHit, RefCandidate};
 
 use super::app::LubanEvoApp;
 use super::components::{
-    BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header,
+    BackdropTarget, Button, CODE_FONT, icon, modal_backdrop, modal_card, overlay_header,
 };
 use super::item_editor::ListItemEditorState;
 use super::table_view::{
@@ -152,7 +153,7 @@ impl LubanEvoApp {
                         let mut b =
                             Button::new(SharedString::from(format!("enum-opt-{num}-{vname}")))
                                 .small()
-                                .label(format!("{}  {}", vname, format!("({num})")));
+                                .label(format!("{vname}  ({num})"));
                         b = if selected { b.primary() } else { b.ghost() };
                         let pk = pk.clone();
                         let path = path.clone();
@@ -349,75 +350,151 @@ impl LubanEvoApp {
             .id("search-results")
             .flex()
             .flex_col()
-            .gap_1()
-            .max_h(px(430.))
+            .gap(px(2.))
+            .max_h(px(420.))
             .overflow_y_scroll()
             .p_2();
         if query_empty {
             body = body.child(
                 div()
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .justify_center()
-                    .py_8()
-                    .text_color(p.muted)
-                    .child("搜索主键 ID 或 name"),
+                    .gap_2()
+                    .py(px(36.))
+                    .child(icon(IconName::Search, 24., p.muted))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text2)
+                            .child("搜索全库配置行的主键 ID 或名称"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child("例如输入 2001、Tool 或 金币"),
+                    ),
             );
         } else if hits.is_empty() {
             body = body.child(
                 div()
                     .flex()
-                    .justify_center()
-                    .py_8()
-                    .text_color(p.muted)
-                    .child("无匹配结果"),
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .py(px(36.))
+                    .child(icon(IconName::Search, 24., p.muted))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text2)
+                            .child("没有找到匹配的配置行"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child("试试更短的关键词，或检查拼写。"),
+                    ),
             );
         } else {
             for (idx, hit) in hits.iter().enumerate() {
-                let is_sel = idx == selected;
-                let t = hit.table_name.clone();
+                let is_selected = idx == selected;
+                let table = hit.table_name.clone();
                 let pk = hit.pk_display.clone();
-                body = body.child(
-                    div()
-                        .id(SharedString::from(format!("search-hit-{idx}")))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(is_sel, |el| el.bg(p.selected))
-                        .hover(|s| s.bg(p.hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.search.selected = idx;
-                            this.search.open = false;
-                            this.jump_to_row(&t, &pk, window, cx);
-                        }))
-                        // 结果只展示主键 ID 与 name（所属表不作为结果列显示）
-                        .child(
-                            div()
-                                .w(px(96.))
-                                .font_family(CODE_FONT)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.accent_text)
-                                .child(format!("#{}", hit.pk_display)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(hit.name.clone()),
-                        ),
-                );
+                let mut row = div()
+                    .id(SharedString::from(format!("search-hit-{idx}")))
+                    .relative()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .min_h(px(40.))
+                    .px_3()
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(is_selected, |el| el.bg(p.selected))
+                    .hover(move |style| style.bg(if is_selected { p.selected } else { p.hover }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.search.selected = idx;
+                        this.search.open = false;
+                        this.jump_to_row(&table, &pk, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(84.))
+                            .flex_none()
+                            .font_family(CODE_FONT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(11.5))
+                            .text_color(p.accent_text)
+                            .child(format!("#{}", hit.pk_display)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .text_color(p.text)
+                            .child(hit.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(1.))
+                            .w(px(176.))
+                            .flex_none()
+                            .child(
+                                div()
+                                    .font_family(CODE_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(p.text2)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(hit.table_name.clone()),
+                            )
+                            .when(!hit.folder.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(p.muted)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(hit.folder.clone()),
+                                )
+                            }),
+                    );
+                if is_selected {
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .bottom(px(6.))
+                            .left(px(1.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(p.accent),
+                    );
+                }
+                body = body.child(row);
             }
         }
 
-        let card = modal_card("search-card", 620., p, cx)
+        let result_count = if hits.is_empty() {
+            String::new()
+        } else {
+            format!("{} 条结果", hits.len())
+        };
+        let card = modal_card("search-card", 680., p, cx)
             .child(
                 div()
                     .flex()
@@ -427,12 +504,7 @@ impl LubanEvoApp {
                     .py_3()
                     .border_b_1()
                     .border_color(p.border)
-                    .child(
-                        div()
-                            .text_color(p.accent_text)
-                            .text_size(px(18.))
-                            .child("⌕"),
-                    )
+                    .child(icon(IconName::Search, 16., p.accent_text))
                     .child(
                         Input::new(&self.search_input)
                             .small()
@@ -448,16 +520,41 @@ impl LubanEvoApp {
                     .px_4()
                     .py_2()
                     .bg(p.header)
-                    .text_size(px(11.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.muted)
-                    .child(div().w(px(96.)).child("主键 ID"))
-                    .child(div().flex_1().child("名称 (name)")),
+                    .child(div().w(px(84.)).flex_none().child("主键 ID"))
+                    .child(div().flex_1().child("名称"))
+                    .child(
+                        div()
+                            .w(px(176.))
+                            .flex_none()
+                            .text_align(TextAlign::Right)
+                            .child("配置表"),
+                    ),
             )
             .child(body)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .child(div().child(result_count))
+                    .child(div().child("↑↓ 选择  ·  Enter 打开  ·  Esc 关闭")),
+            )
             .into_any_element();
         modal_backdrop("search-backdrop", BackdropTarget::Search, p, cx, card)
     }
-
     pub(crate) fn save_value_overlay(&mut self, cx: &mut Context<Self>) {
         let Some(Overlay::Value(v)) = &self.overlay else {
             return;
@@ -559,10 +656,10 @@ impl LubanEvoApp {
                             .compact()
                             .label("×")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(Overlay::List(l)) = this.overlay.as_mut() {
-                                    if idx < l.items.len() {
-                                        l.items.remove(idx);
-                                    }
+                                if let Some(Overlay::List(l)) = this.overlay.as_mut()
+                                    && idx < l.items.len()
+                                {
+                                    l.items.remove(idx);
                                 }
                                 cx.notify();
                             })),
@@ -809,14 +906,13 @@ impl LubanEvoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.flush_pending_edits(cx) {
+            return;
+        }
         let Some(table) = self.active_table_schema() else {
             return;
         };
-        let Some(row) = self
-            .rows
-            .iter()
-            .find(|r| super::table_view::row_pk_display(&table, r) == pk)
-        else {
+        let Some(row) = self.find_row(&table, pk) else {
             return;
         };
         let current = super::table_view::get_json_path(row, path)
@@ -853,17 +949,16 @@ impl LubanEvoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.flush_pending_edits(cx) {
+            return;
+        }
         let Some(table) = self.active_table_schema() else {
             return;
         };
         let Some(crate::schema::FieldKind::List(item_kind)) = Some(&field.kind) else {
             return;
         };
-        let Some(row) = self
-            .rows
-            .iter()
-            .find(|r| super::table_view::row_pk_display(&table, r) == pk)
-        else {
+        let Some(row) = self.find_row(&table, pk) else {
             return;
         };
         let items = super::table_view::get_json_path(row, &col.path)
