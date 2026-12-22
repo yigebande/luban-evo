@@ -2,7 +2,7 @@
 name = "luban-evo"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 description = "Protobuf-schema + SQLite-storage + Rust GPUI visual multidimensional table configuration toolchain"
 
 [dependencies]

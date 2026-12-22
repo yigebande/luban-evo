@@ -123,4 +123,6 @@ cargo test
 
 ## License
 
-[MIT](LICENSE) © 2026 Yigebande
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) © 2026 Yigebande
+
+本仓库采用由 MIT 派生、明确排除 Anthropic 的 `MITNC-1.0` 源码可用许可（source-available，非 OSI Open Source）；第三方依赖保留各自许可证。完整条款见 [LICENSE](LICENSE)，许可模板与说明见 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
