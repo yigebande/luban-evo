@@ -763,7 +763,7 @@ impl ConfigDb {
             return Ok(Vec::new());
         }
 
-        let rows = query_rows_conn(&self.conn, target, None, None)?;
+        let rows = query_rows_conn_inner(&self.conn, target, None, None, false)?;
         let mut out = Vec::new();
 
         for row_json in rows {
@@ -1978,6 +1978,16 @@ pub fn query_rows_conn(
     where_clause: Option<&str>,
     sort_by: Option<(&str, SortDir)>,
 ) -> Result<Vec<JsonValue>> {
+    query_rows_conn_inner(conn, table, where_clause, sort_by, true)
+}
+
+fn query_rows_conn_inner(
+    conn: &Connection,
+    table: &TableSchema,
+    where_clause: Option<&str>,
+    sort_by: Option<(&str, SortDir)>,
+    include_repeated: bool,
+) -> Result<Vec<JsonValue>> {
     let main_cols = flatten_fields(&table.fields, "", &[]);
     let cols_sql: Vec<String> = main_cols
         .iter()
@@ -2018,8 +2028,12 @@ pub fn query_rows_conn(
     let mut rows = stmt.query([])?;
 
     // 一次扫完所有 repeated 子表并按父主键分组，避免每行 × 每个列表字段反复 prepare / query。
-    let child_fields = list_fields(table);
-    let child_maps = child_fields
+    let child_fields = if include_repeated {
+        list_fields(table)
+    } else {
+        Vec::new()
+    };
+    let mut child_maps = child_fields
         .iter()
         .map(|(field, item_kind)| load_list_children(conn, &table.name, field, item_kind))
         .collect::<Result<Vec<_>>>()?;
@@ -2041,10 +2055,10 @@ pub fn query_rows_conn(
         let pk = pk_val.ok_or_else(|| anyhow!("读取表 {} 主键失败", table.name))?;
 
         let pk_key = format_pk_plain(&pk);
-        for ((field, _), grouped) in child_fields.iter().zip(child_maps.iter()) {
+        for ((field, _), grouped) in child_fields.iter().zip(child_maps.iter_mut()) {
             obj.insert(
                 field.name.clone(),
-                JsonValue::Array(grouped.get(&pk_key).cloned().unwrap_or_default()),
+                JsonValue::Array(grouped.remove(&pk_key).unwrap_or_default()),
             );
         }
 

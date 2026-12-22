@@ -1067,6 +1067,23 @@ impl Render for FieldForm {
             .child(Input::new(&self.desc_input).small().w(px(340.)));
         root = root.child(options);
 
+        if self.original.is_some() && self.changes_storage_type() {
+            root = root.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .bg(p.warn_soft)
+                    .px_3()
+                    .py_2()
+                    .text_color(p.warn)
+                    .text_size(px(11.))
+                    .child(icon(IconName::TriangleAlert, 13., p.warn))
+                    .child("字段类型已变更：保存后仅该字段的数据会被重置，其他字段的数据保留。"),
+            );
+        }
         if let Some(err) = &self.error {
             root = root.child(
                 div()
@@ -2396,27 +2413,6 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
-        if d.form.read(cx).changes_storage_type() {
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .rounded(px(6.))
-                    .bg(p.warn_soft)
-                    .px_3()
-                    .py_2()
-                    .text_color(p.warn)
-                    .text_size(px(11.))
-                    .child(icon(IconName::TriangleAlert, 13., p.warn))
-                    .child(if d.draft_mode {
-                        "字段类型已变更：保存表结构后，仅该字段的数据会被重置。"
-                    } else {
-                        "改变字段类型会重置该字段的数据；其他字段的数据会保留。"
-                    }),
-            );
-        }
         if let Some(err) = &d.error {
             body = body.child(
                 div()

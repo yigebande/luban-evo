@@ -38,6 +38,36 @@ impl TableSchemaDraft {
         self.error = None;
     }
 
+    /// 表说明 / 导出端等元数据变更只改 proto 字段属性，不应让已打开的草稿判废。
+    /// 以字段编号做三方合并：未改动的字段取新底稿；用户改过其它属性时仍跟随新导出端；
+    /// 用户明确改过的导出端保留草稿值。最后把底稿推进到最新已保存状态。
+    pub fn rebase_metadata(&mut self, fresh: &TableSchemaDraft) {
+        let old_by_number: std::collections::BTreeMap<u32, &EditableField> = self
+            .original_fields
+            .iter()
+            .map(|field| (field.number, field))
+            .collect();
+        let new_by_number: std::collections::BTreeMap<u32, &EditableField> = fresh
+            .original_fields
+            .iter()
+            .map(|field| (field.number, field))
+            .collect();
+        for field in &mut self.fields {
+            let (Some(old), Some(new)) = (
+                old_by_number.get(&field.number),
+                new_by_number.get(&field.number),
+            ) else {
+                continue;
+            };
+            if field == *old {
+                *field = (*new).clone();
+            } else if field.export == old.export {
+                field.export = new.export;
+            }
+        }
+        self.original_fields = fresh.original_fields.clone();
+    }
+
     pub fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|field| field.name == name)
     }
@@ -138,6 +168,35 @@ mod tests {
         d.reset();
         assert_eq!(names(&d), vec!["a", "b", "c"]);
     }
+
+    #[test]
+    fn metadata_rebase_preserves_pending_fields_and_adopts_new_export() {
+        let mut d = draft(&["a", "b"]);
+        d.fields[1].name = "renamed".to_string();
+
+        let mut fresh = draft(&["a", "b"]);
+        fresh.original_fields[0].export = ExportTarget::Server;
+        fresh.fields[0].export = ExportTarget::Server;
+        fresh.original_fields[1].export = ExportTarget::Client;
+        fresh.fields[1].export = ExportTarget::Client;
+
+        d.rebase_metadata(&fresh);
+        assert_eq!(d.original_fields, fresh.original_fields);
+        assert_eq!(d.fields[0].export, ExportTarget::Server);
+        assert_eq!(d.fields[1].name, "renamed");
+        assert_eq!(d.fields[1].export, ExportTarget::Client);
+        assert!(d.is_dirty());
+
+        let mut explicit_export = draft(&["a", "b"]);
+        explicit_export.fields[0].export = ExportTarget::Client;
+        explicit_export.rebase_metadata(&fresh);
+        assert_eq!(explicit_export.fields[0].export, ExportTarget::Client);
+        assert!(explicit_export.is_dirty());
+
+        let mut untouched = draft(&["a", "b"]);
+        untouched.rebase_metadata(&fresh);
+        assert!(!untouched.is_dirty());
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +280,19 @@ impl LubanEvoApp {
             .is_some_and(|draft| draft.original_fields == fresh.original_fields);
         if !keep_pending {
             self.schema_drafts.insert(table_name.to_string(), fresh);
+        }
+    }
+
+    /// 元数据-only 保存成功后刷新草稿底稿，保留未保存的字段编辑。
+    pub(crate) fn rebase_schema_drafts_after_metadata(&mut self) {
+        let table_names = self.schema_drafts.keys().cloned().collect::<Vec<_>>();
+        for table_name in table_names {
+            let Some(fresh) = TableSchemaDraft::from_workspace(&self.workspace, &table_name) else {
+                continue;
+            };
+            if let Some(draft) = self.schema_drafts.get_mut(&table_name) {
+                draft.rebase_metadata(&fresh);
+            }
         }
     }
 

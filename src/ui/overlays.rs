@@ -55,6 +55,7 @@ pub struct ValueInputState {
     pub scalar: ScalarType,
     pub input: Entity<InputState>,
     pub error: Option<String>,
+    _sub: Subscription,
 }
 
 pub struct ListEditorState {
@@ -344,6 +345,7 @@ impl LubanEvoApp {
         let p = self.palette;
         let hits: Vec<GlobalSearchHit> = self.search.hits.clone();
         let selected = self.search.selected;
+        let search_scroll = self.search.scroll.clone();
         let query_empty = self.search_input.read(cx).value().trim().is_empty();
 
         let mut body = div()
@@ -353,6 +355,7 @@ impl LubanEvoApp {
             .gap(px(2.))
             .max_h(px(420.))
             .overflow_y_scroll()
+            .track_scroll(&search_scroll)
             .p_2();
         if query_empty {
             body = body.child(
@@ -374,6 +377,22 @@ impl LubanEvoApp {
                             .text_size(px(10.5))
                             .text_color(p.muted)
                             .child("例如输入 2001、Tool 或 金币"),
+                    ),
+            );
+        } else if self.search.pending {
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .py(px(36.))
+                    .child(icon(IconName::Search, 24., p.muted))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text2)
+                            .child("正在搜索…"),
                     ),
             );
         } else if hits.is_empty() {
@@ -928,7 +947,6 @@ impl LubanEvoApp {
                 this.save_value_overlay(cx);
             }
         });
-        self._subs.push(sub);
         self.overlay = Some(Overlay::Value(ValueInputState {
             table_name: table.name,
             pk: pk.to_string(),
@@ -937,6 +955,7 @@ impl LubanEvoApp {
             scalar,
             input,
             error: None,
+            _sub: sub,
         }));
         cx.notify();
     }

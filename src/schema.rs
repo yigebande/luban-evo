@@ -1828,18 +1828,49 @@ fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
     let mut items = Vec::new();
     let mut cur = String::new();
     let mut in_quote: Option<char> = None;
+    let mut quoted = false;
+    let mut closed_quote = false;
+    let mut chars = inner.chars().peekable();
 
-    for ch in inner.chars() {
+    while let Some(ch) = chars.next() {
         if let Some(q) = in_quote {
             if ch == q {
-                in_quote = None;
+                // SQL 风格双写引号：'' → '，"" → "；单行字面量与 unquote_value 保持一致。
+                if chars.peek() == Some(&q) {
+                    cur.push(q);
+                    chars.next();
+                } else {
+                    in_quote = None;
+                    closed_quote = true;
+                }
             } else {
                 cur.push(ch);
             }
             continue;
         }
+        if closed_quote {
+            if ch == ',' {
+                if cur.is_empty() {
+                    bail!("列表中存在空元素: '{rhs}'");
+                }
+                items.push(cur.clone());
+                cur.clear();
+                quoted = false;
+                closed_quote = false;
+            } else if !ch.is_whitespace() {
+                bail!("引号包裹的值后存在多余字符: '{rhs}'");
+            }
+            continue;
+        }
         match ch {
-            '\'' | '"' => in_quote = Some(ch),
+            '\'' | '"' => {
+                if !cur.trim().is_empty() {
+                    bail!("引号前存在多余字符: '{rhs}'");
+                }
+                cur.clear();
+                in_quote = Some(ch);
+                quoted = true;
+            }
             ',' => {
                 let v = cur.trim().to_string();
                 if v.is_empty() {
@@ -1847,6 +1878,7 @@ fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
                 }
                 items.push(v);
                 cur.clear();
+                quoted = false;
             }
             _ => cur.push(ch),
         }
@@ -1854,7 +1886,7 @@ fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
     if in_quote.is_some() {
         bail!("列表中引号未闭合: '{rhs}'");
     }
-    let last = cur.trim().to_string();
+    let last = if quoted { cur } else { cur.trim().to_string() };
     if !last.is_empty() {
         items.push(last);
     }

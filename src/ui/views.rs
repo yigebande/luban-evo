@@ -312,6 +312,23 @@ impl LubanEvoApp {
             );
 
         // ---------------- 筛选 / 排序 / 密度工具条 ----------------
+        let visible_rows = self.visible_row_count();
+        let row_meta = if visible_rows == self.total_rows {
+            format!(
+                "{} 列 · {} 行 · 主键 {}",
+                layout.len(),
+                self.total_rows,
+                table.primary_key_field
+            )
+        } else {
+            format!(
+                "{} 列 · 筛选 {} / {} 行 · 主键 {}",
+                layout.len(),
+                visible_rows,
+                self.total_rows,
+                table.primary_key_field
+            )
+        };
         let mut filter_row = div()
             .flex()
             .flex_row()
@@ -327,15 +344,10 @@ impl LubanEvoApp {
             )
             .child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px(11.5))
                     .text_color(p.muted)
                     .whitespace_nowrap()
-                    .child(format!(
-                        "{} 列 · {} 行 · 主键 {}",
-                        layout.len(),
-                        self.total_rows,
-                        table.primary_key_field
-                    )),
+                    .child(row_meta),
             );
         if let Some(sort) = self.sort.clone() {
             let arrow = match sort.dir {
@@ -355,7 +367,7 @@ impl LubanEvoApp {
                     .rounded(px(4.))
                     .bg(p.accent_soft)
                     .text_color(p.accent_text)
-                    .text_size(px(10.5))
+                    .text_size(px(11.))
                     .cursor_pointer()
                     .hover(move |style| style.bg(p.selected))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -376,7 +388,7 @@ impl LubanEvoApp {
         filter_row = filter_row.child(
             div()
                 .ml_auto()
-                .text_size(px(10.5))
+                .text_size(px(11.))
                 .text_color(p.muted)
                 .whitespace_nowrap()
                 .child("双击单元格编辑  ·  ↑↓ 选行"),
@@ -401,7 +413,7 @@ impl LubanEvoApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_size(px(10.))
+                    .text_size(px(10.5))
                     .font_family(CODE_FONT)
                     .text_color(p.muted)
                     .border_r_1()
@@ -454,6 +466,12 @@ impl LubanEvoApp {
                     .cursor_pointer()
                     .rounded(px(4.))
                     .hover(move |style| style.text_color(p.accent_text))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| TextTooltip {
+                            text: "点击排序：升序 → 降序 → 取消",
+                        })
+                        .into()
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_sort(&col_name, cx);
                     }));
@@ -492,7 +510,7 @@ impl LubanEvoApp {
                 .child(
                     div()
                         .font_family(CODE_FONT)
-                        .text_size(px(9.5))
+                        .text_size(px(10.))
                         .text_color(efg)
                         .child(format!("{} ▾", col.export.as_str())),
                 );
@@ -520,7 +538,7 @@ impl LubanEvoApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(9.5))
+                                    .text_size(px(10.5))
                                     .text_color(p.muted)
                                     .font_family(CODE_FONT)
                                     .overflow_hidden()
@@ -731,7 +749,7 @@ impl LubanEvoApp {
                 .border_r_1()
                 .border_color(p.border)
                 .cursor_pointer()
-                .text_size(px(10.))
+                .text_size(px(10.5))
                 .font_family(CODE_FONT)
                 .text_color(if is_selected { p.accent_text } else { p.muted })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -789,9 +807,6 @@ impl LubanEvoApp {
                         | GridKind::Leaf(LeafKind::Scalar(ScalarType::Bool))
                 );
 
-            let cell_value = get_json_path(row, &col.path)
-                .cloned()
-                .unwrap_or(JsonValue::Null);
             let kind_for_click = col.kind.clone();
             let col_for_picker = col.clone();
             let pk_for_click = pk.clone();
@@ -803,8 +818,6 @@ impl LubanEvoApp {
             } else {
                 None
             };
-            let cell_value_for_click = cell_value.clone();
-
             row_el = row_el.child(
                 div()
                     .id(SharedString::from(format!("cell-{row_index}-{col_index}")))
@@ -827,13 +840,7 @@ impl LubanEvoApp {
                         if dbl && !is_pk {
                             match &kind_for_click {
                                 GridKind::Leaf(LeafKind::Scalar(ScalarType::Bool)) => {
-                                    let next = !cell_value_for_click.as_bool().unwrap_or(false);
-                                    this.commit_cell_value(
-                                        &pk_for_click,
-                                        &path_for_click,
-                                        JsonValue::Bool(next),
-                                        cx,
-                                    );
+                                    this.toggle_bool_cell(&pk_for_click, &path_for_click, cx);
                                     return;
                                 }
                                 GridKind::Leaf(LeafKind::Scalar(ScalarType::Bytes)) => {}
@@ -1222,7 +1229,7 @@ impl LubanEvoApp {
                 .bg(p.panel)
                 .border_b_1()
                 .border_color(p.border)
-                .cursor_pointer()
+                .cursor(CursorStyle::OpenHand)
                 .hover(move |style| style.bg(p.header))
                 .on_drag(
                     SchemaFieldDragPayload {
@@ -1301,9 +1308,16 @@ impl LubanEvoApp {
                                 )
                                 .child(
                                     div()
+                                        .id(SharedString::from(format!("schema-tag-{idx}")))
                                         .font_family(CODE_FONT)
-                                        .text_size(px(10.))
+                                        .text_size(px(10.5))
                                         .text_color(p.muted)
+                                        .tooltip(|_, cx| {
+                                            cx.new(|_| TextTooltip {
+                                                text: "Protobuf 字段标签（tag），重排 / 改名时不变",
+                                            })
+                                            .into()
+                                        })
                                         .child(format!("#{}", field.number)),
                                 )
                                 .child(badges),
@@ -1353,9 +1367,13 @@ impl LubanEvoApp {
                                 .ghost()
                                 .small()
                                 .compact()
-                                .icon(IconName::Trash)
+                                .icon(if field.primary_key {
+                                    IconName::Lock
+                                } else {
+                                    IconName::Trash
+                                })
                                 .label(if field.primary_key {
-                                    "主键"
+                                    "不可删"
                                 } else {
                                     "删除"
                                 })
@@ -1569,32 +1587,28 @@ impl LubanEvoApp {
                         ),
                         _ => json_val_plain(&value),
                     };
+                    let is_string = matches!(scalar, ScalarType::String);
+                    let text_element = div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .when(is_string, |el| el.whitespace_normal().line_clamp(4))
+                        .when(!is_string, |el| el.text_ellipsis().whitespace_nowrap())
+                        .text_size(px(12.))
+                        .font_family(if is_string { UI_FONT } else { CODE_FONT })
+                        .text_color(if text.is_empty() { p.muted } else { p.text })
+                        .child(if text.is_empty() {
+                            "（空）".to_string()
+                        } else {
+                            text
+                        });
                     let mut row_el = div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .gap_2()
                         .min_w_0()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .text_size(px(12.))
-                                .font_family(if matches!(scalar, ScalarType::String) {
-                                    UI_FONT
-                                } else {
-                                    CODE_FONT
-                                })
-                                .text_color(if text.is_empty() { p.muted } else { p.text })
-                                .child(if text.is_empty() {
-                                    "（空）".to_string()
-                                } else {
-                                    text
-                                }),
-                        );
+                        .child(text_element);
                     if !leaf.field.primary_key {
                         if *scalar == ScalarType::Bytes {
                             row_el = row_el
@@ -1617,12 +1631,7 @@ impl LubanEvoApp {
                                 let path = path.clone();
                                 row_el = row_el.child(chip.on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.commit_cell_value(
-                                            &pk,
-                                            &path,
-                                            JsonValue::Bool(boolean),
-                                            cx,
-                                        );
+                                        this.set_bool_cell(&pk, &path, boolean, cx);
                                     },
                                 )));
                             }
@@ -2266,7 +2275,7 @@ impl LubanEvoApp {
                                     .text_size(px(10.))
                                     .text_color(p.muted)
                                     .child(format!(
-                                        "{} · {}",
+                                        "{} 对象 · {} 枚举",
                                         catalog.value_objects.len(),
                                         catalog.enums.len()
                                     )),

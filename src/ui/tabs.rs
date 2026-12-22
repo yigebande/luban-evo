@@ -210,7 +210,6 @@ impl LubanEvoApp {
             self.schema_field_drop = None;
             self.editing = None;
             self.table_desc_edit = None;
-            self.reload_table();
             cx.notify();
         }
     }
@@ -282,7 +281,6 @@ impl LubanEvoApp {
         self.schema_field_drop = None;
         self.editing = None;
         self.table_desc_edit = None;
-        self.reload_table();
         cx.notify();
     }
 
@@ -500,9 +498,9 @@ impl LubanEvoApp {
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded(px(4.))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(5.))
                         .cursor_pointer()
                         .text_color(p.muted)
                         .hover(move |style| style.bg(p.hover).text_color(p.text))
@@ -527,7 +525,7 @@ impl LubanEvoApp {
             tabs = tabs.child(tab);
         }
 
-        let new_table = icon_button("tab-new-table", "新建配置表", p)
+        let new_table = icon_button("tab-new-table", "新建配置表  Ctrl+N", p)
             .on_click(cx.listener(|this, _, window, cx| {
                 super::dialog::open_new_table_dialog(this, window, cx);
             }))

@@ -303,7 +303,7 @@ impl LubanEvoApp {
                             .px(px(12.))
                             .pt(px(5.))
                             .pb(px(2.))
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.muted)
                             .child(*title),
@@ -397,7 +397,7 @@ fn app_menu_item(
         item = item.child(
             div()
                 .font_family(CODE_FONT)
-                .text_size(px(10.))
+                .text_size(px(10.5))
                 .text_color(p.muted)
                 .child(shortcut.to_string()),
         );

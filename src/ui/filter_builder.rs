@@ -164,5 +164,12 @@ mod tests {
         let spaced = FilterDraft::from_raw_str("name = ' padded '", Some(item));
         assert_eq!(spaced.clauses[0].single_value, " padded ");
         assert_eq!(spaced.to_filter_expr(item), "name = ' padded '");
+
+        let set = FilterDraft::from_raw_str("name IN ('O''Brien', ' padded ')", Some(item));
+        assert_eq!(
+            set.clauses[0].multi_values,
+            vec!["O'Brien".to_string(), " padded ".to_string()]
+        );
+        assert_eq!(set.to_filter_expr(item), "name IN ('O''Brien', ' padded ')");
     }
 }
