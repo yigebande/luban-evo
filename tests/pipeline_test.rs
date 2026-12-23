@@ -68,7 +68,7 @@ fn test_topological_order_and_full_pipeline() {
     assert_eq!(tools_before[0]["tool_id"], 1);
     assert_eq!(tools_before[0]["item_id"], 2001);
 
-    // 新增第二条 Tool（省略 tool_id）-> 自增为 2；删除 2 后再新增 -> AUTOINCREMENT 不复用 2，分配为 3
+    // 新增第二条 Tool（省略 tool_id）-> 2；删除 2 后再新增 -> 允许回收低地址空洞，再次分配 2
     let pk2 = db
         .upsert_row(
             &catalog,
@@ -85,7 +85,7 @@ fn test_topological_order_and_full_pipeline() {
             &json!({ "item_id": 2001, "durability": 250, "buff_id": 3001 }),
         )
         .unwrap();
-    assert_eq!(pk3, 3);
+    assert_eq!(pk3, 2);
 
     // 显式指定 tool_id=1 进行原地更新
     let pk1_upd = db
@@ -120,7 +120,7 @@ fn test_topological_order_and_full_pipeline() {
     assert_eq!(decoded_tools["tools"][0]["item_id"], 2001);
     assert_eq!(decoded_tools["tools"][0]["durability"], 160);
     assert_eq!(decoded_tools["tools"][0]["buff_id"], 3001);
-    assert_eq!(decoded_tools["tools"][1]["tool_id"], 3);
+    assert_eq!(decoded_tools["tools"][1]["tool_id"], 2);
 
     let decoded_tasks = inspect_bytes(&catalog, "TaskTable", &tmp.join("TaskTable.bytes")).unwrap();
     assert_eq!(decoded_tasks["tasks"][0]["condition"]["min_level"], 5);

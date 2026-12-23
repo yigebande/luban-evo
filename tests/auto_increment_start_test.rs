@@ -1,4 +1,4 @@
-//! 自增主键起点：空库初始化、已有库迁移、增加起点与不回退既有序列。
+//! 稀疏自增主键：起点是下限，分配时从最小已用键开始寻找第一个空闲值。
 
 use std::path::{Path, PathBuf};
 
@@ -76,7 +76,7 @@ fn start_is_applied_to_empty_schema_and_roundtrips_through_proto() {
 }
 
 #[test]
-fn start_survives_schema_migration_and_never_rewinds_existing_ids() {
+fn start_survives_migration_and_sparse_allocation_fills_lowest_gap() {
     let (dir, db_path) = temp_workspace("existing");
     let catalog = SchemaCatalog::load(&dir, "tables.proto").unwrap();
     let mut db = seeded_file_db(&catalog, &db_path);
@@ -103,7 +103,7 @@ fn start_survives_schema_migration_and_never_rewinds_existing_ids() {
         .unwrap();
     assert_eq!(pk, json!(5001));
 
-    // 把起点调低不能回退已经用过的序号，也不能复用已有的主键。
+    // 调低起点后仍从现有最小主键搜索，优先填补低地址空洞，而不是继续严格加一。
     let mut lower_workspace = ProtoWorkspace::from_catalog(&raised);
     set_item_start(&mut lower_workspace, Some(10));
     let lowered = lower_workspace
@@ -115,7 +115,7 @@ fn start_survives_schema_migration_and_never_rewinds_existing_ids() {
     let pk = db
         .upsert_row(&lowered, "ItemTable", &new_item_row("不能回退"))
         .unwrap();
-    assert_eq!(pk, json!(5002));
+    assert_eq!(pk, json!(1004));
 
     // 调高起点不需要重建数据：sync_schema 也应把下界抬高到配置值。
     let mut higher_workspace = ProtoWorkspace::from_catalog(&lowered);
@@ -133,7 +133,7 @@ fn start_survives_schema_migration_and_never_rewinds_existing_ids() {
 }
 
 #[test]
-fn schema_migration_keeps_autoincrement_sequence_after_deleting_highest_row() {
+fn migration_keeps_sparse_allocation_semantics_after_deleting_highest_row() {
     let (dir, db_path) = temp_workspace("deleted_highest");
     let catalog = SchemaCatalog::load(&dir, "tables.proto").unwrap();
     let mut db = seeded_file_db(&catalog, &db_path);
@@ -149,8 +149,7 @@ fn schema_migration_keeps_autoincrement_sequence_after_deleting_highest_row() {
     assert_eq!(pk, json!(5000));
     db.delete_row(&raised, "ItemTable", "5000").unwrap();
 
-    // 再次迁移（例如把起点调低）时，旧 sqlite_sequence=5000 必须保留，
-    // 不能因为当前最大主键是 2002 就回到 2003。
+    // 删除 5000 后再次迁移：分配器忽略历史 sqlite_sequence，从最小主键 1001 向上找洞。
     let mut lower_workspace = ProtoWorkspace::from_catalog(&raised);
     set_item_start(&mut lower_workspace, Some(10));
     let lowered = lower_workspace
@@ -159,9 +158,9 @@ fn schema_migration_keeps_autoincrement_sequence_after_deleting_highest_row() {
     db.migrate_table_schema(&raised, &lowered, "ItemTable")
         .unwrap();
     let pk = db
-        .upsert_row(&lowered, "ItemTable", &new_item_row("迁移后不复用"))
+        .upsert_row(&lowered, "ItemTable", &new_item_row("迁移后填洞"))
         .unwrap();
-    assert_eq!(pk, json!(5001));
+    assert_eq!(pk, json!(1004));
     db.validate_all(&lowered).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
