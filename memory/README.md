@@ -20,3 +20,4 @@
 - [2026-12-23：直接改 Proto 自动对账（不再重编 / 坏索引修复 / 保数据迁移）+ 表内嵌套定义（枚举与对象树）](./2026-12-23-proto-auto-reconcile-and-nested-types.md)
 - [2026-12-23：属性抽屉就地编辑（标量输入框 / 枚举下拉 + 滚动条）、四分类类型下拉搜索、表结构拖动排序滑动动画](./2026-12-23-inspector-inline-enum-and-type-dropdown.md)
 - [2026-12-23：字段表单与表结构操作列对齐、类型下拉改为不撑高弹窗的延迟浮层](./2026-12-23-form-alignment-and-dropdown-overlay.md)
+- [2026-12-23：固定双栏字段弹窗、长结果滚动条与属性抽屉嵌套滚动隔离](./2026-12-23-fixed-field-canvas-and-nested-scroll-isolation.md)
