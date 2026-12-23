@@ -335,12 +335,17 @@ impl LubanEvoApp {
     }
 
     /// 表结构或数据迁移后，所有标签里的行级撤销快照都可能失效，统一清空。
-    pub(crate) fn clear_all_row_history(&mut self) {
-        self.undo.clear();
+    /// 只清空指定表的行级撤销历史；其它表的快照仍与新 Schema 兼容，保留。
+    pub(crate) fn clear_row_history_for_table(&mut self, table_name: &str) {
         for tab in &mut self.tabs {
-            if let WorkspaceTab::Table(state) = tab {
+            if let WorkspaceTab::Table(state) = tab
+                && state.table == table_name
+            {
                 state.undo.clear();
             }
+        }
+        if self.active_table.as_deref() == Some(table_name) {
+            self.undo.clear();
         }
     }
 

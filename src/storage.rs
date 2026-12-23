@@ -3,7 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{Connection, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 
 use crate::schema::{
@@ -320,6 +320,9 @@ impl ConfigDb {
             changed_table.to_string(),
             transform_rows_for_changed_schema(old_table, new_table, old_rows, &defaults),
         );
+        // sqlite_sequence 可能高于当前最大主键（例如删除了最高行）；重建前先记录，
+        // 回灌后恢复下界，避免 AUTOINCREMENT 在迁移后复用已用过的编号。
+        let old_sequences = read_auto_increment_sequences(&self.conn)?;
 
         self.conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
         let result: Result<Vec<String>> = (|| {
@@ -341,6 +344,7 @@ impl ConfigDb {
                     }
                 }
             }
+            restore_auto_increment_sequences(&tx, new_catalog, &old_sequences)?;
             validate_all_tx(&tx, new_catalog)?;
             tx.commit()?;
             Ok(ddl_log)
@@ -1237,6 +1241,64 @@ fn ensure_auto_increment_start(conn: &Connection, table: &TableSchema) -> Result
     Ok(())
 }
 
+fn read_auto_increment_sequences(conn: &Connection) -> Result<BTreeMap<String, i64>> {
+    let mut sequences = BTreeMap::new();
+    if !table_exists(conn, "sqlite_sequence")? {
+        return Ok(sequences);
+    }
+    let mut stmt = conn.prepare("SELECT name, seq FROM sqlite_sequence")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+    })?;
+    for row in rows {
+        let (name, seq) = row?;
+        sequences.insert(name, seq);
+    }
+    Ok(sequences)
+}
+
+/// 迁移回灌后恢复 AUTOINCREMENT 序号下界：不低于旧序号、当前最大主键与配置起点。
+fn restore_auto_increment_sequences(
+    conn: &Connection,
+    catalog: &SchemaCatalog,
+    old_sequences: &BTreeMap<String, i64>,
+) -> Result<()> {
+    if !table_exists(conn, "sqlite_sequence")? {
+        return Ok(());
+    }
+    for table in &catalog.tables {
+        if !table.primary_key_auto_increment {
+            continue;
+        }
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                [&table.name],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let target = current
+            .unwrap_or(0)
+            .max(old_sequences.get(&table.name).copied().unwrap_or(0))
+            .max(table.primary_key_auto_increment_start.saturating_sub(1));
+        if target <= 0 || current.is_some_and(|seq| seq >= target) {
+            continue;
+        }
+        if current.is_some() {
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
+                params![target, &table.name],
+            )?;
+        } else {
+            conn.execute(
+                "INSERT INTO sqlite_sequence(name, seq) VALUES (?1, ?2)",
+                params![&table.name, target],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn same_field_storage_shape(old: &FieldSchema, new: &FieldSchema) -> bool {
     same_storage_kind(&old.kind, &new.kind)
 }
@@ -2022,66 +2084,110 @@ fn query_rows_conn_inner(
         sql.push_str(&format!(r#" ORDER BY "{}" ASC"#, table.primary_key_field));
     }
 
-    let mut stmt = conn
-        .prepare(&sql)
-        .with_context(|| format!("执行查询失败: {sql}"))?;
-    let mut rows = stmt.query([])?;
+    let has_where = where_clause.is_some_and(|w| !w.trim().is_empty());
+    // 先读完主查询并收集命中父主键；释放 statement 后再按主键集合读取子表，
+    // 不把原始 WHERE 二次嵌入子查询（注释 / UNION / 非确定函数都只求值一次）。
+    let (pending, matched_keys) = {
+        let mut stmt = conn
+            .prepare(&sql)
+            .with_context(|| format!("执行查询失败: {sql}"))?;
+        let mut rows = stmt.query([])?;
+        let mut pending: Vec<(JsonMap<String, JsonValue>, String)> = Vec::new();
+        let mut matched_keys: Vec<SqlValue> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut obj = JsonMap::new();
+            let mut pk_val: Option<SqlValue> = None;
+            for (i, col) in main_cols.iter().enumerate() {
+                let v: SqlValue = row.get(i)?;
+                if col.primary_key {
+                    pk_val = Some(v.clone());
+                }
+                let jv = sql_to_json(&col.kind, &v)?;
+                insert_json_path(&mut obj, &col.path, jv);
+            }
+            let pk = pk_val.ok_or_else(|| anyhow!("读取表 {} 主键失败", table.name))?;
+            if has_where {
+                matched_keys.push(pk.clone());
+            }
+            pending.push((obj, format_pk_plain(&pk)));
+        }
+        (pending, matched_keys)
+    };
+    if pending.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    // 一次扫完所有 repeated 子表并按父主键分组，避免每行 × 每个列表字段反复 prepare / query。
+    // 一次扫描（或按命中父主键分块）读取每个 repeated 子表并按父主键分组，
+    // 避免每行 × 每个列表字段反复 prepare / query。
     let child_fields = if include_repeated {
         list_fields(table)
     } else {
         Vec::new()
     };
+    let parent_keys = has_where.then_some(matched_keys.as_slice());
     let mut child_maps = child_fields
         .iter()
-        .map(|(field, item_kind)| load_list_children(conn, &table.name, field, item_kind))
+        .map(|(field, item_kind)| load_list_children(conn, table, parent_keys, field, item_kind))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let mut obj = JsonMap::new();
-        let mut pk_val: Option<SqlValue> = None;
-
-        for (i, col) in main_cols.iter().enumerate() {
-            let v: SqlValue = row.get(i)?;
-            if col.primary_key {
-                pk_val = Some(v.clone());
-            }
-            let jv = sql_to_json(&col.kind, &v)?;
-            insert_json_path(&mut obj, &col.path, jv);
-        }
-
-        let pk = pk_val.ok_or_else(|| anyhow!("读取表 {} 主键失败", table.name))?;
-
-        let pk_key = format_pk_plain(&pk);
+    let mut out = Vec::with_capacity(pending.len());
+    for (mut obj, pk_key) in pending {
         for ((field, _), grouped) in child_fields.iter().zip(child_maps.iter_mut()) {
             obj.insert(
                 field.name.clone(),
                 JsonValue::Array(grouped.remove(&pk_key).unwrap_or_default()),
             );
         }
-
         out.push(JsonValue::Object(obj));
     }
-
     Ok(out)
 }
 
 fn load_list_children(
     conn: &Connection,
-    parent_table: &str,
+    parent_table: &TableSchema,
+    parent_keys: Option<&[SqlValue]>,
     field: &FieldSchema,
     item_kind: &ListItemKind,
 ) -> Result<HashMap<String, Vec<JsonValue>>> {
-    let child = child_table_name(parent_table, &field.name);
+    let child = child_table_name(&parent_table.name, &field.name);
     let mut grouped: HashMap<String, Vec<JsonValue>> = HashMap::new();
+    match parent_keys {
+        Some([]) => {}
+        Some(keys) => {
+            // 分块绑定父主键，避免 SQLite 变量上限；块内每个父行的子项仍保持 _seq 顺序。
+            for chunk in keys.chunks(400) {
+                load_child_chunk(conn, &child, Some(chunk), item_kind, &mut grouped)?;
+            }
+        }
+        None => load_child_chunk(conn, &child, None, item_kind, &mut grouped)?,
+    }
+    Ok(grouped)
+}
+
+fn load_child_chunk(
+    conn: &Connection,
+    child: &str,
+    parent_keys: Option<&[SqlValue]>,
+    item_kind: &ListItemKind,
+    grouped: &mut HashMap<String, Vec<JsonValue>>,
+) -> Result<()> {
+    let filter_sql = match parent_keys {
+        Some(keys) => format!(
+            r#" WHERE "_parent_id" IN ({})"#,
+            vec!["?"; keys.len()].join(", ")
+        ),
+        None => String::new(),
+    };
     match item_kind {
         ListItemKind::Scalar(scalar) => {
             let mut stmt = conn.prepare(&format!(
-                r#"SELECT "_parent_id", "value" FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#
+                r#"SELECT "_parent_id", "value" FROM "{child}"{filter_sql} ORDER BY "_parent_id", "_seq" ASC"#
             ))?;
-            let mut rows = stmt.query([])?;
+            let mut rows = match parent_keys {
+                Some(keys) => stmt.query(params_from_iter(keys.iter()))?,
+                None => stmt.query([])?,
+            };
             while let Some(row) = rows.next()? {
                 let parent: SqlValue = row.get(0)?;
                 let value: SqlValue = row.get(1)?;
@@ -2093,9 +2199,12 @@ fn load_list_children(
         }
         ListItemKind::Enum(enumeration) => {
             let mut stmt = conn.prepare(&format!(
-                r#"SELECT "_parent_id", "value" FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#
+                r#"SELECT "_parent_id", "value" FROM "{child}"{filter_sql} ORDER BY "_parent_id", "_seq" ASC"#
             ))?;
-            let mut rows = stmt.query([])?;
+            let mut rows = match parent_keys {
+                Some(keys) => stmt.query(params_from_iter(keys.iter()))?,
+                None => stmt.query([])?,
+            };
             while let Some(row) = rows.next()? {
                 let parent: SqlValue = row.get(0)?;
                 let value: SqlValue = row.get(1)?;
@@ -2107,9 +2216,12 @@ fn load_list_children(
         }
         ListItemKind::Ref(reference) => {
             let mut stmt = conn.prepare(&format!(
-                r#"SELECT "_parent_id", "value" FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#
+                r#"SELECT "_parent_id", "value" FROM "{child}"{filter_sql} ORDER BY "_parent_id", "_seq" ASC"#
             ))?;
-            let mut rows = stmt.query([])?;
+            let mut rows = match parent_keys {
+                Some(keys) => stmt.query(params_from_iter(keys.iter()))?,
+                None => stmt.query([])?,
+            };
             while let Some(row) = rows.next()? {
                 let parent: SqlValue = row.get(0)?;
                 let value: SqlValue = row.get(1)?;
@@ -2126,10 +2238,13 @@ fn load_list_children(
                 .map(|column| format!(r#""{}""#, column.col_name))
                 .collect();
             let mut stmt = conn.prepare(&format!(
-                r#"SELECT "_parent_id", {} FROM "{child}" ORDER BY "_parent_id", "_seq" ASC"#,
+                r#"SELECT "_parent_id", {} FROM "{child}"{filter_sql} ORDER BY "_parent_id", "_seq" ASC"#,
                 sub_cols_sql.join(", ")
             ))?;
-            let mut rows = stmt.query([])?;
+            let mut rows = match parent_keys {
+                Some(keys) => stmt.query(params_from_iter(keys.iter()))?,
+                None => stmt.query([])?,
+            };
             while let Some(row) = rows.next()? {
                 let parent: SqlValue = row.get(0)?;
                 let mut item = JsonMap::new();
@@ -2144,7 +2259,7 @@ fn load_list_children(
             }
         }
     }
-    Ok(grouped)
+    Ok(())
 }
 
 fn extract_json_path<'a>(root: &'a JsonValue, path: &[String]) -> Option<&'a JsonValue> {

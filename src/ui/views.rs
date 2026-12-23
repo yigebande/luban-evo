@@ -93,7 +93,12 @@ fn icon_action(
     }
 }
 
-fn table_crumb(table: &TableSchema, p: Palette) -> AnyElement {
+fn table_crumb(
+    table: &TableSchema,
+    p: Palette,
+    schema_view: bool,
+    cx: &mut Context<LubanEvoApp>,
+) -> AnyElement {
     let mut crumbs = div()
         .flex()
         .flex_row()
@@ -114,7 +119,13 @@ fn table_crumb(table: &TableSchema, p: Palette) -> AnyElement {
                 .child(icon(IconName::ChevronRight, 11., p.muted));
         }
     }
-    crumbs
+    let mut table_label = div()
+        .id("crumb-table-label")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.))
+        .rounded(px(4.))
         .child(icon(IconName::Table2, 13., p.text2))
         .child(
             div()
@@ -124,8 +135,22 @@ fn table_crumb(table: &TableSchema, p: Palette) -> AnyElement {
                 .text_color(p.text)
                 .whitespace_nowrap()
                 .child(table.name.clone()),
-        )
-        .into_any_element()
+        );
+    if schema_view {
+        table_label = table_label
+            .cursor_pointer()
+            .hover(move |style| style.bg(p.hover))
+            .tooltip(|_, cx| {
+                cx.new(|_| TextTooltip {
+                    text: "返回数据视图",
+                })
+                .into()
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_table_data_view(cx);
+            }));
+    }
+    crumbs.child(table_label).into_any_element()
 }
 
 impl LubanEvoApp {
@@ -190,7 +215,7 @@ impl LubanEvoApp {
         let table_name = table.name.clone();
 
         // ---------------- 上下文标题：面包屑 + 表说明 + 上下文动作 ----------------
-        let crumbs = table_crumb(&table, p);
+        let crumbs = table_crumb(&table, p, false, cx);
 
         let desc_element = if let Some(input) = self
             .table_desc_edit
@@ -312,8 +337,15 @@ impl LubanEvoApp {
             );
 
         // ---------------- 筛选 / 排序 / 密度工具条 ----------------
+        let compact_toolbar = window.viewport_size().width < px(1320.);
         let visible_rows = self.visible_row_count();
-        let row_meta = if visible_rows == self.total_rows {
+        let row_meta = if compact_toolbar {
+            if visible_rows == self.total_rows {
+                format!("{} 行 · 主键 {}", self.total_rows, table.primary_key_field)
+            } else {
+                format!("筛选 {} / {} 行", visible_rows, self.total_rows)
+            }
+        } else if visible_rows == self.total_rows {
             format!(
                 "{} 列 · {} 行 · 主键 {}",
                 layout.len(),
@@ -335,12 +367,13 @@ impl LubanEvoApp {
             .items_center()
             .gap_2()
             .w_full()
+            .when(compact_toolbar, |el| el.flex_wrap())
             .child(
                 Input::new(&self.quick_filter_input)
                     .small()
                     .cleanable(true)
                     .prefix(icon(IconName::Search, 13., p.muted))
-                    .w(px(236.)),
+                    .w(px(if compact_toolbar { 176. } else { 236. })),
             )
             .child(
                 div()
@@ -385,14 +418,16 @@ impl LubanEvoApp {
                     .child(format!("按 {} {arrow}  ·  清除", sort.col_name)),
             );
         }
-        filter_row = filter_row.child(
-            div()
-                .ml_auto()
-                .text_size(px(11.))
-                .text_color(p.muted)
-                .whitespace_nowrap()
-                .child("双击单元格编辑  ·  ↑↓ 选行"),
-        );
+        if !compact_toolbar {
+            filter_row = filter_row.child(
+                div()
+                    .ml_auto()
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .whitespace_nowrap()
+                    .child("双击单元格编辑  ·  ↑↓ 选行"),
+            );
+        }
 
         // ---------------- 表头 ----------------
         let sort_snapshot = self.sort.clone();
@@ -668,7 +703,6 @@ impl LubanEvoApp {
                     ),
             );
 
-        let _ = window;
         div()
             .flex()
             .flex_col()
@@ -976,7 +1010,7 @@ impl LubanEvoApp {
             .gap_2()
             .min_w_0()
             .flex_1()
-            .child(table_crumb(&table, p))
+            .child(table_crumb(&table, p, true, cx))
             .child(tag("表结构", p.accent_soft, p.accent_text, &p));
         if dirty {
             title = title.child(tag("未保存", p.warn_soft, p.warn, &p));

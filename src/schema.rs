@@ -295,7 +295,7 @@ impl FilterOp {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnumSchema {
     pub name: String,
     pub full_name: String,
@@ -393,7 +393,7 @@ impl EnumSchema {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FilterClause {
     pub column: String,
     pub op: FilterOp,
@@ -417,13 +417,13 @@ impl FilterClause {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RefFilter {
     pub raw_expr: String,
     pub clauses: Vec<FilterClause>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RefSchema {
     pub scalar_type: ScalarType,
     pub target_table: String,
@@ -432,14 +432,14 @@ pub struct RefSchema {
     pub filter: Option<RefFilter>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ObjectSchema {
     pub name: String,
     pub full_name: String,
     pub fields: Vec<FieldSchema>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ListItemKind {
     Scalar(ScalarType),
     Enum(EnumSchema),
@@ -447,7 +447,7 @@ pub enum ListItemKind {
     Object(ObjectSchema),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FieldKind {
     Scalar(ScalarType),
     Enum(EnumSchema),
@@ -456,7 +456,7 @@ pub enum FieldKind {
     List(Box<ListItemKind>),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FieldSchema {
     pub name: String,
     pub number: u32,
@@ -469,7 +469,7 @@ pub struct FieldSchema {
     pub kind: FieldKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TableSchema {
     pub name: String,
     pub desc: String,
@@ -1555,9 +1555,18 @@ pub fn parse_ref_filter(
     target_table: &TableSchema,
     raw_expr: &str,
 ) -> Result<RefFilter> {
-    let raw_clauses = split_and_clauses(raw_expr).with_context(|| {
-        format!("{source_table}.{source_field} 的过滤条件 '{raw_expr}' 语法错误")
-    })?;
+    let raw_clauses = split_and_clauses(raw_expr)
+        // 旧文件里可能用过 `\'` / `\"` 转义；严格 SQL 双写解析失败时回退兼容扫描。
+        .or_else(|strict_err| {
+            if raw_expr.contains('\\') {
+                split_and_clauses_legacy(raw_expr).map_err(|_| strict_err)
+            } else {
+                Err(strict_err)
+            }
+        })
+        .with_context(|| {
+            format!("{source_table}.{source_field} 的过滤条件 '{raw_expr}' 语法错误")
+        })?;
     if raw_clauses.is_empty() {
         bail!("{source_table}.{source_field} 的过滤条件不能为空");
     }
@@ -1581,6 +1590,14 @@ pub fn parse_ref_filter(
 }
 
 fn split_and_clauses(raw: &str) -> Result<Vec<String>> {
+    split_and_clauses_with(raw, false)
+}
+
+fn split_and_clauses_legacy(raw: &str) -> Result<Vec<String>> {
+    split_and_clauses_with(raw, true)
+}
+
+fn split_and_clauses_with(raw: &str, allow_backslash_escape: bool) -> Result<Vec<String>> {
     let chars: Vec<char> = raw.chars().collect();
     let len = chars.len();
     let mut clauses = Vec::new();
@@ -1593,7 +1610,8 @@ fn split_and_clauses(raw: &str) -> Result<Vec<String>> {
         let ch = chars[i];
         if let Some(q) = in_quote {
             cur.push(ch);
-            if ch == '\\' && i + 1 < len {
+            // 字符串统一使用 SQL 风格双写引号（'' / ""）；反斜杠是普通字符。
+            if allow_backslash_escape && ch == '\\' && i + 1 < len {
                 i += 1;
                 cur.push(chars[i]);
             } else if ch == q {
@@ -1850,9 +1868,7 @@ fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
         }
         if closed_quote {
             if ch == ',' {
-                if cur.is_empty() {
-                    bail!("列表中存在空元素: '{rhs}'");
-                }
+                // 已闭合引号内的空串是合法值（如 IN ('', 'a')）；未加引号的空元素在下方拒绝。
                 items.push(cur.clone());
                 cur.clear();
                 quoted = false;
@@ -1887,7 +1903,7 @@ fn parse_paren_list(rhs: &str) -> Result<Vec<String>> {
         bail!("列表中引号未闭合: '{rhs}'");
     }
     let last = if quoted { cur } else { cur.trim().to_string() };
-    if !last.is_empty() {
+    if quoted || !last.is_empty() {
         items.push(last);
     }
     if items.is_empty() {

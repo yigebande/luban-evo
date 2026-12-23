@@ -45,6 +45,12 @@ pub struct RefPicker {
     pub filter_text: Option<String>,
     pub candidates: Vec<RefCandidate>,
     pub current: String,
+    pub search: String,
+    /// 与 `candidates` 对齐的小写检索键（主键 / 显示名 / 摘要），打开时算一次。
+    pub search_keys: Vec<String>,
+    pub search_input: Entity<InputState>,
+    pub scroll: ScrollHandle,
+    pub(crate) _sub: Subscription,
 }
 
 pub struct ValueInputState {
@@ -66,6 +72,8 @@ pub struct ListEditorState {
     pub item_kind: ListItemKind,
     pub items: Vec<JsonValue>,
     pub add_input: Option<Entity<InputState>>,
+    pub ref_candidates: Vec<RefCandidate>,
+    pub ref_candidate_total: usize,
     pub error: Option<String>,
 }
 
@@ -76,6 +84,19 @@ pub enum Overlay {
     Value(ValueInputState),
     List(ListEditorState),
     ListItem(Box<ListItemEditorState>),
+}
+
+/// 引用选择器 / 列表引用候选的本地检索键：打开时预计算，避免每键对每候选重复 lowercase。
+pub(crate) fn ref_candidate_search_key(candidate: &RefCandidate) -> String {
+    format!(
+        "{}\n{}\n{}",
+        candidate.pk_display, candidate.display_name, candidate.extra_summary
+    )
+    .to_lowercase()
+}
+
+pub(crate) fn ref_search_key_matches(search_key: &str, query_lower: &str) -> bool {
+    query_lower.is_empty() || search_key.contains(query_lower)
 }
 
 impl LubanEvoApp {
@@ -194,19 +215,88 @@ impl LubanEvoApp {
                         }
                         _ => format!("→ {}.{}", m.target_table, m.target_field),
                     };
-                    let candidates = m.candidates.clone();
+                    let search_query = m.search.trim().to_lowercase();
+                    let total = m.candidates.len();
                     let current = m.current.clone();
+                    let search_input = m.search_input.clone();
+                    let scroll = m.scroll.clone();
+                    let matched_total = m
+                        .search_keys
+                        .iter()
+                        .filter(|key| ref_search_key_matches(key, &search_query))
+                        .count();
+                    let mut candidates: Vec<RefCandidate> = m
+                        .candidates
+                        .iter()
+                        .zip(m.search_keys.iter())
+                        .filter(|(_, key)| ref_search_key_matches(key, &search_query))
+                        .take(200)
+                        .map(|(candidate, _)| candidate.clone())
+                        .collect();
+                    // 当前值超出前 200 时仍置顶显示，避免用户看不到“当前选中”是哪一项。
+                    let mut current_pinned = false;
+                    if search_query.is_empty()
+                        && !current.is_empty()
+                        && !candidates.iter().any(|c| c.pk_display == current)
+                        && let Some(pos) = m.candidates.iter().position(|c| c.pk_display == current)
+                    {
+                        candidates.insert(0, m.candidates[pos].clone());
+                        current_pinned = true;
+                    }
                     let mut list = div()
                         .id("ref-picker-list")
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_h_0()
+                        .max_h(px(340.))
                         .overflow_y_scroll()
+                        .track_scroll(&scroll)
                         .p_3()
                         .gap_1();
+                    if total > 0 {
+                        let range = if matched_total > 200 {
+                            if search_query.is_empty() {
+                                if current_pinned {
+                                    format!(
+                                        "共 {total} 个候选 · 仅显示前 200 个（当前值已置顶），请输入主键或名称缩小范围"
+                                    )
+                                } else {
+                                    format!(
+                                        "共 {total} 个候选 · 仅显示前 200 个，请输入主键或名称缩小范围"
+                                    )
+                                }
+                            } else {
+                                format!(
+                                    "匹配 {matched_total} 个 · 仅显示前 200 个，请继续输入缩小范围"
+                                )
+                            }
+                        } else if search_query.is_empty() {
+                            format!("共 {total} 个候选")
+                        } else {
+                            format!("匹配 {matched_total} / {total} 个候选")
+                        };
+                        list = list.child(
+                            div()
+                                .px_1()
+                                .pb_1()
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(range),
+                        );
+                    }
                     if candidates.is_empty() {
-                        list = list.child(div().text_color(p.warn).child("无可用候选"));
+                        list = list.child(
+                            div()
+                                .px_1()
+                                .py_2()
+                                .text_color(if total == 0 { p.warn } else { p.muted })
+                                .child(if total == 0 {
+                                    "无可用候选"
+                                } else {
+                                    "没有匹配的候选"
+                                }),
+                        );
                     }
                     for c in candidates {
                         let selected = c.pk_display == current;
@@ -240,6 +330,18 @@ impl LubanEvoApp {
                     }
                     let card = modal_card("overlay-ref-card", 480., p, cx)
                         .child(overlay_header(title, subtitle, p))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(icon(IconName::Search, 14., p.muted))
+                                .child(Input::new(&search_input).small().cleanable(true).w_full()),
+                        )
                         .child(list)
                         .child(
                             div()
@@ -324,6 +426,8 @@ impl LubanEvoApp {
                     m.item_kind.clone(),
                     m.items.clone(),
                     m.add_input.clone(),
+                    m.ref_candidates.clone(),
+                    m.ref_candidate_total,
                     m.error.clone(),
                     p,
                     cx,
@@ -608,6 +712,8 @@ impl LubanEvoApp {
         item_kind: ListItemKind,
         items: Vec<JsonValue>,
         add_input: Option<Entity<InputState>>,
+        ref_candidates: Vec<RefCandidate>,
+        ref_candidate_total: usize,
         error: Option<String>,
         p: super::app::Palette,
         cx: &mut Context<Self>,
@@ -735,13 +841,9 @@ impl LubanEvoApp {
                 }
                 add_area = add_area.child(chips);
             }
-            ListItemKind::Ref(r) => {
-                let cands = self
-                    .db
-                    .query_ref_candidates(&self.catalog, r)
-                    .unwrap_or_default();
+            ListItemKind::Ref(_) => {
                 let mut chips = div().flex().flex_wrap().gap_1();
-                for c in cands.into_iter().take(24) {
+                for c in ref_candidates {
                     let label = if c.display_name.is_empty() {
                         format!("#{}", c.pk_display)
                     } else {
@@ -761,7 +863,16 @@ impl LubanEvoApp {
                             })),
                     );
                 }
-                add_area = add_area.child(chips);
+                add_area = add_area
+                    .child(chips)
+                    .when(ref_candidate_total > 24, |area| {
+                        area.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(format!("仅显示前 24 / 共 {ref_candidate_total} 个候选")),
+                        )
+                    });
             }
             ListItemKind::Object(obj) => {
                 let obj_name = obj.name.clone();
@@ -989,6 +1100,22 @@ impl LubanEvoApp {
         } else {
             None
         };
+        let mut ref_candidates = Vec::new();
+        let mut ref_candidate_total = 0;
+        if let ListItemKind::Ref(reference) = item_kind.as_ref() {
+            match self.db.query_ref_candidates(&self.catalog, reference) {
+                Ok(mut candidates) => {
+                    ref_candidate_total = candidates.len();
+                    candidates.truncate(24);
+                    ref_candidates = candidates;
+                }
+                Err(err) => {
+                    self.set_toast(true, format!("读取引用候选失败：{err:#}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         self.overlay = Some(Overlay::List(ListEditorState {
             table_name: table.name,
             pk: pk.to_string(),
@@ -997,6 +1124,8 @@ impl LubanEvoApp {
             item_kind: item_kind.as_ref().clone(),
             items,
             add_input,
+            ref_candidates,
+            ref_candidate_total,
             error: None,
         }));
         self.selected_pk = Some(pk.to_string());
@@ -1016,5 +1145,33 @@ pub(crate) fn pretty_item_kind(kind: &ListItemKind) -> String {
             r.target_field
         ),
         ListItemKind::Object(o) => format!("list<object {}>", o.name),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ref_candidate_search_key, ref_search_key_matches};
+    use crate::storage::RefCandidate;
+    use serde_json::json;
+
+    fn candidate() -> RefCandidate {
+        RefCandidate {
+            pk_json: json!(2001),
+            pk_display: "2001".to_string(),
+            display_name: "精钢矿镐".to_string(),
+            extra_summary: "Tool · Blue".to_string(),
+        }
+    }
+
+    #[test]
+    fn ref_candidate_filter_matches_pk_name_summary_and_is_case_insensitive() {
+        let candidate = candidate();
+        let key = ref_candidate_search_key(&candidate);
+        assert!(ref_search_key_matches(&key, ""));
+        assert!(ref_search_key_matches(&key, "200"));
+        assert!(ref_search_key_matches(&key, "矿镐"));
+        assert!(ref_search_key_matches(&key, "tool"));
+        assert!(ref_search_key_matches(&key, "blue"));
+        assert!(!ref_search_key_matches(&key, "不存在"));
     }
 }

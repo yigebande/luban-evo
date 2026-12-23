@@ -1948,11 +1948,8 @@ impl LubanEvoApp {
                                     .ghost()
                                     .small()
                                     .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(Dialog::NewTable(d)) = this.dialog.as_mut() {
-                                            d.form = None;
-                                        }
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_new_table_field_form(window, cx);
                                     })),
                             )
                             .child(
@@ -1960,9 +1957,9 @@ impl LubanEvoApp {
                                     .primary()
                                     .small()
                                     .label("添加此字段")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_new_table_field(cx)),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_new_table_field(window, cx)
+                                    })),
                             ),
                     ),
             );
@@ -2883,11 +2880,8 @@ impl LubanEvoApp {
                                     .ghost()
                                     .small()
                                     .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(Dialog::NewObject(d)) = this.dialog.as_mut() {
-                                            d.form = None;
-                                        }
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_new_object_field_form(window, cx);
                                     })),
                             )
                             .child(
@@ -2895,11 +2889,9 @@ impl LubanEvoApp {
                                     .primary()
                                     .small()
                                     .label("保存字段")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.save_new_object_field(cx)
-                                        }),
-                                    ),
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_new_object_field(window, cx)
+                                    })),
                             ),
                     ),
             );
@@ -2976,12 +2968,32 @@ impl LubanEvoApp {
         cx.notify();
     }
 
-    fn save_new_object_field(&mut self, cx: &mut Context<Self>) {
+    fn focus_new_object_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::NewObject(d)) = self.dialog.as_ref() {
+            d.name.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    pub(crate) fn cancel_new_object_field_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
+            d.form = None;
+            d.error = None;
+        }
+        self.focus_new_object_name(window, cx);
+        cx.notify();
+    }
+
+    fn save_new_object_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::NewObject(d)) = self.dialog.as_ref() else {
             return;
         };
         let Some(form) = d.form.clone() else { return };
         let result = form.read(cx).to_editable(&self.catalog, cx);
+        let mut saved = false;
         match result {
             Ok(field) => {
                 if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
@@ -2989,6 +3001,7 @@ impl LubanEvoApp {
                     d.form = None;
                     d.error = None;
                 }
+                saved = true;
             }
             Err(err) => {
                 if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
@@ -2999,6 +3012,9 @@ impl LubanEvoApp {
                     cx.notify();
                 });
             }
+        }
+        if saved {
+            self.focus_new_object_name(window, cx);
         }
         cx.notify();
     }
@@ -3247,7 +3263,26 @@ impl LubanEvoApp {
         cx.notify();
     }
 
-    fn save_new_table_field(&mut self, cx: &mut Context<Self>) {
+    fn focus_new_table_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Dialog::NewTable(d)) = self.dialog.as_ref() {
+            d.name.update(cx, |input, cx| input.focus(window, cx));
+        }
+    }
+
+    pub(crate) fn cancel_new_table_field_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
+            d.form = None;
+            d.error = None;
+        }
+        self.focus_new_table_name(window, cx);
+        cx.notify();
+    }
+
+    fn save_new_table_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::NewTable(d)) = self.dialog.as_ref() else {
             return;
         };
@@ -3255,6 +3290,7 @@ impl LubanEvoApp {
             return;
         };
         let result = form.read(cx).to_editable(&self.catalog, cx);
+        let mut saved = false;
         match result {
             Ok(field) => {
                 let duplicate_name = d.fields.iter().any(|f| f.name == field.name);
@@ -3282,6 +3318,7 @@ impl LubanEvoApp {
                     d.form = None;
                     d.error = None;
                 }
+                saved = true;
             }
             Err(err) => {
                 if let Some(Dialog::NewTable(d)) = self.dialog.as_mut() {
@@ -3292,6 +3329,9 @@ impl LubanEvoApp {
                     cx.notify();
                 });
             }
+        }
+        if saved {
+            self.focus_new_table_name(window, cx);
         }
         cx.notify();
     }

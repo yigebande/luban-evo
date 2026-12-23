@@ -171,5 +171,50 @@ mod tests {
             vec!["O'Brien".to_string(), " padded ".to_string()]
         );
         assert_eq!(set.to_filter_expr(item), "name IN ('O''Brien', ' padded ')");
+
+        // 反斜杠按字面量处理：结尾的反斜杠不能吞掉闭合引号。
+        let trailing_slash = FilterDraft::from_raw_str(r"name = 'C:\'", Some(item));
+        assert_eq!(trailing_slash.clauses[0].single_value, r"C:\");
+        assert_eq!(trailing_slash.to_filter_expr(item), r"name = 'C:\'");
+
+        let slash_quote = "a\\'b";
+        let slash_quote_expr = format!("name = '{}'", slash_quote.replace('\'', "''"));
+        let parsed = FilterDraft::from_raw_str(&slash_quote_expr, Some(item));
+        assert_eq!(parsed.clauses[0].single_value, slash_quote);
+        assert_eq!(parsed.to_filter_expr(item), slash_quote_expr);
+
+        let set_slash = FilterDraft::from_raw_str(r"name IN ('C:\', ' padded ')", Some(item));
+        assert_eq!(
+            set_slash.clauses[0].multi_values,
+            vec![r"C:\".to_string(), " padded ".to_string()]
+        );
+        assert_eq!(
+            set_slash.to_filter_expr(item),
+            r"name IN ('C:\', ' padded ')"
+        );
+
+        // IN / NOT IN 必须能表示空字符串（单值 `name = ''` 一直是合法的）。
+        let only_empty = FilterDraft::from_raw_str("name IN ('')", Some(item));
+        assert_eq!(only_empty.clauses[0].multi_values, vec!["".to_string()]);
+        assert_eq!(only_empty.to_filter_expr(item), "name IN ('')");
+
+        let empty_first = FilterDraft::from_raw_str("name IN ('', 'a')", Some(item));
+        assert_eq!(
+            empty_first.clauses[0].multi_values,
+            vec!["".to_string(), "a".to_string()]
+        );
+        assert_eq!(empty_first.to_filter_expr(item), "name IN ('', 'a')");
+
+        let empty_last = FilterDraft::from_raw_str("name IN ('a', '')", Some(item));
+        assert_eq!(
+            empty_last.clauses[0].multi_values,
+            vec!["a".to_string(), "".to_string()]
+        );
+        assert_eq!(empty_last.to_filter_expr(item), "name IN ('a', '')");
+
+        // 旧式反斜杠引号转义在严格解析失败时回退兼容读取；重写时改为 SQL 双写。
+        let legacy = FilterDraft::from_raw_str(r"name = 'a\'b'", Some(item));
+        assert_eq!(legacy.clauses[0].single_value, r"a\'b");
+        assert_eq!(legacy.to_filter_expr(item), "name = 'a\\''b'");
     }
 }

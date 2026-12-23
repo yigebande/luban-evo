@@ -27,7 +27,9 @@ use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::folder_actions::FolderContextMenu;
 use super::menus::TopMenu;
-use super::overlays::{EnumPicker, ExportMenu, Overlay, RefPicker};
+use super::overlays::{
+    EnumPicker, ExportMenu, Overlay, RefPicker, ref_candidate_search_key, ref_search_key_matches,
+};
 use super::schema_editor::{SchemaFieldDrop, TableSchemaDraft};
 use super::table_actions::{TableContextMenu, TableDragPayload, TableDragPreview, TableDropHover};
 use super::table_view::{
@@ -413,9 +415,18 @@ impl LubanEvoApp {
                 if this.editing.is_some() || this.table_desc_edit.is_some() {
                     // 焦点已离开原输入（blur 提交失败）并开始在筛选框输入：放弃未解析编辑，
                     // 否则筛选可能隐藏编辑行且后续导航都被 flush 阻塞。
+                    let parse_failed = this.editing.as_ref().is_some_and(|edit| {
+                        let raw = edit.input.read(cx).value().to_string();
+                        super::table_view::parse_scalar_str(edit.scalar, &raw).is_none()
+                    });
+                    let reason = if this.editing.is_some() && parse_failed {
+                        "已放弃无法解析的编辑并应用筛选。"
+                    } else {
+                        "编辑未能写入，已放弃并应用筛选。"
+                    };
                     this.editing = None;
                     this.table_desc_edit = None;
-                    this.set_toast(true, "已放弃无法解析的编辑并应用筛选。");
+                    this.set_toast(true, reason);
                 }
                 this.quick_filter = value;
                 if let Some(table) = this.active_table_schema() {
@@ -1312,7 +1323,7 @@ impl LubanEvoApp {
         path: &[String],
         field_label: &str,
         reference: &crate::schema::RefSchema,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.flush_pending_edits(cx) {
@@ -1326,10 +1337,55 @@ impl LubanEvoApp {
             .and_then(|r| get_json_path(r, path))
             .map(json_val_plain)
             .unwrap_or_default();
-        let candidates = self
-            .db
-            .query_ref_candidates(&self.catalog, reference)
-            .unwrap_or_default();
+        let candidates = match self.db.query_ref_candidates(&self.catalog, reference) {
+            Ok(candidates) => candidates,
+            Err(err) => {
+                self.set_toast(true, format!("读取引用候选失败：{err:#}"));
+                cx.notify();
+                return;
+            }
+        };
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("按主键 / 名称筛选候选 · 输入后 Enter 选择首项")
+        });
+        let search_sub = cx.subscribe(&search_input, |this, state, event, cx| match event {
+            InputEvent::Change => {
+                if let Some(Overlay::Ref(picker)) = this.overlay.as_mut() {
+                    let value = state.read(cx).value().to_string();
+                    if value != picker.search {
+                        picker.search = value;
+                        picker.scroll.scroll_to_top_of_item(0);
+                    }
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                let Some(Overlay::Ref(picker)) = this.overlay.as_ref() else {
+                    return;
+                };
+                let query = picker.search.trim().to_lowercase();
+                // 空查询按 Enter 不隐式选定第一项；只有明确输入筛选词后才用 Enter 选择首项。
+                if query.is_empty() {
+                    return;
+                }
+                let Some(index) = picker
+                    .search_keys
+                    .iter()
+                    .position(|key| ref_search_key_matches(key, &query))
+                else {
+                    return;
+                };
+                let hit = picker.candidates[index].clone();
+                let pk = picker.pk.clone();
+                let path = picker.path.clone();
+                if this.commit_cell_value(&pk, &path, hit.pk_json, cx) {
+                    this.overlay = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        let search_keys = candidates.iter().map(ref_candidate_search_key).collect();
         self.overlay = Some(Overlay::Ref(RefPicker {
             table_name: table.name.clone(),
             pk: pk.to_string(),
@@ -1340,7 +1396,13 @@ impl LubanEvoApp {
             filter_text: reference.raw_filter.clone(),
             candidates,
             current,
+            search: String::new(),
+            search_keys,
+            search_input: search_input.clone(),
+            scroll: ScrollHandle::new(),
+            _sub: search_sub,
         }));
+        search_input.update(cx, |state, cx| state.focus(window, cx));
         self.selected_pk = Some(pk.to_string());
         self.refresh_backlinks();
         cx.notify();
@@ -1463,6 +1525,16 @@ impl LubanEvoApp {
 
         match attempt {
             Ok(new_catalog) => {
+                let affected_tables = match &migration {
+                    WorkspaceDbMigration::Sync => {
+                        changed_tables_for_sync(&old_catalog, &new_catalog)
+                    }
+                    // 重建会重建全部表，且主键改名会改写其它表的 Ref 目标；统一用 Schema diff。
+                    WorkspaceDbMigration::RebuildTable { .. } => {
+                        changed_tables_for_sync(&old_catalog, &new_catalog)
+                    }
+                    _ => Vec::new(),
+                };
                 self.catalog = new_catalog;
                 self.workspace = candidate;
                 if matches!(&migration, WorkspaceDbMigration::None) {
@@ -1481,9 +1553,10 @@ impl LubanEvoApp {
                         self.schema_drafts.insert(new_name.clone(), draft);
                     }
                 }
-                // Any schema / data migration invalidates row snapshots across every open tab.
-                if !matches!(&migration, WorkspaceDbMigration::None) {
-                    self.clear_all_row_history();
+                // 只让真正发生结构变化（或其依赖对象 / 枚举变化）的表失效；
+                // 新建表、未使用的新枚举 / 值对象不会误伤其它表的撤销历史。
+                for table_name in &affected_tables {
+                    self.clear_row_history_for_table(table_name);
                 }
                 self.after_schema_changed();
                 Ok(())
@@ -1789,8 +1862,25 @@ impl LubanEvoApp {
                     cx.notify();
                 }
             } else if self.dialog.is_some() {
-                self.dialog = None;
-                cx.notify();
+                let has_subform = matches!(
+                    self.dialog.as_ref(),
+                    Some(Dialog::NewTable(d)) if d.form.is_some()
+                ) || matches!(
+                    self.dialog.as_ref(),
+                    Some(Dialog::NewObject(d)) if d.form.is_some()
+                );
+                if has_subform {
+                    // Esc 先收起字段子表单并把焦点还给弹窗名称，不关闭整个弹窗。
+                    match self.dialog.as_ref() {
+                        Some(Dialog::NewTable(_)) => {
+                            self.cancel_new_table_field_form(window, cx);
+                        }
+                        _ => self.cancel_new_object_field_form(window, cx),
+                    }
+                } else {
+                    self.dialog = None;
+                    cx.notify();
+                }
             } else if self.search.open {
                 self.close_search(cx);
             } else if self.editing.is_some() {
@@ -1858,6 +1948,20 @@ impl LubanEvoApp {
     }
 }
 
+/// `Sync` 迁移后哪些已有表的行快照需要失效。新增表没有历史；未变化的表（包括
+/// 仅新增未使用的枚举 / 值对象、创建目录）保留自己的撤销栈。
+fn changed_tables_for_sync(old: &SchemaCatalog, new: &SchemaCatalog) -> Vec<String> {
+    let mut changed = Vec::new();
+    for table in &new.tables {
+        if let Some(old_table) = old.find_table(&table.name)
+            && old_table != table
+        {
+            changed.push(table.name.clone());
+        }
+    }
+    changed
+}
+
 pub fn all_folder_paths(catalog: &SchemaCatalog) -> HashSet<String> {
     catalog.all_folders().into_iter().collect()
 }
@@ -1866,6 +1970,58 @@ pub fn table_mentions_target(fields: &[crate::schema::FieldSchema], target: &str
     fields
         .iter()
         .any(|f| field_mentions_target(&f.kind, target))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::changed_tables_for_sync;
+    use crate::schema::{FieldKind, SchemaCatalog};
+    use std::path::Path;
+
+    #[test]
+    fn sync_scope_ignores_new_and_unchanged_tables() {
+        let base =
+            SchemaCatalog::load(Path::new("protobuf"), "tables.proto").expect("proto 应合法");
+
+        let mut only_new = base.clone();
+        let mut extra = base.tables[0].clone();
+        extra.name = "BrandNewTable".to_string();
+        only_new.tables.push(extra);
+        assert!(changed_tables_for_sync(&base, &only_new).is_empty());
+
+        let mut edited = base.clone();
+        let table = edited
+            .tables
+            .iter_mut()
+            .find(|table| table.name == "ItemTable")
+            .expect("ItemTable 应存在");
+        table.desc.push('!');
+        assert_eq!(
+            changed_tables_for_sync(&base, &edited),
+            vec!["ItemTable".to_string()]
+        );
+
+        let mut enum_changed = base.clone();
+        let item_table = enum_changed
+            .tables
+            .iter_mut()
+            .find(|table| table.name == "ItemTable")
+            .expect("ItemTable 应存在");
+        let kind_field = item_table
+            .fields
+            .iter_mut()
+            .find(|field| field.name == "kind")
+            .expect("ItemTable.kind 应存在");
+        let FieldKind::Enum(enumeration) = &mut kind_field.kind else {
+            panic!("ItemTable.kind 应为枚举字段");
+        };
+        enumeration.variants.push(("NewVariant".to_string(), 99));
+        // ItemEnum 只被 ItemTable.kind 使用；嵌入枚举变化应让 ItemTable 失效。
+        assert_eq!(
+            changed_tables_for_sync(&base, &enum_changed),
+            vec!["ItemTable".to_string()]
+        );
+    }
 }
 
 pub fn field_mentions_target(kind: &FieldKind, target: &str) -> bool {

@@ -133,6 +133,40 @@ fn start_survives_schema_migration_and_never_rewinds_existing_ids() {
 }
 
 #[test]
+fn schema_migration_keeps_autoincrement_sequence_after_deleting_highest_row() {
+    let (dir, db_path) = temp_workspace("deleted_highest");
+    let catalog = SchemaCatalog::load(&dir, "tables.proto").unwrap();
+    let mut db = seeded_file_db(&catalog, &db_path);
+
+    let mut workspace = ProtoWorkspace::from_catalog(&catalog);
+    set_item_start(&mut workspace, Some(5000));
+    let raised = workspace.validate_and_save(&dir, "tables.proto").unwrap();
+    db.migrate_table_schema(&catalog, &raised, "ItemTable")
+        .unwrap();
+    let pk = db
+        .upsert_row(&raised, "ItemTable", &new_item_row("将被删除的最高行"))
+        .unwrap();
+    assert_eq!(pk, json!(5000));
+    db.delete_row(&raised, "ItemTable", "5000").unwrap();
+
+    // 再次迁移（例如把起点调低）时，旧 sqlite_sequence=5000 必须保留，
+    // 不能因为当前最大主键是 2002 就回到 2003。
+    let mut lower_workspace = ProtoWorkspace::from_catalog(&raised);
+    set_item_start(&mut lower_workspace, Some(10));
+    let lowered = lower_workspace
+        .validate_and_save(&dir, "tables.proto")
+        .unwrap();
+    db.migrate_table_schema(&raised, &lowered, "ItemTable")
+        .unwrap();
+    let pk = db
+        .upsert_row(&lowered, "ItemTable", &new_item_row("迁移后不复用"))
+        .unwrap();
+    assert_eq!(pk, json!(5001));
+    db.validate_all(&lowered).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn start_works_with_custom_auto_increment_primary_key_after_seed_import() {
     let (dir, db_path) = temp_workspace("tool_custom_pk");
     let catalog = SchemaCatalog::load(&dir, "tables.proto").unwrap();

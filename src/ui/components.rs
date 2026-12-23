@@ -456,7 +456,8 @@ pub fn modal_card(
         .flex()
         .flex_col()
         .w(px(width))
-        .max_h(px(740.))
+        // 跟随窗口高度：小屏 / 最小窗口下弹窗不超出可视区域，避免底部按钮被裁掉。
+        .max_h(relative(0.92))
         .bg(p.panel)
         .border_1()
         .border_color(p.border_strong)

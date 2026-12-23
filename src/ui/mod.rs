@@ -54,9 +54,20 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
             let Some((config, initial_table)) = payload.borrow_mut().take() else {
                 return;
             };
+            // 最小尺寸不高于可见桌面区域；小屏（1280×720 / 1366×768）也可正常使用。
+            let min_window_size = cx
+                .primary_display()
+                .map(|display| {
+                    let visible = display.visible_bounds().size;
+                    size(px(1100.).min(visible.width), px(680.).min(visible.height))
+                })
+                .unwrap_or_else(|| size(px(1100.), px(680.)));
             let bounds = Bounds::centered(None, size(px(1480.), px(920.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // 保证菜单栏、网格与 860px 字段弹窗可用；双面板窄于约 1426 logical 时
+                // 仍允许水平滚动（可折叠侧栏 / 抽屉）。
+                window_min_size: Some(min_window_size),
                 titlebar: Some(TitlebarOptions {
                     title: Some("luban-evo · 多维配置表".into()),
                     ..Default::default()

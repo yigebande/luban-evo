@@ -556,4 +556,52 @@ fn repeated_children_are_loaded_in_a_single_batch_and_keep_sequence_order() {
         .unwrap();
     assert_eq!(activity[0]["task_ids"], serde_json::json!([4001, 4002]));
     assert_eq!(activity[0]["final_rewards"].as_array().unwrap().len(), 2);
+
+    // WHERE 命中的父行只加载自己的子项（子表过滤走父主键子查询），且保留原顺序。
+    let second_id = tasks[1]["id"].as_i64().unwrap();
+    let filtered_tasks = db
+        .query_rows_sorted(
+            &catalog,
+            "TaskTable",
+            Some(&format!("id = {second_id}")),
+            None,
+        )
+        .unwrap();
+    assert_eq!(filtered_tasks.len(), 1);
+    assert_eq!(filtered_tasks[0]["rewards"], tasks[1]["rewards"]);
+
+    let activity_id = activity[0]["id"].as_i64().unwrap();
+    let filtered_activity = db
+        .query_rows_sorted(
+            &catalog,
+            "ActivityTable",
+            Some(&format!("id = {activity_id}")),
+            None,
+        )
+        .unwrap();
+    assert_eq!(filtered_activity.len(), 1);
+    assert_eq!(
+        filtered_activity[0]["task_ids"],
+        serde_json::json!([4001, 4002])
+    );
+    assert_eq!(
+        filtered_activity[0]["final_rewards"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // WHERE 尾随行注释只由主查询求值一次；子表按命中父键参数化加载，不会被注释吞掉。
+    let first_id = tasks[0]["id"].as_i64().unwrap();
+    let commented = db
+        .query_rows_sorted(
+            &catalog,
+            "TaskTable",
+            Some(&format!("id = {first_id} --")),
+            None,
+        )
+        .unwrap();
+    assert_eq!(commented.len(), 1);
+    assert_eq!(commented[0]["rewards"], tasks[0]["rewards"]);
 }
