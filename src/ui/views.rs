@@ -7,6 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value as JsonValue;
 
+use crate::proto_writer::{EditableEnum, EditableMessage};
 use crate::schema::{
     ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, ScalarType, SchemaCatalog,
     TableSchema,
@@ -1495,7 +1496,424 @@ impl LubanEvoApp {
                     .child(div().flex_1().child(err)),
             );
         }
-        page.child(panel).into_any_element()
+        page = page.child(panel);
+        if let Some(root_message) = self
+            .workspace
+            .find_message(&table.row_message_name)
+            .cloned()
+        {
+            page = page.child(self.render_nested_definitions(&root_message, &p, cx));
+        }
+        page.into_any_element()
+    }
+
+    /// 表结构页的「嵌套定义」区：把本表的嵌套枚举 / 对象放在同一处直接编辑。
+    fn render_nested_definitions(
+        &mut self,
+        root: &EditableMessage,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let root_owner = root.name.clone();
+        let total = count_nested_definitions(root);
+        let mut header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(p.header)
+            .border_b_1()
+            .border_color(p.border)
+            .child(icon(IconName::Shapes, 13., p.muted))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(12.))
+                    .text_color(p.text)
+                    .child("嵌套定义"),
+            )
+            .when(total > 0, |el| {
+                el.child(tag(&total.to_string(), p.accent_soft, p.accent_text, p))
+            })
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child("直接定义在这张表内 · 随表保存"),
+            );
+        let enum_owner = root_owner.clone();
+        let object_owner = root_owner;
+        header = header.child(
+            div()
+                .ml_auto()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("schema-add-nested-enum")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(IconName::Plus)
+                        .label("嵌套枚举")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            super::dialog::open_new_nested_enum_dialog(
+                                this,
+                                &enum_owner,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    Button::new("schema-add-nested-object")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(IconName::Plus)
+                        .label("嵌套对象")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            super::dialog::open_new_nested_object_dialog(
+                                this,
+                                &object_owner,
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+        );
+
+        let body = if total == 0 {
+            div()
+                .px_3()
+                .py_4()
+                .text_size(px(11.5))
+                .text_color(p.muted)
+                .child(
+                    "还没有嵌套定义。枚举和对象都可以直接建在这张表里，建好后在上面的字段里就能选到。",
+                )
+                .into_any_element()
+        } else {
+            self.render_owned_nested_types(root, 0, p, cx)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .w_full()
+            .max_h(px(248.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.panel)
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .id("schema-nested-list")
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_owned_nested_types(
+        &mut self,
+        message: &EditableMessage,
+        depth: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut column = div().flex().flex_col().w_full();
+        for enumeration in &message.nested_enums {
+            let enum_path = format!("{}.{}", message.name, enumeration.name);
+            column =
+                column.child(self.render_nested_enum_row(&enum_path, enumeration, depth, p, cx));
+        }
+        for child in &message.nested_messages {
+            column = column.child(self.render_nested_object_block(child, depth, p, cx));
+        }
+        column.into_any_element()
+    }
+
+    fn render_nested_enum_row(
+        &mut self,
+        enum_path: &str,
+        enumeration: &EditableEnum,
+        depth: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut preview = enumeration
+            .variants
+            .iter()
+            .take(6)
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if enumeration.variants.len() > 6 {
+            preview.push_str(" · …");
+        }
+        let enum_path_owned = enum_path.to_string();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pl(px(12. + depth as f32 * 16.))
+            .pr_2()
+            .py(px(5.))
+            .border_b_1()
+            .border_color(p.border)
+            .hover(move |style| style.bg(p.hover))
+            .child(icon(IconName::Braces, 12., p.accent_text))
+            .child(
+                div()
+                    .font_family(CODE_FONT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(12.))
+                    .text_color(p.text)
+                    .child(enumeration.name.clone()),
+            )
+            .child(tag("枚举", p.accent_soft, p.accent_text, p))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .child(format!("{} 项", enumeration.variants.len())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child(preview),
+            )
+            .child(
+                Button::new(SharedString::from(format!(
+                    "schema-nested-enum-edit-{enum_path}"
+                )))
+                .ghost()
+                .small()
+                .compact()
+                .icon(IconName::SquarePen)
+                .label("编辑")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    super::dialog::open_edit_enum_dialog(this, &enum_path_owned, window, cx);
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn render_nested_object_block(
+        &mut self,
+        object: &EditableMessage,
+        depth: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = object.name.clone();
+        let short = path.rsplit('.').next().unwrap_or(&path).to_string();
+        let field_count = object.fields.len();
+
+        let add_field_path = path.clone();
+        let add_enum_owner = path.clone();
+        let add_object_owner = path.clone();
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pl(px(12. + depth as f32 * 16.))
+            .pr_2()
+            .py(px(5.))
+            .child(icon(IconName::Box, 12., p.muted))
+            .child(
+                div()
+                    .font_family(CODE_FONT)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(12.))
+                    .text_color(p.text)
+                    .child(short),
+            )
+            .child(tag("对象", p.header, p.text2, p))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .child(format!("{field_count} 字段")),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "schema-nested-obj-add-field-{path}"
+                        )))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("＋ 字段")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                super::dialog::open_add_object_field_dialog(
+                                    this,
+                                    &add_field_path,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "schema-nested-obj-add-enum-{path}"
+                        )))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("＋ 枚举")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                super::dialog::open_new_nested_enum_dialog(
+                                    this,
+                                    &add_enum_owner,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "schema-nested-obj-add-object-{path}"
+                        )))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("＋ 对象")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                super::dialog::open_new_nested_object_dialog(
+                                    this,
+                                    &add_object_owner,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
+
+        let mut column = div().flex().flex_col().w_full().child(header);
+        for field in &object.fields {
+            let field_name = field.name.clone();
+            let edit_path = path.clone();
+            let delete_path = path.clone();
+            let edit_field = field_name.clone();
+            let delete_field = field_name.clone();
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(32. + depth as f32 * 16.))
+                    .pr_2()
+                    .py(px(4.))
+                    .child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_size(px(11.5))
+                            .text_color(p.text)
+                            .child(field_name.clone()),
+                    )
+                    .child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_size(px(10.5))
+                            .text_color(p.text2)
+                            .child(describe_editable_type(&field.field_type)),
+                    )
+                    .child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_size(px(10.))
+                            .text_color(p.muted)
+                            .child(format!("#{}", field.number)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(field.desc.clone()),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "schema-nested-field-edit-{path}-{field_name}"
+                        )))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("编辑")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                super::dialog::open_edit_object_field_dialog(
+                                    this,
+                                    &edit_path,
+                                    &edit_field,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!(
+                            "schema-nested-field-delete-{path}-{field_name}"
+                        )))
+                        .ghost()
+                        .small()
+                        .compact()
+                        .label("删除")
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                super::dialog::open_delete_object_field_dialog(
+                                    this,
+                                    &delete_path,
+                                    &delete_field,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
+        }
+        if !object.nested_enums.is_empty() || !object.nested_messages.is_empty() {
+            column = column.child(self.render_owned_nested_types(object, depth + 1, p, cx));
+        }
+        column.into_any_element()
     }
 
     pub(crate) fn open_enum_picker_for_field(
@@ -2851,6 +3269,15 @@ pub fn object_usage<'a>(catalog: &'a SchemaCatalog, name: &str) -> Vec<&'a Table
         .iter()
         .filter(|t| t.fields.iter().any(|f| kind_uses_object(&f.kind, name)))
         .collect()
+}
+
+fn count_nested_definitions(message: &EditableMessage) -> usize {
+    message.nested_enums.len()
+        + message
+            .nested_messages
+            .iter()
+            .map(|child| 1 + count_nested_definitions(child))
+            .sum::<usize>()
 }
 
 pub fn enum_usage<'a>(catalog: &'a SchemaCatalog, proto_name: &str) -> Vec<&'a TableSchema> {

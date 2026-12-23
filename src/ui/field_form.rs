@@ -220,15 +220,14 @@ impl FieldDraft {
                 }
             }
             FieldTypeChoice::Object | FieldTypeChoice::ListObject
-                if !catalog
-                    .value_objects
-                    .iter()
-                    .any(|object| object.name == self.object_name) =>
+                if !catalog.all_object_types().iter().any(|object| {
+                    catalog.relative_type_name(&object.full_name) == self.object_name
+                }) =>
             {
                 self.object_name = catalog
-                    .value_objects
+                    .all_object_types()
                     .first()
-                    .map(|object| object.name.clone())
+                    .map(|object| catalog.relative_type_name(&object.full_name).to_string())
                     .unwrap_or_default();
             }
             _ => {}

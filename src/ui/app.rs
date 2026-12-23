@@ -259,8 +259,16 @@ impl LubanEvoApp {
         search_input: Entity<InputState>,
     ) -> anyhow::Result<Self> {
         let catalog = SchemaCatalog::load(&config.proto_dir, &config.tables_proto)?;
+        let db_existed = config.db_path.exists();
         let mut db = ConfigDb::open(&config.db_path)?;
-        db.sync_schema(&catalog)?;
+        let sync_log = db.sync_schema(&catalog)?;
+        let sync_toast = (db_existed && !sync_log.is_empty()).then(|| Toast {
+            text: format!(
+                "已按 Proto 自动对齐 SQLite 结构（{} 项调整），现有数据保留",
+                sync_log.len()
+            ),
+            error: false,
+        });
         let workspace = ProtoWorkspace::from_catalog(&catalog);
 
         let requested_missing = initial_table
@@ -343,7 +351,7 @@ impl LubanEvoApp {
             undo: super::table_view::UndoStack::default(),
             grid_scroll: UniformListScrollHandle::new(),
             search_epoch: 0,
-            toast: None,
+            toast: sync_toast,
             _subs: Vec::new(),
         };
 

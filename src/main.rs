@@ -128,20 +128,30 @@ fn main() -> Result<()> {
         }
         Commands::Init { reset } => {
             let mut db = ConfigDb::open(&cli.db)?;
-            let ddls = db.init_schema(&catalog, reset)?;
-            println!(
-                "Initialized SQLite database at {} ({} tables, {} DDL statements).",
-                cli.db.display(),
-                catalog.tables.len(),
-                ddls.len()
-            );
+            if reset {
+                let ddls = db.init_schema(&catalog, true)?;
+                println!(
+                    "Initialized SQLite database at {} ({} tables, {} DDL statements). 已按 --reset 清空并重建。",
+                    cli.db.display(),
+                    catalog.tables.len(),
+                    ddls.len()
+                );
+            } else {
+                let ddls = db.sync_schema(&catalog)?;
+                println!(
+                    "Initialized / synced SQLite database at {} ({} tables, {} DDL statements). 已自动对齐 Proto 结构，保留现有数据。",
+                    cli.db.display(),
+                    catalog.tables.len(),
+                    ddls.len()
+                );
+            }
         }
         Commands::Import { file } => {
             let raw = std::fs::read_to_string(&file)
                 .with_context(|| format!("读取种子文件失败: {}", file.display()))?;
             let seed: serde_json::Value = serde_json::from_str(&raw)
                 .with_context(|| format!("解析 JSON 失败: {}", file.display()))?;
-            let mut db = ConfigDb::open(&cli.db)?;
+            let mut db = open_synced(&cli.db, &catalog)?;
             let counts = db.import_seed(&catalog, &seed)?;
             println!("Imported seed data into {}:", cli.db.display());
             for (table, count) in counts {
@@ -150,13 +160,13 @@ fn main() -> Result<()> {
         }
         Commands::Put { table, json } => {
             let val: serde_json::Value = serde_json::from_str(&json).context("解析行 JSON 失败")?;
-            let mut db = ConfigDb::open(&cli.db)?;
+            let mut db = open_synced(&cli.db, &catalog)?;
             let pk = db.upsert_row(&catalog, &table, &val)?;
             let pk_field = &catalog.find_table(&table).unwrap().primary_key_field;
             println!("Upserted 1 row into {table} ({pk_field}={pk}, validated).");
         }
         Commands::Delete { table, pk } => {
-            let mut db = ConfigDb::open(&cli.db)?;
+            let mut db = open_synced(&cli.db, &catalog)?;
             let affected = db.delete_row(&catalog, &table, &pk)?;
             if affected == 0 {
                 bail!("未找到 {table} 主键为 {pk} 的行");
@@ -167,12 +177,12 @@ fn main() -> Result<()> {
             table,
             where_clause,
         } => {
-            let db = ConfigDb::open(&cli.db)?;
+            let db = open_synced(&cli.db, &catalog)?;
             let rows = db.query_rows(&catalog, &table, where_clause.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&rows)?);
         }
         Commands::Validate => {
-            let db = ConfigDb::open(&cli.db)?;
+            let db = open_synced(&cli.db, &catalog)?;
             let report = db.validate_all(&catalog)?;
             println!("Validation passed!");
             for line in report {
@@ -180,7 +190,7 @@ fn main() -> Result<()> {
             }
         }
         Commands::Export { out } => {
-            let db = ConfigDb::open(&cli.db)?;
+            let db = open_synced(&cli.db, &catalog)?;
             let manifest = export_all_bytes(&db, &catalog, &out)?;
             println!(
                 "Exported {} tables to {}:",
@@ -219,4 +229,13 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// 所有读写命令先让 SQLite 自动对齐当前 Proto：直接改 proto 后无需 init / reset，
+/// 数据不会因为结构不同步而丢失。真正清空数据仍然只在显式 `init --reset` 时发生。
+fn open_synced(db_path: &std::path::Path, catalog: &SchemaCatalog) -> Result<ConfigDb> {
+    let mut db = ConfigDb::open(db_path)?;
+    db.sync_schema(catalog)
+        .with_context(|| format!("自动对齐 SQLite 结构失败: {}", db_path.display()))?;
+    Ok(db)
 }

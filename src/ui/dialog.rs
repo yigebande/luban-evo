@@ -30,6 +30,8 @@ pub enum Dialog {
     EditField(EditFieldState),
     DeleteField(DeleteFieldState),
     AddObjectField(AddObjectFieldState),
+    EditObjectField(EditObjectFieldState),
+    DeleteObjectField(DeleteObjectFieldState),
     NewEnum(EnumFormState),
     NewObject(NewObjectState),
     Help,
@@ -110,7 +112,23 @@ pub struct AddObjectFieldState {
     pub error: Option<String>,
 }
 
+pub struct EditObjectFieldState {
+    pub object_path: String,
+    pub field_name: String,
+    pub form: Entity<FieldForm>,
+    pub error: Option<String>,
+}
+
+pub struct DeleteObjectFieldState {
+    pub object_path: String,
+    pub field_name: String,
+    pub type_label: String,
+    pub error: Option<String>,
+}
+
 pub struct NewObjectState {
+    /// `Some(owner_path)` 表示在某个表行 / 对象内创建嵌套对象；None 为顶层共享值对象。
+    pub owner_message: Option<String>,
     pub name: Entity<InputState>,
     pub fields: Vec<EditableField>,
     pub form: Option<Entity<FieldForm>>,
@@ -850,7 +868,7 @@ impl Render for FieldForm {
                         .flex()
                         .items_start()
                         .gap_2()
-                        .child(field_label("复用枚举", &p))
+                        .child(field_label("枚举类型", &p))
                         .child(chips),
                 );
             }
@@ -983,13 +1001,14 @@ impl Render for FieldForm {
             }
             FieldTypeChoice::Object | FieldTypeChoice::ListObject => {
                 let mut chips = div().flex().flex_wrap().gap_1().items_center();
-                for obj in &self.catalog.value_objects {
-                    let selected = draft.object_name == obj.name;
-                    let name = obj.name.clone();
+                for obj in self.catalog.all_object_types() {
+                    let path = self.catalog.relative_type_name(&obj.full_name).to_string();
+                    let selected = draft.object_name == path;
+                    let name = path.clone();
                     chips = chips.child(
                         chip(
-                            SharedString::from(format!("ff-object-{}", obj.name)),
-                            format!("{} · {} 字段", obj.name, obj.fields.len()),
+                            SharedString::from(format!("ff-object-{path}")),
+                            format!("{path} · {} 字段", obj.fields.len()),
                             selected,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -998,12 +1017,12 @@ impl Render for FieldForm {
                         })),
                     );
                 }
-                if self.catalog.value_objects.is_empty() {
+                if self.catalog.all_object_types().is_empty() {
                     chips = chips.child(
                         div()
                             .text_color(p.warn)
                             .text_size(px(11.5))
-                            .child("尚无对象"),
+                            .child("尚无对象 · 可在表结构页的「嵌套定义」中新建"),
                     );
                 }
                 root = root.child(
@@ -1011,7 +1030,7 @@ impl Render for FieldForm {
                         .flex()
                         .items_start()
                         .gap_2()
-                        .child(field_label("复用对象", &p))
+                        .child(field_label("对象类型", &p))
                         .child(chips),
                 );
             }
@@ -1447,20 +1466,79 @@ pub(crate) fn open_delete_field_dialog(
     cx.notify();
 }
 
+pub(crate) fn open_edit_object_field_dialog(
+    app: &mut LubanEvoApp,
+    object_path: &str,
+    field_name: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(field) = app
+        .workspace
+        .find_message(object_path)
+        .and_then(|message| message.fields.iter().find(|f| f.name == field_name))
+        .cloned()
+    else {
+        return;
+    };
+    let catalog = app.catalog.clone();
+    let palette = app.palette;
+    let source = source_table_for_object(app, object_path);
+    let form = cx.new(|cx| FieldForm::from_existing(window, cx, field, catalog, palette, source));
+    // 对象内部不支持 repeated（仅表根层级支持列表）。
+    form.update(cx, |form, cx| {
+        form.allow_list = false;
+        cx.notify();
+    });
+    focus_form_name(&form, window, cx);
+    app.dialog = Some(Dialog::EditObjectField(EditObjectFieldState {
+        object_path: object_path.to_string(),
+        field_name: field_name.to_string(),
+        form,
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_delete_object_field_dialog(
+    app: &mut LubanEvoApp,
+    object_path: &str,
+    field_name: &str,
+    _window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(field) = app
+        .workspace
+        .find_message(object_path)
+        .and_then(|message| message.fields.iter().find(|f| f.name == field_name))
+        .cloned()
+    else {
+        return;
+    };
+    app.dialog = Some(Dialog::DeleteObjectField(DeleteObjectFieldState {
+        object_path: object_path.to_string(),
+        field_name: field_name.to_string(),
+        type_label: describe_editable_type(&field.field_type),
+        error: None,
+    }));
+    cx.notify();
+}
+
 pub(crate) fn open_add_object_field_dialog(
     app: &mut LubanEvoApp,
     object_name: &str,
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
-    let Some(obj) = app.catalog.find_value_object(object_name) else {
+    let Some(obj) = app.workspace.find_message(object_name).cloned() else {
         return;
     };
     let number = obj.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
     let catalog = app.catalog.clone();
     let palette = app.palette;
+    let source = source_table_for_object(app, object_name);
     let form =
-        cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, None));
+        cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, source));
     focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::AddObjectField(AddObjectFieldState {
         object_name: obj.name.clone(),
@@ -1470,14 +1548,43 @@ pub(crate) fn open_add_object_field_dialog(
     cx.notify();
 }
 
+/// 嵌套对象里的引用字段也不能引用它所属的那张表（与表内对象字段同一约束）。
+fn source_table_for_object(app: &LubanEvoApp, object_path: &str) -> Option<String> {
+    let root = object_path.split('.').next().unwrap_or(object_path);
+    app.catalog
+        .tables
+        .iter()
+        .find(|table| table.row_message_name == root)
+        .map(|table| table.name.clone())
+}
+
 pub(crate) fn open_new_object_dialog(
     app: &mut LubanEvoApp,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    open_new_object_dialog_for(app, None, window, cx);
+}
+
+pub(crate) fn open_new_nested_object_dialog(
+    app: &mut LubanEvoApp,
+    owner: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    open_new_object_dialog_for(app, Some(owner.to_string()), window, cx);
+}
+
+fn open_new_object_dialog_for(
+    app: &mut LubanEvoApp,
+    owner_message: Option<String>,
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("对象名"));
     name.update(cx, |state, cx| state.focus(window, cx));
     app.dialog = Some(Dialog::NewObject(NewObjectState {
+        owner_message,
         name,
         fields: Vec::new(),
         form: None,
@@ -1520,12 +1627,47 @@ pub(crate) fn open_new_enum_dialog(
     window: &mut Window,
     cx: &mut Context<LubanEvoApp>,
 ) {
+    open_new_enum_dialog_for(app, None, window, cx);
+}
+
+pub(crate) fn open_new_nested_enum_dialog(
+    app: &mut LubanEvoApp,
+    owner: &str,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    open_new_enum_dialog_for(app, Some(owner.to_string()), window, cx);
+}
+
+fn open_new_enum_dialog_for(
+    app: &mut LubanEvoApp,
+    owner_message: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<LubanEvoApp>,
+) {
     let name = cx.new(|cx| InputState::new(window, cx).placeholder("枚举名"));
     name.update(cx, |state, cx| state.focus(window, cx));
-    let variant = enum_variant_inputs(window, cx, "Unknown", "0");
+    // 同属一个消息的兄弟嵌套枚举共享枚举值命名空间；默认值避开已占用的名称。
+    let default_variant = owner_message
+        .as_deref()
+        .and_then(|owner| app.workspace.find_message(owner))
+        .map(|owner| {
+            let taken: std::collections::HashSet<&str> = owner
+                .nested_enums
+                .iter()
+                .flat_map(|e| e.variants.iter().map(|(n, _)| n.as_str()))
+                .collect();
+            ["Unknown", "Default", "Unspecified", "None"]
+                .into_iter()
+                .find(|candidate| !taken.contains(candidate))
+                .unwrap_or("Value0")
+                .to_string()
+        })
+        .unwrap_or_else(|| "Unknown".to_string());
+    let variant = enum_variant_inputs(window, cx, &default_variant, "0");
     app.dialog = Some(Dialog::NewEnum(EnumFormState {
         original: None,
-        owner_message: None,
+        owner_message,
         name,
         variants: vec![variant],
         error: None,
@@ -1587,6 +1729,8 @@ impl LubanEvoApp {
             Dialog::EditField(d) => self.render_edit_field_dialog(d, p, cx),
             Dialog::DeleteField(d) => self.render_delete_field_dialog(d, p, cx),
             Dialog::AddObjectField(d) => self.render_add_object_field_dialog(d, p, cx),
+            Dialog::EditObjectField(d) => self.render_edit_object_field_dialog(d, p, cx),
+            Dialog::DeleteObjectField(d) => self.render_delete_object_field_dialog(d, p, cx),
             Dialog::NewEnum(d) => self.render_enum_dialog(d, p, cx),
             Dialog::NewObject(d) => self.render_new_object_dialog(d, p, cx),
             Dialog::Help => self.render_help_dialog(p, cx),
@@ -2617,15 +2761,117 @@ impl LubanEvoApp {
             .into_any_element()
     }
 
+    fn render_edit_object_field_dialog(
+        &mut self,
+        d: &EditObjectFieldState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("edit-obj-field-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("edit-obj-field-save")
+                        .primary()
+                        .small()
+                        .label("保存字段")
+                        .on_click(cx.listener(|this, _, _, cx| this.save_edit_object_field(cx))),
+                ),
+        );
+        modal_card("dialog-edit-object-field", 860., p, cx)
+            .child(overlay_header(
+                format!("编辑对象字段 · {}.{}", d.object_path, d.field_name),
+                "",
+                p,
+            ))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_delete_object_field_dialog(
+        &mut self,
+        d: &DeleteObjectFieldState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut body = div().flex().flex_col().gap_2().p_4().child(
+            div().text_color(p.text2).text_size(px(12.)).child(format!(
+                "删除对象字段 {}.{}（{}）后，所有使用该对象的表都会移除这一列数据，无法撤销。",
+                d.object_path, d.field_name, d.type_label
+            )),
+        );
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("delete-obj-field-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("delete-obj-field-confirm")
+                        .danger()
+                        .small()
+                        .label("删除字段")
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.confirm_delete_object_field(cx)),
+                        ),
+                ),
+        );
+        modal_card("dialog-delete-object-field", 560., p, cx)
+            .child(overlay_header("删除对象字段", "", p))
+            .child(body)
+            .into_any_element()
+    }
+
     fn render_enum_dialog(
         &mut self,
         d: &EnumFormState,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = match &d.original {
-            Some(n) => format!("编辑枚举 · {n}"),
-            None => "新建枚举".to_string(),
+        let title = match (&d.original, &d.owner_message) {
+            (Some(n), _) => format!("编辑枚举 · {n}"),
+            (None, Some(owner)) => format!("新建嵌套枚举 · {owner}"),
+            (None, None) => "新建枚举".to_string(),
         };
         let locked = d.original.is_some();
         let mut body = div().flex().flex_col().gap_2().p_4();
@@ -2770,6 +3016,10 @@ impl LubanEvoApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let (title, save_label) = match &d.owner_message {
+            Some(owner) => (format!("新建嵌套对象 · {owner}"), "创建嵌套对象"),
+            None => ("新建值对象".to_string(), "创建值对象"),
+        };
         let mut body = div().flex().flex_col().gap_2().p_4().child(
             div()
                 .flex()
@@ -2934,7 +3184,7 @@ impl LubanEvoApp {
                     Button::new("newobj-save")
                         .primary()
                         .small()
-                        .label("创建值对象")
+                        .label(save_label)
                         .disabled(d.form.is_some())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.save_new_object(window, cx)),
@@ -2942,7 +3192,7 @@ impl LubanEvoApp {
                 ),
         );
         modal_card("dialog-new-object", 860., p, cx)
-            .child(overlay_header("新建值对象", "", p))
+            .child(overlay_header(title, "", p))
             .child(body)
             .into_any_element()
     }
@@ -3028,46 +3278,66 @@ impl LubanEvoApp {
         }
         let name = d.name.read(cx).value().trim().to_string();
         let fields = d.fields.clone();
-        let mut error: Option<String> = None;
-        let result: anyhow::Result<()> = (|| {
-            crate::proto_writer::validate_proto_type_name(&name, "值对象名称")?;
+        let owner = d.owner_message.clone();
+        let result: anyhow::Result<String> = (|| {
+            crate::proto_writer::validate_proto_type_name(
+                &name,
+                if owner.is_some() {
+                    "嵌套对象名"
+                } else {
+                    "值对象名称"
+                },
+            )?;
             if fields.is_empty() {
-                anyhow::bail!("值对象至少需要一个字段");
-            }
-            if self.catalog.value_objects.iter().any(|o| o.name == name) {
-                anyhow::bail!(
-                    "已存在同名值对象 '{name}'。如需扩展它，请在对象详情页使用「添加字段」。"
-                );
-            }
-            if self
-                .catalog
-                .tables
-                .iter()
-                .any(|t| t.name == name || t.row_message_name == name)
-            {
-                anyhow::bail!("名称 '{name}' 已被配置表使用，请换一个名字");
+                anyhow::bail!("对象至少需要一个字段");
             }
             let mut ws = self.workspace.clone();
-            ws.upsert_value_object(name.clone(), fields.clone())?;
-            self.persist_workspace(ws, true)
+            let path = if let Some(owner) = &owner {
+                ws.add_nested_object(owner, &name, fields.clone())?
+            } else {
+                if self.catalog.value_objects.iter().any(|o| o.name == name) {
+                    anyhow::bail!(
+                        "已存在同名值对象 '{name}'。如需扩展它，请在对象详情页使用「添加字段」。"
+                    );
+                }
+                if self
+                    .catalog
+                    .tables
+                    .iter()
+                    .any(|t| t.name == name || t.row_message_name == name)
+                {
+                    anyhow::bail!("名称 '{name}' 已被配置表使用，请换一个名字");
+                }
+                ws.upsert_value_object(name.clone(), fields.clone())?;
+                name.clone()
+            };
+            self.persist_workspace(ws, true)?;
+            Ok(path)
         })();
-        if let Err(err) = result {
-            error = Some(format!("{err:#}"));
-        }
-        if let Some(err) = error {
-            if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
-                d.error = Some(err);
+        let path = match result {
+            Ok(path) => path,
+            Err(err) => {
+                if let Some(Dialog::NewObject(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
-        }
+        };
         self.dialog = None;
-        self.open_studio_tab(window, cx);
-        self.studio_selected = Some(super::app::StudioSelection::Object(name.clone()));
-        self.set_toast(
-            false,
-            format!("已创建值对象 {name}，现在可以在表头中复用它了。"),
-        );
+        if owner.is_none() {
+            self.open_studio_tab(window, cx);
+            self.studio_selected = Some(super::app::StudioSelection::Object(name.clone()));
+            self.set_toast(
+                false,
+                format!("已创建值对象 {name}，现在可以在表头中复用它了。"),
+            );
+        } else {
+            self.set_toast(
+                false,
+                format!("已创建嵌套对象 {path}，可在表结构页继续添加字段，并在表头中选用它。"),
+            );
+        }
         cx.notify();
     }
 
@@ -3111,7 +3381,10 @@ impl LubanEvoApp {
         if error.is_none() {
             if let Err(e) = crate::proto_writer::validate_proto_type_name(&name, "枚举名") {
                 error = Some(format!("{e}"));
-            } else if original.is_none() && self.catalog.find_enum(&name).is_some() {
+            } else if owner.is_none()
+                && original.is_none()
+                && self.catalog.find_enum(&name).is_some()
+            {
                 error = Some(format!(
                     "已存在名为 '{name}' 的枚举；请从左侧选择它再编辑，或换一个名字"
                 ));
@@ -3138,18 +3411,15 @@ impl LubanEvoApp {
         let mut ws = self.workspace.clone();
         let save_result: anyhow::Result<()> = (|| {
             match (&original, &owner) {
-                (Some(_), Some(o)) => {
-                    let msg = ws
-                        .messages
-                        .iter_mut()
-                        .find(|m| m.name == *o)
-                        .ok_or_else(|| anyhow::anyhow!("未找到嵌套枚举所属消息 {o}"))?;
-                    let slot = msg
-                        .nested_enums
-                        .iter_mut()
-                        .find(|e| e.name == editable.name)
-                        .ok_or_else(|| anyhow::anyhow!("未找到嵌套枚举 {proto_name}"))?;
-                    *slot = editable;
+                (_, Some(o)) => {
+                    if original.is_some()
+                        && ws
+                            .find_message(o)
+                            .is_none_or(|m| !m.nested_enums.iter().any(|e| e.name == editable.name))
+                    {
+                        anyhow::bail!("未找到嵌套枚举 {proto_name}");
+                    }
+                    ws.upsert_nested_enum(o, editable)?;
                 }
                 _ => {
                     ws.upsert_top_enum(editable)?;
@@ -3165,7 +3435,9 @@ impl LubanEvoApp {
             return;
         }
         self.dialog = None;
-        self.studio_selected = Some(super::app::StudioSelection::Enum(proto_name.clone()));
+        if owner.is_none() {
+            self.studio_selected = Some(super::app::StudioSelection::Enum(proto_name.clone()));
+        }
         self.set_toast(false, format!("已保存枚举 {proto_name}。"));
         cx.notify();
     }
@@ -3784,15 +4056,7 @@ impl LubanEvoApp {
         };
         let mut ws = self.workspace.clone();
         let save: anyhow::Result<()> = (|| {
-            let obj = ws
-                .messages
-                .iter_mut()
-                .find(|m| m.name == object_name && !m.is_table_row)
-                .ok_or_else(|| anyhow::anyhow!("未找到值对象 {object_name}"))?;
-            if obj.fields.iter().any(|f| f.name == field.name) {
-                anyhow::bail!("值对象 {object_name} 已存在同名字段 '{}'", field.name);
-            }
-            obj.fields.push(field.clone());
+            ws.add_field_to_object(&object_name, field.clone())?;
             self.persist_workspace(ws, true)
         })();
         match save {
@@ -3800,7 +4064,7 @@ impl LubanEvoApp {
                 self.dialog = None;
                 self.set_toast(
                     false,
-                    format!("已为值对象 {object_name} 添加字段 {}", field.name),
+                    format!("已为对象 {object_name} 添加字段 {}", field.name),
                 );
             }
             Err(err) => {
@@ -3812,6 +4076,82 @@ impl LubanEvoApp {
                     f.error = Some(msg);
                     cx.notify();
                 });
+            }
+        }
+        cx.notify();
+    }
+
+    fn save_edit_object_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::EditObjectField(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let object_path = d.object_path.clone();
+        let old_name = d.field_name.clone();
+        let form = d.form.clone();
+        let updated = match form.read(cx).to_editable(&self.catalog, cx) {
+            Ok(field) => field,
+            Err(err) => {
+                if let Some(Dialog::EditObjectField(d)) = self.dialog.as_mut() {
+                    d.error = Some(err.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(err);
+                    cx.notify();
+                });
+                cx.notify();
+                return;
+            }
+        };
+        let new_name = updated.name.clone();
+        let mut ws = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            ws.update_object_field(&object_path, &old_name, updated.clone())?;
+            self.persist_workspace(ws, true)
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                let toast = if old_name == new_name {
+                    format!("已更新对象字段 {object_path}.{new_name}")
+                } else {
+                    format!("已将对象字段 {object_path}.{old_name} 重命名为 {new_name}")
+                };
+                self.set_toast(false, toast);
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if let Some(Dialog::EditObjectField(d)) = self.dialog.as_mut() {
+                    d.error = Some(msg.clone());
+                }
+                form.update(cx, |f, cx| {
+                    f.error = Some(msg);
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_delete_object_field(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::DeleteObjectField(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let object_path = d.object_path.clone();
+        let field_name = d.field_name.clone();
+        let mut ws = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            ws.delete_object_field(&object_path, &field_name)?;
+            self.persist_workspace(ws, true)
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                self.set_toast(false, format!("已删除对象字段 {object_path}.{field_name}"));
+            }
+            Err(err) => {
+                if let Some(Dialog::DeleteObjectField(d)) = self.dialog.as_mut() {
+                    d.error = Some(format!("{err:#}"));
+                }
             }
         }
         cx.notify();

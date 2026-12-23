@@ -8,8 +8,9 @@ use prost_reflect::{
     FileDescriptor, Kind, MessageDescriptor, Value,
 };
 use prost_types::FileDescriptorSet;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ExportTarget {
     Client,
     Server,
@@ -88,7 +89,7 @@ impl ExportScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScalarType {
     Int32,
     Int64,
@@ -205,7 +206,7 @@ impl ScalarType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FilterValue {
     Int(i64),
     Float(f64),
@@ -222,7 +223,7 @@ impl FilterValue {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterOp {
     Eq,
     Ne,
@@ -295,7 +296,7 @@ impl FilterOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EnumSchema {
     pub name: String,
     pub full_name: String,
@@ -393,7 +394,7 @@ impl EnumSchema {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FilterClause {
     pub column: String,
     pub op: FilterOp,
@@ -417,13 +418,13 @@ impl FilterClause {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RefFilter {
     pub raw_expr: String,
     pub clauses: Vec<FilterClause>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RefSchema {
     pub scalar_type: ScalarType,
     pub target_table: String,
@@ -432,14 +433,14 @@ pub struct RefSchema {
     pub filter: Option<RefFilter>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectSchema {
     pub name: String,
     pub full_name: String,
     pub fields: Vec<FieldSchema>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ListItemKind {
     Scalar(ScalarType),
     Enum(EnumSchema),
@@ -447,7 +448,7 @@ pub enum ListItemKind {
     Object(ObjectSchema),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FieldKind {
     Scalar(ScalarType),
     Enum(EnumSchema),
@@ -456,7 +457,7 @@ pub enum FieldKind {
     List(Box<ListItemKind>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FieldSchema {
     pub name: String,
     pub number: u32,
@@ -469,7 +470,7 @@ pub struct FieldSchema {
     pub kind: FieldKind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableSchema {
     pub name: String,
     pub desc: String,
@@ -518,6 +519,9 @@ pub struct SchemaCatalog {
     pub folders: Vec<String>,
     /// All reusable value-object messages defined in schema proto files (whether or not yet used by a table)
     pub value_objects: Vec<ObjectSchema>,
+    /// Nested value-object messages (defined inside a row message or another value object).
+    /// They are owned by their enclosing table/type and are not part of the shared Studio library.
+    pub nested_objects: Vec<ObjectSchema>,
     /// All enums defined in schema proto files (top-level + nested inside row/value messages)
     pub enums: Vec<EnumSchema>,
     pub fds: FileDescriptorSet,
@@ -754,8 +758,10 @@ impl SchemaCatalog {
 
         // 收集所有可复用的值对象（Object 树）与所有枚举定义
         let mut value_objects = Vec::new();
+        let mut nested_objects = Vec::new();
         let mut enums = Vec::new();
         let mut seen_enums = HashSet::new();
+        let mut seen_nested_objects = HashSet::new();
 
         for file in pool.files() {
             let fname = file.name();
@@ -772,11 +778,15 @@ impl SchemaCatalog {
                 }
             }
             for msg in file.messages() {
-                for nested_en in msg.child_enums() {
-                    if seen_enums.insert(nested_en.full_name().to_string()) {
-                        enums.push(EnumSchema::from_descriptor(&nested_en));
-                    }
-                }
+                collect_owned_types(
+                    &msg,
+                    field_ext.as_ref(),
+                    &table_row_full_names,
+                    &mut enums,
+                    &mut seen_enums,
+                    &mut nested_objects,
+                    &mut seen_nested_objects,
+                )?;
                 let full_name = msg.full_name().to_string();
                 if table_row_full_names.contains(&full_name)
                     || table_msg_full_names.contains(&full_name)
@@ -795,7 +805,7 @@ impl SchemaCatalog {
         }
 
         // 第三步：校验所有外键引用（存在性、类型匹配、一层引用限制、过滤条件解析）以及拓扑排序防循环引用
-        validate_and_resolve_refs(&mut tables, &mut value_objects)?;
+        validate_and_resolve_refs(&mut tables, &mut value_objects, &mut nested_objects)?;
         let ordered_tables = topological_sort_tables(tables)?;
         let mut folder_set: BTreeSet<String> = BTreeSet::new();
         for table in &ordered_tables {
@@ -810,6 +820,7 @@ impl SchemaCatalog {
             tables: ordered_tables,
             folders: folder_set.into_iter().collect(),
             value_objects,
+            nested_objects,
             enums,
             fds,
             pool,
@@ -837,6 +848,35 @@ impl SchemaCatalog {
         self.value_objects
             .iter()
             .find(|o| o.name == name || o.full_name == name)
+    }
+
+    /// Every value-object type that a field may reference: top-level shared objects plus
+    /// nested objects defined inside table rows / other objects. `proto_path` is the
+    /// type path relative to the package (e.g. `Item.Detail`).
+    pub fn all_object_types(&self) -> Vec<&ObjectSchema> {
+        self.value_objects
+            .iter()
+            .chain(self.nested_objects.iter())
+            .collect()
+    }
+
+    /// Resolve an object type by qualified proto path, short name, or full name.
+    pub fn find_object_type(&self, name_or_proto: &str) -> Option<&ObjectSchema> {
+        let package_prefix = format!("{}.", self.package);
+        self.all_object_types().into_iter().find(|o| {
+            let relative = o
+                .full_name
+                .strip_prefix(&package_prefix)
+                .unwrap_or(&o.full_name);
+            relative == name_or_proto || o.name == name_or_proto || o.full_name == name_or_proto
+        })
+    }
+
+    /// Relative proto type path (package stripped) for a descriptor's full name.
+    pub fn relative_type_name<'a>(&self, full_name: &'a str) -> &'a str {
+        full_name
+            .strip_prefix(&format!("{}.", self.package))
+            .unwrap_or(full_name)
     }
 
     pub fn find_enum(&self, name_or_proto: &str) -> Option<&EnumSchema> {
@@ -1205,6 +1245,30 @@ fn get_i64_field(msg: &DynamicMessage, name: &str) -> Option<i64> {
     })
 }
 
+/// Re-parse a message descriptor that already belongs to a validated catalog into its
+/// editable field tree. Used by `ProtoWorkspace::from_catalog`, which must also preserve
+/// messages nested inside table rows / other messages.
+pub(crate) fn parse_catalog_message_fields(
+    catalog: &SchemaCatalog,
+    msg: &MessageDescriptor,
+    allow_list: bool,
+) -> Result<Vec<FieldSchema>> {
+    let field_ext = catalog.pool.get_extension_by_name("luban_evo.field");
+    let table_row_full_names: HashSet<String> = catalog
+        .tables
+        .iter()
+        .map(|t| t.row_full_name.clone())
+        .collect();
+    let mut visiting = HashSet::new();
+    parse_message_fields(
+        msg,
+        field_ext.as_ref(),
+        &table_row_full_names,
+        &mut visiting,
+        allow_list,
+    )
+}
+
 fn parse_message_fields(
     msg: &MessageDescriptor,
     field_ext: Option<&ExtensionDescriptor>,
@@ -1410,9 +1474,47 @@ fn parse_nested_object(
     })
 }
 
+/// Recursively collect all nested enums and nested messages owned by `msg`.
+/// Nested messages are also surfaced in `catalog.nested_objects` so the table-scoped
+/// editor can list types that are not (yet) referenced by a field.
+fn collect_owned_types(
+    msg: &MessageDescriptor,
+    field_ext: Option<&ExtensionDescriptor>,
+    table_row_full_names: &HashSet<String>,
+    enums: &mut Vec<EnumSchema>,
+    seen_enums: &mut HashSet<String>,
+    nested_objects: &mut Vec<ObjectSchema>,
+    seen_nested_objects: &mut HashSet<String>,
+) -> Result<()> {
+    for nested_en in msg.child_enums() {
+        if seen_enums.insert(nested_en.full_name().to_string()) {
+            enums.push(EnumSchema::from_descriptor(&nested_en));
+        }
+    }
+    for child in msg.child_messages() {
+        let full_name = child.full_name().to_string();
+        if seen_nested_objects.insert(full_name.clone()) {
+            let mut visiting = HashSet::new();
+            let obj = parse_nested_object(&child, field_ext, table_row_full_names, &mut visiting)?;
+            nested_objects.push(obj);
+        }
+        collect_owned_types(
+            &child,
+            field_ext,
+            table_row_full_names,
+            enums,
+            seen_enums,
+            nested_objects,
+            seen_nested_objects,
+        )?;
+    }
+    Ok(())
+}
+
 fn validate_and_resolve_refs(
     tables: &mut [TableSchema],
     value_objects: &mut [ObjectSchema],
+    nested_objects: &mut [ObjectSchema],
 ) -> Result<()> {
     let table_map: HashMap<String, TableSchema> =
         tables.iter().map(|t| (t.name.clone(), t.clone())).collect();
@@ -1425,6 +1527,13 @@ fn validate_and_resolve_refs(
     }
 
     for obj in value_objects.iter_mut() {
+        let obj_name = obj.name.clone();
+        for field in &mut obj.fields {
+            validate_field_refs(&obj_name, field, &table_map)?;
+        }
+    }
+
+    for obj in nested_objects.iter_mut() {
         let obj_name = obj.name.clone();
         for field in &mut obj.fields {
             validate_field_refs(&obj_name, field, &table_map)?;

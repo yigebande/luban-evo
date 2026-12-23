@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use prost_reflect::MessageDescriptor;
 
 use crate::schema::{
     EnumSchema, ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, RefSchema,
@@ -54,10 +55,13 @@ pub struct EditableField {
 
 #[derive(Debug, Clone)]
 pub struct EditableMessage {
+    /// 相对 package 的类型路径：顶层为 `Item`，嵌套为 `Item.Detail`、`Item.Detail.Sub`。
     pub name: String,
     pub is_table_row: bool,
     pub fields: Vec<EditableField>,
     pub nested_enums: Vec<EditableEnum>,
+    /// 嵌套定义在这条消息内部的子消息（可继续递归嵌套）。
+    pub nested_messages: Vec<EditableMessage>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,126 +86,69 @@ pub struct ProtoWorkspace {
 }
 
 impl ProtoWorkspace {
-    /// 从已加载的 `SchemaCatalog` 提取完整的可编辑模型，并保留 `.proto` 原始声明顺序以保证 Git Diff 最小化
+    /// 从已加载的 `SchemaCatalog` 提取完整的可编辑模型（含嵌套消息 / 枚举的树），
+    /// 并保留 `.proto` 原始声明顺序以保证 Git Diff 最小化。
     pub fn from_catalog(catalog: &SchemaCatalog) -> Self {
-        let mut enum_order = Vec::new();
-        let mut msg_order = Vec::new();
-        let mut table_order = Vec::new();
+        let mut top_enums = Vec::new();
+        let mut messages = Vec::new();
+
+        let tables_file = catalog
+            .tables
+            .first()
+            .and_then(|table| catalog.pool.get_message_by_name(&table.table_full_name))
+            .map(|message| message.parent_file().name().to_string());
 
         for file in &catalog.fds.file {
             let fname = file.name.as_deref().unwrap_or("");
-            if fname.starts_with("google/protobuf/") || fname.ends_with("luban_evo.proto") {
+            if fname.starts_with("google/protobuf/")
+                || fname == "luban_evo.proto"
+                || fname.ends_with("/luban_evo.proto")
+                || Some(fname.to_string()) == tables_file
+            {
                 continue;
             }
-            if fname.ends_with("tables.proto") {
-                for m in &file.message_type {
-                    if let Some(n) = &m.name {
-                        table_order.push(n.clone());
-                    }
-                }
-            } else {
-                for e in &file.enum_type {
-                    if let Some(n) = &e.name {
-                        enum_order.push(n.clone());
-                    }
-                }
-                for m in &file.message_type {
-                    if let Some(n) = &m.name {
-                        msg_order.push(n.clone());
-                    }
+            for e in &file.enum_type {
+                let Some(name) = &e.name else { continue };
+                let full = qualify_type(&catalog.package, name);
+                if let Some(desc) = catalog.pool.get_enum_by_name(&full) {
+                    let enumeration = EnumSchema::from_descriptor(&desc);
+                    top_enums.push(EditableEnum {
+                        name: enumeration.name,
+                        owner_message: None,
+                        variants: enumeration.variants,
+                    });
                 }
             }
-        }
-
-        // 顶层枚举与嵌套枚举分离
-        let mut top_enum_map: BTreeMap<String, EditableEnum> = BTreeMap::new();
-        let mut nested_enum_map: BTreeMap<String, Vec<EditableEnum>> = BTreeMap::new();
-        for en in &catalog.enums {
-            let ed = EditableEnum {
-                name: en.name.clone(),
-                owner_message: en.owner_message.clone(),
-                variants: en.variants.clone(),
-            };
-            if let Some(owner) = &en.owner_message {
-                nested_enum_map.entry(owner.clone()).or_default().push(ed);
-            } else {
-                top_enum_map.insert(en.name.clone(), ed);
+            for m in &file.message_type {
+                let Some(name) = &m.name else { continue };
+                let full = qualify_type(&catalog.package, name);
+                let Some(desc) = catalog.pool.get_message_by_name(&full) else {
+                    continue;
+                };
+                let is_table_row = catalog
+                    .tables
+                    .iter()
+                    .any(|table| table.row_full_name == full);
+                if let Ok(message) = editable_message_from_descriptor(catalog, &desc, is_table_row)
+                {
+                    messages.push(message);
+                }
             }
         }
 
-        let mut top_enums = Vec::new();
-        let mut used_enums = HashSet::new();
-        for name in enum_order {
-            if let Some(e) = top_enum_map.remove(&name) {
-                used_enums.insert(name);
-                top_enums.push(e);
-            }
-        }
-        for (_, e) in top_enum_map {
-            top_enums.push(e);
-        }
-
-        // 值对象消息 + 表行消息
-        let mut msg_map: BTreeMap<String, EditableMessage> = BTreeMap::new();
-        for obj in &catalog.value_objects {
-            msg_map.insert(
-                obj.name.clone(),
-                EditableMessage {
-                    name: obj.name.clone(),
-                    is_table_row: false,
-                    fields: obj.fields.iter().map(field_schema_to_editable).collect(),
-                    nested_enums: nested_enum_map.remove(&obj.name).unwrap_or_default(),
-                },
-            );
-        }
-        for tbl in &catalog.tables {
-            msg_map.insert(
-                tbl.row_message_name.clone(),
-                EditableMessage {
-                    name: tbl.row_message_name.clone(),
-                    is_table_row: true,
-                    fields: tbl.fields.iter().map(field_schema_to_editable).collect(),
-                    nested_enums: nested_enum_map
-                        .remove(&tbl.row_message_name)
-                        .unwrap_or_default(),
-                },
-            );
-        }
-
-        let mut messages = Vec::new();
-        for name in msg_order {
-            if let Some(m) = msg_map.remove(&name) {
-                messages.push(m);
-            }
-        }
-        for (_, m) in msg_map {
-            messages.push(m);
-        }
-
-        // 表包装消息
-        let mut table_map: BTreeMap<String, EditableTable> = BTreeMap::new();
-        for t in &catalog.tables {
-            table_map.insert(
-                t.name.clone(),
-                EditableTable {
-                    name: t.name.clone(),
-                    desc: t.desc.clone(),
-                    folder: t.folder.clone(),
-                    order: t.display_order,
-                    list_field_name: t.list_field_name.clone(),
-                    row_message_name: t.row_message_name.clone(),
-                },
-            );
-        }
-        let mut tables = Vec::new();
-        for name in table_order {
-            if let Some(t) = table_map.remove(&name) {
-                tables.push(t);
-            }
-        }
-        for (_, t) in table_map {
-            tables.push(t);
-        }
+        let mut ordered_tables: Vec<&TableSchema> = catalog.tables.iter().collect();
+        ordered_tables.sort_by_key(|table| table.declaration_order);
+        let tables = ordered_tables
+            .into_iter()
+            .map(|t| EditableTable {
+                name: t.name.clone(),
+                desc: t.desc.clone(),
+                folder: t.folder.clone(),
+                order: t.display_order,
+                list_field_name: t.list_field_name.clone(),
+                row_message_name: t.row_message_name.clone(),
+            })
+            .collect();
 
         Self {
             package: catalog.package.clone(),
@@ -212,20 +159,266 @@ impl ProtoWorkspace {
         }
     }
 
+    /// 按相对 package 的类型路径（也接受唯一短名）查找消息，包括任意深度的嵌套消息。
+    pub fn find_message(&self, path: &str) -> Option<&EditableMessage> {
+        fn find<'a>(messages: &'a [EditableMessage], path: &str) -> Option<&'a EditableMessage> {
+            for message in messages {
+                if message.name == path {
+                    return Some(message);
+                }
+            }
+            for message in messages {
+                if let Some(found) = find(&message.nested_messages, path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        find(&self.messages, path)
+    }
+
+    /// 同 `find_message`，返回可变引用。
+    pub fn find_message_mut(&mut self, path: &str) -> Option<&mut EditableMessage> {
+        fn find_mut<'a>(
+            messages: &'a mut [EditableMessage],
+            path: &str,
+        ) -> Option<&'a mut EditableMessage> {
+            for message in messages.iter_mut() {
+                if message.name == path {
+                    return Some(message);
+                }
+                if let Some(found) = find_mut(&mut message.nested_messages, path) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        find_mut(&mut self.messages, path)
+    }
+
+    /// 工作区里所有已占用的类型路径（顶层枚举、全部消息与嵌套枚举）。
+    pub fn type_paths(&self) -> HashSet<String> {
+        let mut paths: HashSet<String> = self
+            .top_enums
+            .iter()
+            .map(|enumeration| enumeration.name.clone())
+            .collect();
+        fn collect(messages: &[EditableMessage], paths: &mut HashSet<String>) {
+            for message in messages {
+                paths.insert(message.name.clone());
+                for enumeration in &message.nested_enums {
+                    paths.insert(format!("{}.{}", message.name, enumeration.name));
+                }
+                collect(&message.nested_messages, paths);
+            }
+        }
+        collect(&self.messages, &mut paths);
+        paths
+    }
+
+    /// 在 `owner`（表行消息或对象，支持嵌套路径）内新建嵌套枚举。
+    pub fn add_nested_enum(
+        &mut self,
+        owner: &str,
+        name: &str,
+        variants: Vec<(String, i32)>,
+    ) -> Result<String> {
+        validate_proto_type_name(name, "枚举名")?;
+        validate_enum_definition(name, &variants)?;
+        let Some(owner_message) = self.find_message(owner) else {
+            bail!("未找到嵌套枚举所属消息 {owner}");
+        };
+        ensure_enum_variant_scope_is_free(owner, owner_message, name, &variants)?;
+        if owner_message.fields.iter().any(|field| field.name == name) {
+            bail!("{owner} 已存在同名字段 '{name}'，不能用作枚举名");
+        }
+        let path = format!("{owner}.{name}");
+        if self.type_paths().contains(&path) {
+            bail!("类型 '{path}' 已存在");
+        }
+        let owner_message = self.find_message_mut(owner).expect("owner 刚已确认存在");
+        owner_message.nested_enums.push(EditableEnum {
+            name: name.to_string(),
+            owner_message: Some(owner.to_string()),
+            variants,
+        });
+        Ok(path)
+    }
+
+    /// 新增或更新某个消息下的嵌套枚举（名称冲突 / 参数不合法时不修改工作区）。
+    pub fn upsert_nested_enum(&mut self, owner: &str, en: EditableEnum) -> Result<String> {
+        validate_proto_type_name(&en.name, "枚举名")?;
+        validate_enum_definition(&en.name, &en.variants)?;
+        let Some(owner_message) = self.find_message(owner) else {
+            bail!("未找到嵌套枚举所属消息 {owner}");
+        };
+        ensure_enum_variant_scope_is_free(owner, owner_message, &en.name, &en.variants)?;
+        let path = format!("{owner}.{}", en.name);
+        let existing = owner_message
+            .nested_enums
+            .iter()
+            .any(|item| item.name == en.name);
+        if !existing {
+            if owner_message
+                .fields
+                .iter()
+                .any(|field| field.name == en.name)
+            {
+                bail!("{owner} 已存在同名字段 '{}'，不能用作枚举名", en.name);
+            }
+            if self.type_paths().contains(&path) {
+                bail!("类型 '{path}' 已存在");
+            }
+        }
+        let owner_message = self.find_message_mut(owner).expect("owner 刚已确认存在");
+        let mut normalized = EditableEnum {
+            owner_message: Some(owner.to_string()),
+            ..en
+        };
+        normalized.owner_message = Some(owner.to_string());
+        if let Some(slot) = owner_message
+            .nested_enums
+            .iter_mut()
+            .find(|item| item.name == normalized.name)
+        {
+            *slot = normalized;
+        } else {
+            owner_message.nested_enums.push(normalized);
+        }
+        Ok(path)
+    }
+
+    /// 在 `owner` 内新建嵌套对象（可继续向该对象添加字段或嵌套类型）。
+    pub fn add_nested_object(
+        &mut self,
+        owner: &str,
+        name: &str,
+        fields: Vec<EditableField>,
+    ) -> Result<String> {
+        validate_proto_type_name(name, "嵌套对象名")?;
+        if fields.is_empty() {
+            bail!("嵌套对象 '{name}' 至少需要定义一个字段");
+        }
+        validate_fields_basic(name, &fields, false)?;
+        let Some(owner_message) = self.find_message(owner) else {
+            bail!("未找到嵌套对象的所属消息 {owner}");
+        };
+        if owner_message.fields.iter().any(|field| field.name == name) {
+            bail!("{owner} 已存在同名字段 '{name}'，不能用作对象名");
+        }
+        let path = format!("{owner}.{name}");
+        if self.type_paths().contains(&path) {
+            bail!("类型 '{path}' 已存在");
+        }
+        let owner_message = self.find_message_mut(owner).expect("owner 刚已确认存在");
+        owner_message.nested_messages.push(EditableMessage {
+            name: path.clone(),
+            is_table_row: false,
+            fields,
+            nested_enums: Vec::new(),
+            nested_messages: Vec::new(),
+        });
+        Ok(path)
+    }
+
+    /// 给任意对象（顶层值对象或嵌套对象）追加字段；字段编号自动取最大值 + 1。
+    pub fn add_field_to_object(
+        &mut self,
+        object_path: &str,
+        mut field: EditableField,
+    ) -> Result<()> {
+        validate_proto_field_name(&field.name, "字段名")?;
+        let Some(message) = self.find_message_mut(object_path) else {
+            bail!("未找到对象 {object_path}");
+        };
+        if message.is_table_row {
+            bail!("{object_path} 是配置表行结构，请使用表结构页编辑其字段");
+        }
+        if message
+            .fields
+            .iter()
+            .any(|existing| existing.name == field.name)
+        {
+            bail!("对象 {object_path} 已存在同名字段 '{}'", field.name);
+        }
+        let next_tag = message.fields.iter().map(|f| f.number).max().unwrap_or(0) + 1;
+        field.number = next_tag;
+        field.primary_key = false;
+        field.auto_increment = false;
+        field.auto_increment_start = None;
+        let mut next_fields = message.fields.clone();
+        next_fields.push(field);
+        validate_fields_basic(object_path, &next_fields, false)?;
+        message.fields = next_fields;
+        Ok(())
+    }
+
+    /// 修改任意对象字段（保留原字段编号；对象字段不能是主键 / 自增 / 列表）。
+    pub fn update_object_field(
+        &mut self,
+        object_path: &str,
+        field_name: &str,
+        mut updated: EditableField,
+    ) -> Result<()> {
+        validate_proto_field_name(&updated.name, "字段名")?;
+        let Some(message) = self.find_message_mut(object_path) else {
+            bail!("未找到对象 {object_path}");
+        };
+        if message.is_table_row {
+            bail!("{object_path} 是配置表行结构，请使用表结构页编辑其字段");
+        }
+        let Some(field_idx) = message
+            .fields
+            .iter()
+            .position(|field| field.name == field_name)
+        else {
+            bail!("对象 {object_path} 中未找到字段 '{field_name}'");
+        };
+        let old = message.fields[field_idx].clone();
+        updated.number = old.number;
+        if updated.primary_key || updated.auto_increment {
+            bail!("对象字段不能设置为主键或自增");
+        }
+        if message
+            .fields
+            .iter()
+            .enumerate()
+            .any(|(idx, field)| idx != field_idx && field.name == updated.name)
+        {
+            bail!("对象 {object_path} 已存在同名字段 '{}'", updated.name);
+        }
+        let mut next_fields = message.fields.clone();
+        next_fields[field_idx] = updated;
+        validate_fields_basic(object_path, &next_fields, false)?;
+        message.fields = next_fields;
+        Ok(())
+    }
+
+    /// 删除某个对象字段（不能删除配置表行字段；用于嵌套 / 顶层值对象内部）。
+    pub fn delete_object_field(&mut self, object_path: &str, field_name: &str) -> Result<()> {
+        let Some(message) = self.find_message_mut(object_path) else {
+            bail!("未找到对象 {object_path}");
+        };
+        if message.is_table_row {
+            bail!("{object_path} 是配置表行结构，请使用表结构页编辑其字段");
+        }
+        let Some(field_idx) = message
+            .fields
+            .iter()
+            .position(|field| field.name == field_name)
+        else {
+            bail!("对象 {object_path} 中未找到字段 '{field_name}'");
+        };
+        let mut next_fields = message.fields.clone();
+        next_fields.remove(field_idx);
+        validate_fields_basic(object_path, &next_fields, false)?;
+        message.fields = next_fields;
+        Ok(())
+    }
+
     pub fn upsert_top_enum(&mut self, en: EditableEnum) -> Result<()> {
         validate_proto_type_name(&en.name, "枚举名")?;
-        if en.variants.is_empty() {
-            bail!(
-                "枚举 '{}' 至少需要一个枚举项（且首项编号必须为 0）",
-                en.name
-            );
-        }
-        if !en.variants.iter().any(|(_, num)| *num == 0) {
-            bail!("Proto3 要求枚举 '{}' 必须包含编号为 0 的默认项", en.name);
-        }
-        for (vname, _) in &en.variants {
-            validate_proto_type_name(vname, "枚举项名")?;
-        }
+        validate_enum_definition(&en.name, &en.variants)?;
         if let Some(existing) = self.top_enums.iter_mut().find(|e| e.name == en.name) {
             *existing = en;
         } else {
@@ -260,6 +453,7 @@ impl ProtoWorkspace {
                     is_table_row: false,
                     fields,
                     nested_enums: Vec::new(),
+                    nested_messages: Vec::new(),
                 },
             );
         }
@@ -292,6 +486,7 @@ impl ProtoWorkspace {
             is_table_row: true,
             fields: row_fields,
             nested_enums: Vec::new(),
+            nested_messages: Vec::new(),
         });
         let folder = table.folder.clone();
         self.tables.push(table);
@@ -487,19 +682,18 @@ impl ProtoWorkspace {
         }
 
         self.tables[table_idx].name = new_name.to_string();
-        for message in &mut self.messages {
-            for field in &mut message.fields {
-                match &mut field.field_type {
-                    EditableFieldType::Ref { target_table, .. }
-                    | EditableFieldType::ListRef { target_table, .. }
-                        if target_table == old_name =>
-                    {
-                        *target_table = new_name.to_string();
-                    }
-                    _ => {}
+        for_each_field_mut(
+            &mut self.messages,
+            &mut |field| match &mut field.field_type {
+                EditableFieldType::Ref { target_table, .. }
+                | EditableFieldType::ListRef { target_table, .. }
+                    if target_table == old_name =>
+                {
+                    *target_table = new_name.to_string();
                 }
-            }
-        }
+                _ => {}
+            },
+        );
         Ok(())
     }
 
@@ -515,17 +709,8 @@ impl ProtoWorkspace {
             bail!("至少保留一张配置表");
         }
         let row_name = self.tables[idx].row_message_name.clone();
-        let mut referencing: Vec<String> = self
-            .messages
-            .iter()
-            .filter(|message| {
-                message
-                    .fields
-                    .iter()
-                    .any(|field| editable_field_targets(&field.field_type, table_name))
-            })
-            .map(|message| message.name.clone())
-            .collect();
+        let mut referencing: Vec<String> = Vec::new();
+        collect_referencing_messages(&self.messages, table_name, &mut referencing);
         referencing.sort();
         referencing.dedup();
         if !referencing.is_empty() {
@@ -534,14 +719,7 @@ impl ProtoWorkspace {
                 referencing.join("、")
             );
         }
-        if self.messages.iter().any(|message| {
-            message.fields.iter().any(|field| match &field.field_type {
-                EditableFieldType::Object(name) | EditableFieldType::ListObject(name) => {
-                    name == table_name || name == &row_name
-                }
-                _ => false,
-            })
-        }) {
+        if message_tree_uses_object(&self.messages, table_name, &row_name) {
             bail!("配置表 '{table_name}' 仍被对象字段引用，无法删除");
         }
 
@@ -714,25 +892,7 @@ impl ProtoWorkspace {
         self.messages[msg_idx].fields = next_fields;
 
         if old.name != updated.name {
-            for message in &mut self.messages {
-                for field in &mut message.fields {
-                    match &mut field.field_type {
-                        EditableFieldType::Ref {
-                            target_table,
-                            target_field,
-                            ..
-                        }
-                        | EditableFieldType::ListRef {
-                            target_table,
-                            target_field,
-                            ..
-                        } if target_table == table_name && target_field == &old.name => {
-                            *target_field = updated.name.clone();
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            rename_ref_target_field(&mut self.messages, table_name, &old.name, &updated.name);
         }
         Ok(())
     }
@@ -815,25 +975,7 @@ impl ProtoWorkspace {
         }
 
         if old_pk.name != new_pk.name {
-            for message in &mut self.messages {
-                for field in &mut message.fields {
-                    match &mut field.field_type {
-                        EditableFieldType::Ref {
-                            target_table,
-                            target_field,
-                            ..
-                        }
-                        | EditableFieldType::ListRef {
-                            target_table,
-                            target_field,
-                            ..
-                        } if target_table == table_name && target_field == &old_pk.name => {
-                            *target_field = new_pk.name.clone();
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            rename_ref_target_field(&mut self.messages, table_name, &old_pk.name, &new_pk.name);
         }
         self.messages[msg_idx].fields = new_fields;
         Ok(())
@@ -857,25 +999,24 @@ impl ProtoWorkspace {
             .map(|t| t.row_message_name.clone())
             .ok_or_else(|| anyhow::anyhow!("未找到配置表: {table_name}"))?;
         for (idx, seg) in path.iter().enumerate() {
-            let msg_idx = self
-                .messages
-                .iter()
-                .position(|m| m.name == msg_name)
+            let message = self
+                .find_message_mut(&msg_name)
                 .ok_or_else(|| anyhow::anyhow!("未找到行/对象消息: {msg_name}"))?;
-            let field_idx = self.messages[msg_idx]
+            let field = message
                 .fields
-                .iter()
+                .iter_mut()
                 .position(|f| f.name == *seg)
                 .ok_or_else(|| anyhow::anyhow!("消息 {msg_name} 中未找到字段 '{seg}'"))?;
             let is_last = idx + 1 == path.len();
+            let field = &mut message.fields[field];
             if is_last {
-                if self.messages[msg_idx].fields[field_idx].export == export {
+                if field.export == export {
                     return Ok(false);
                 }
-                self.messages[msg_idx].fields[field_idx].export = export;
+                field.export = export;
                 return Ok(true);
             }
-            let next = match &self.messages[msg_idx].fields[field_idx].field_type {
+            let next = match &field.field_type {
                 EditableFieldType::Object(name) | EditableFieldType::ListObject(name) => {
                     name.clone()
                 }
@@ -903,7 +1044,7 @@ impl ProtoWorkspace {
 
         for msg in &self.messages {
             s.push('\n');
-            render_message(&mut s, msg);
+            render_message(&mut s, msg, 0);
         }
 
         s
@@ -1010,7 +1151,7 @@ impl ProtoWorkspace {
     }
 }
 
-fn field_schema_to_editable(f: &FieldSchema) -> EditableField {
+fn field_schema_to_editable(catalog: &SchemaCatalog, f: &FieldSchema) -> EditableField {
     let field_type = match &f.kind {
         FieldKind::Scalar(st) => EditableFieldType::Scalar(*st),
         FieldKind::Enum(en) => EditableFieldType::Enum(en.proto_type_name.clone()),
@@ -1020,7 +1161,9 @@ fn field_schema_to_editable(f: &FieldSchema) -> EditableField {
             target_field: r.target_field.clone(),
             filter: r.raw_filter.clone().unwrap_or_default(),
         },
-        FieldKind::Object(obj) => EditableFieldType::Object(obj.name.clone()),
+        FieldKind::Object(obj) => {
+            EditableFieldType::Object(catalog.relative_type_name(&obj.full_name).to_string())
+        }
         FieldKind::List(item) => match item.as_ref() {
             ListItemKind::Scalar(st) => EditableFieldType::ListScalar(*st),
             ListItemKind::Enum(en) => EditableFieldType::ListEnum(en.proto_type_name.clone()),
@@ -1030,7 +1173,9 @@ fn field_schema_to_editable(f: &FieldSchema) -> EditableField {
                 target_field: r.target_field.clone(),
                 filter: r.raw_filter.clone().unwrap_or_default(),
             },
-            ListItemKind::Object(obj) => EditableFieldType::ListObject(obj.name.clone()),
+            ListItemKind::Object(obj) => EditableFieldType::ListObject(
+                catalog.relative_type_name(&obj.full_name).to_string(),
+            ),
         },
     };
 
@@ -1057,27 +1202,38 @@ fn render_enum(out: &mut String, en: &EditableEnum, indent_spaces: usize) {
     out.push_str(&format!("{ind}}}\n"));
 }
 
-fn render_message(out: &mut String, msg: &EditableMessage) {
-    out.push_str(&format!("message {} {{\n", msg.name));
+/// 字段在 `owner_msg` 作用域内引用类型时可以省略的公共前缀（`Item.` 等）。
+fn scoped_type_ref(owner_msg: &str, type_path: &str) -> String {
+    type_path
+        .strip_prefix(&format!("{owner_msg}."))
+        .unwrap_or(type_path)
+        .to_string()
+}
+
+fn render_message(out: &mut String, msg: &EditableMessage, depth: usize) {
+    let ind = "    ".repeat(depth);
+    let short = msg.name.rsplit('.').next().unwrap_or(&msg.name);
+    out.push_str(&format!("{ind}message {short} {{\n"));
     for f in &msg.fields {
-        render_field(out, &msg.name, f);
+        render_field(out, &msg.name, f, depth + 1);
     }
     for nested_en in &msg.nested_enums {
         out.push('\n');
-        render_enum(out, nested_en, 4);
+        render_enum(out, nested_en, (depth + 1) * 4);
     }
-    out.push_str("}\n");
+    for nested in &msg.nested_messages {
+        out.push('\n');
+        render_message(out, nested, depth + 1);
+    }
+    out.push_str(&format!("{ind}}}\n"));
 }
 
-fn render_field(out: &mut String, owner_msg: &str, f: &EditableField) {
+fn render_field(out: &mut String, owner_msg: &str, f: &EditableField, depth: usize) {
+    let ind = "    ".repeat(depth);
+    let inner = format!("{ind}    ");
     let (repeated_prefix, type_str, ref_opt) = match &f.field_type {
         EditableFieldType::Scalar(st) => ("", st.display_name().to_string(), None),
-        EditableFieldType::Enum(proto_name) => {
-            let short = proto_name
-                .strip_prefix(&format!("{owner_msg}."))
-                .unwrap_or(proto_name);
-            ("", short.to_string(), None)
-        }
+        EditableFieldType::Enum(proto_name) => ("", scoped_type_ref(owner_msg, proto_name), None),
         EditableFieldType::Ref {
             scalar_type,
             target_table,
@@ -1088,13 +1244,10 @@ fn render_field(out: &mut String, owner_msg: &str, f: &EditableField) {
             scalar_type.display_name().to_string(),
             Some((target_table, target_field, filter)),
         ),
-        EditableFieldType::Object(obj_name) => ("", obj_name.clone(), None),
+        EditableFieldType::Object(obj_name) => ("", scoped_type_ref(owner_msg, obj_name), None),
         EditableFieldType::ListScalar(st) => ("repeated ", st.display_name().to_string(), None),
         EditableFieldType::ListEnum(proto_name) => {
-            let short = proto_name
-                .strip_prefix(&format!("{owner_msg}."))
-                .unwrap_or(proto_name);
-            ("repeated ", short.to_string(), None)
+            ("repeated ", scoped_type_ref(owner_msg, proto_name), None)
         }
         EditableFieldType::ListRef {
             scalar_type,
@@ -1106,7 +1259,9 @@ fn render_field(out: &mut String, owner_msg: &str, f: &EditableField) {
             scalar_type.display_name().to_string(),
             Some((target_table, target_field, filter)),
         ),
-        EditableFieldType::ListObject(obj_name) => ("repeated ", obj_name.clone(), None),
+        EditableFieldType::ListObject(obj_name) => {
+            ("repeated ", scoped_type_ref(owner_msg, obj_name), None)
+        }
     };
 
     let mut meta_parts: Vec<String> = Vec::new();
@@ -1141,17 +1296,17 @@ fn render_field(out: &mut String, owner_msg: &str, f: &EditableField) {
 
     if ref_opt.is_some() {
         out.push_str(&format!(
-            "    {repeated_prefix}{type_str} {} = {} [(luban_evo.field) = {{\n",
+            "{ind}{repeated_prefix}{type_str} {} = {} [(luban_evo.field) = {{\n",
             f.name, f.number
         ));
         for (i, part) in meta_parts.iter().enumerate() {
             let comma = if i + 1 < meta_parts.len() { "," } else { "" };
-            out.push_str(&format!("        {part}{comma}\n"));
+            out.push_str(&format!("{inner}{part}{comma}\n"));
         }
-        out.push_str("    }];\n");
+        out.push_str(&format!("{ind}}}];\n"));
     } else {
         out.push_str(&format!(
-            "    {repeated_prefix}{type_str} {} = {} [(luban_evo.field) = {{ {} }}];\n",
+            "{ind}{repeated_prefix}{type_str} {} = {} [(luban_evo.field) = {{ {} }}];\n",
             f.name,
             f.number,
             meta_parts.join(", ")
@@ -1277,6 +1432,165 @@ pub fn validate_proto_field_name(name: &str, label: &str) -> Result<()> {
 
 fn escape_proto_str(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn qualify_type(package: &str, name: &str) -> String {
+    if package.is_empty() {
+        name.to_string()
+    } else {
+        format!("{package}.{name}")
+    }
+}
+
+/// 从已校验的 descriptor 重建可编辑消息树（保留嵌套定义与声明顺序）。
+fn editable_message_from_descriptor(
+    catalog: &SchemaCatalog,
+    descriptor: &MessageDescriptor,
+    is_table_row: bool,
+) -> Result<EditableMessage> {
+    let path = catalog
+        .relative_type_name(descriptor.full_name())
+        .to_string();
+    let fields = crate::schema::parse_catalog_message_fields(catalog, descriptor, is_table_row)?
+        .iter()
+        .map(|field| field_schema_to_editable(catalog, field))
+        .collect();
+    let nested_enums = descriptor
+        .child_enums()
+        .map(|enumeration| {
+            let schema = EnumSchema::from_descriptor(&enumeration);
+            EditableEnum {
+                name: schema.name,
+                owner_message: Some(path.clone()),
+                variants: schema.variants,
+            }
+        })
+        .collect();
+    let mut nested_messages = Vec::new();
+    for child in descriptor.child_messages() {
+        nested_messages.push(editable_message_from_descriptor(catalog, &child, false)?);
+    }
+    Ok(EditableMessage {
+        name: path,
+        is_table_row,
+        fields,
+        nested_enums,
+        nested_messages,
+    })
+}
+
+fn validate_enum_definition(name: &str, variants: &[(String, i32)]) -> Result<()> {
+    if variants.is_empty() {
+        bail!("枚举 '{name}' 至少需要一个枚举项（且首项编号必须为 0）");
+    }
+    if !variants.iter().any(|(_, num)| *num == 0) {
+        bail!("Proto3 要求枚举 '{name}' 必须包含编号为 0 的默认项");
+    }
+    let mut seen_names = HashSet::new();
+    let mut seen_numbers = HashSet::new();
+    for (vname, num) in variants {
+        validate_proto_type_name(vname, "枚举项名")?;
+        if !seen_names.insert(vname.clone()) {
+            bail!("枚举 '{name}' 的枚举项名 '{vname}' 重复");
+        }
+        if !seen_numbers.insert(*num) {
+            bail!("枚举 '{name}' 的枚举编号 {num} 重复（不支持 enum alias）");
+        }
+    }
+    Ok(())
+}
+
+/// Protobuf 的枚举值名称声明在枚举的**所属作用域**（父消息 / package），同一消息下的
+/// 兄弟嵌套枚举共享该命名空间。新增 / 编辑嵌套枚举时提前给出可读的冲突提示。
+fn ensure_enum_variant_scope_is_free(
+    owner: &str,
+    owner_message: &EditableMessage,
+    enum_name: &str,
+    variants: &[(String, i32)],
+) -> Result<()> {
+    for sibling in &owner_message.nested_enums {
+        if sibling.name == enum_name {
+            continue;
+        }
+        if let Some((variant, _)) = variants
+            .iter()
+            .find(|(variant, _)| sibling.variants.iter().any(|(name, _)| name == variant))
+        {
+            bail!(
+                "枚举项名 '{variant}' 与同属 {owner} 的枚举 {} 冲突：Protobuf 的枚举值在所属消息作用域内共享命名空间，请改用其它名称（如 {enum_name}_{variant}）",
+                sibling.name
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 深度优先遍历所有消息（含嵌套消息）的字段。
+fn for_each_field_mut(
+    messages: &mut [EditableMessage],
+    callback: &mut impl FnMut(&mut EditableField),
+) {
+    for message in messages {
+        for field in &mut message.fields {
+            callback(field);
+        }
+        for_each_field_mut(&mut message.nested_messages, callback);
+    }
+}
+
+fn collect_referencing_messages(
+    messages: &[EditableMessage],
+    table_name: &str,
+    out: &mut Vec<String>,
+) {
+    for message in messages {
+        if message
+            .fields
+            .iter()
+            .any(|field| editable_field_targets(&field.field_type, table_name))
+        {
+            out.push(message.name.clone());
+        }
+        collect_referencing_messages(&message.nested_messages, table_name, out);
+    }
+}
+
+fn message_tree_uses_object(
+    messages: &[EditableMessage],
+    table_name: &str,
+    row_name: &str,
+) -> bool {
+    messages.iter().any(|message| {
+        message.fields.iter().any(|field| match &field.field_type {
+            EditableFieldType::Object(name) | EditableFieldType::ListObject(name) => {
+                name == table_name || name == row_name
+            }
+            _ => false,
+        }) || message_tree_uses_object(&message.nested_messages, table_name, row_name)
+    })
+}
+
+fn rename_ref_target_field(
+    messages: &mut [EditableMessage],
+    table_name: &str,
+    old_field: &str,
+    new_field: &str,
+) {
+    for_each_field_mut(messages, &mut |field| match &mut field.field_type {
+        EditableFieldType::Ref {
+            target_table,
+            target_field,
+            ..
+        }
+        | EditableFieldType::ListRef {
+            target_table,
+            target_field,
+            ..
+        } if target_table == table_name && target_field == old_field => {
+            *target_field = new_field.to_string();
+        }
+        _ => {}
+    });
 }
 
 #[allow(dead_code)]
