@@ -26,7 +26,7 @@ pub enum GridSelectionMode {
     Rows,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GridSelection {
     pub anchor: GridCellPos,
     pub focus: GridCellPos,
@@ -115,6 +115,12 @@ pub enum GridClipboard {
 }
 
 impl GridClipboard {
+    pub(crate) fn table_name(&self) -> &str {
+        match self {
+            Self::Rows { table, .. } | Self::Cells { table, .. } => table,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Rows { cut: true, .. } => "已剪切行",
@@ -601,6 +607,7 @@ impl LubanEvoApp {
         if !self.flush_pending_edits(cx) {
             return false;
         }
+        let inspector_was_open = self.inspector_open;
         let Some(clipboard) = self.grid_clipboard.clone() else {
             self.set_toast(true, "剪贴板为空；请先复制或剪切行 / 单元格。");
             cx.notify();
@@ -699,7 +706,7 @@ impl LubanEvoApp {
                         mode: GridSelectionMode::Rows,
                     });
                 }
-                self.inspector_open = self.selected_pk.is_some();
+                self.inspector_open = inspector_was_open && self.selected_pk.is_some();
                 self.set_toast(false, format!("已粘贴 {} 行。", rows.len()));
             }
             GridClipboard::Cells { cells, cut, .. } => {
@@ -811,7 +818,7 @@ impl LubanEvoApp {
                     false,
                     format!("已粘贴 {row_count} × {col_width} 个单元格。"),
                 );
-                self.inspector_open = self.selected_pk.is_some();
+                self.inspector_open = inspector_was_open && self.selected_pk.is_some();
             }
         }
         cx.notify();
@@ -974,7 +981,6 @@ impl LubanEvoApp {
                 mode: GridSelectionMode::Rows,
             });
         }
-        self.inspector_open = true;
         self.set_toast(
             false,
             format!("已将行 #{pk} 移动到第 {} 行。", target_slot + 1),

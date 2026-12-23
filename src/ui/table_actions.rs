@@ -80,6 +80,7 @@ impl LubanEvoApp {
         self.search.open = false;
         self.drag_hover = None;
         self.folder_context_menu = None;
+        self.grid_context_menu = None;
         let viewport = window.viewport_size();
         let x = f32::from(position.x).clamp(8.0, (f32::from(viewport.width) - 236.0).max(8.0));
         let y = f32::from(position.y).clamp(8.0, (f32::from(viewport.height) - 286.0).max(8.0));
@@ -337,6 +338,7 @@ impl LubanEvoApp {
             Err(err) => {
                 self.drag_hover = None;
                 self.context_menu = None;
+                self.grid_context_menu = None;
                 self.set_toast(true, format!("移动失败：{err:#}"));
                 cx.notify();
                 return;
@@ -345,10 +347,12 @@ impl LubanEvoApp {
         if !moved {
             self.drag_hover = None;
             self.context_menu = None;
+            self.grid_context_menu = None;
             cx.notify();
             return;
         }
         self.context_menu = None;
+        self.grid_context_menu = None;
         self.drag_hover = None;
         match self.persist_workspace(workspace, false) {
             Ok(()) => {

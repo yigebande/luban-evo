@@ -87,6 +87,7 @@ impl LubanEvoApp {
         self.dialog = None;
         self.search.open = false;
         self.context_menu = None;
+        self.grid_context_menu = None;
         self.folder_context_menu = None;
         self.editing = None;
         self.table_desc_edit = None;

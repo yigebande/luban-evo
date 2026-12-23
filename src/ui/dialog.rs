@@ -4531,6 +4531,7 @@ impl LubanEvoApp {
             Ok(()) => {
                 self.dialog = None;
                 self.context_menu = None;
+                self.grid_context_menu = None;
                 if was_active {
                     self.locate_sidebar_table(&new_name);
                 }
@@ -4567,6 +4568,7 @@ impl LubanEvoApp {
             Ok(()) => {
                 self.dialog = None;
                 self.context_menu = None;
+                self.grid_context_menu = None;
                 self.remove_table_tabs(&table_name, window, cx);
                 self.set_toast(false, format!("已删除配置表 {table_name}"));
             }
@@ -4766,6 +4768,7 @@ impl LubanEvoApp {
             Ok(()) => {
                 self.dialog = None;
                 self.context_menu = None;
+                self.grid_context_menu = None;
                 let toast = if old_name == new_name {
                     format!("已更新字段 {table_name}.{new_name}")
                 } else {
@@ -4834,6 +4837,7 @@ impl LubanEvoApp {
             Ok(()) => {
                 self.dialog = None;
                 self.context_menu = None;
+                self.grid_context_menu = None;
                 self.set_toast(false, format!("已删除字段 {table_name}.{field_name}"));
             }
             Err(err) => {

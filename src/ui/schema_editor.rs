@@ -495,6 +495,7 @@ impl LubanEvoApp {
         self.overlay = None;
         self.dialog = None;
         self.context_menu = None;
+        self.grid_context_menu = None;
         self.folder_context_menu = None;
         self.table_desc_edit = None;
         self.search.open = false;

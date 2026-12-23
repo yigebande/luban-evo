@@ -20,6 +20,7 @@ use super::app::{LubanEvoApp, MainView, Palette, StudioSelection, export_colors}
 use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon, popover_shadow};
 use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
+use super::grid_context::GridContextTarget;
 use super::grid_ops::{
     GRID_ROW_HEIGHT, GridCellPos, GridRangeDragPayload, GridSelectionDragPreview,
     GridSelectionMode, GridSlot,
@@ -581,17 +582,6 @@ impl LubanEvoApp {
                     .child(format!("按 {} {arrow}  ·  清除", sort.col_name)),
             );
         }
-        if !compact_toolbar {
-            filter_row = filter_row.child(
-                div()
-                    .ml_auto()
-                    .text_size(px(11.))
-                    .text_color(p.muted)
-                    .whitespace_nowrap()
-                    .child("双击单元格编辑  ·  ↑↓ 选行"),
-            );
-        }
-
         // ---------------- 表头 ----------------
         let sort_snapshot = self.sort.clone();
         let mut header_row = div()
@@ -916,94 +906,56 @@ impl LubanEvoApp {
         let label = self.selection_summary(&selection);
         let clipboard_label = self.grid_clipboard.as_ref().map(|clip| clip.label());
         let rows = selection.mode == GridSelectionMode::Rows;
-        let mut actions = div().ml_auto().flex().flex_row().items_center().gap_1();
-        if rows {
-            actions = actions
-                .child(
-                    Button::new("grid-selection-move-up")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(IconName::ArrowUp)
-                        .label("上移")
-                        .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(-1, cx))),
-                )
-                .child(
-                    Button::new("grid-selection-move-down")
-                        .ghost()
-                        .small()
-                        .compact()
-                        .icon(IconName::ArrowDown)
-                        .label("下移")
-                        .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(1, cx))),
-                );
-        }
-        actions = actions
+        let mut bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .min_h(px(30.))
+            .px_1()
             .child(
-                Button::new("grid-selection-copy")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .label(if rows { "复制行" } else { "复制" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.copy_grid_selection(false, cx);
-                    })),
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.accent_text)
+                    .child(label),
             )
-            .child(
-                Button::new("grid-selection-cut")
-                    .ghost()
-                    .small()
-                    .compact()
-                    .label(if rows { "剪切行" } else { "剪切" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.copy_grid_selection(true, cx);
-                    })),
-            );
-        let mut paste = Button::new("grid-selection-paste")
-            .ghost()
-            .small()
-            .compact()
-            .label("粘贴");
-        if clipboard_label.is_some() {
-            paste = paste.on_click(cx.listener(|this, _, _, cx| {
-                this.paste_grid_clipboard(cx);
-            }));
-        } else {
-            paste = paste.disabled(true);
-        }
-        actions = actions.child(paste).child(
-            Button::new("grid-selection-delete")
-                .ghost()
-                .small()
-                .compact()
-                .label(if rows { "删除行" } else { "清空" })
-                .on_click(cx.listener(|this, _, _, cx| this.delete_grid_selection(cx))),
-        );
-        Some(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .min_h(px(30.))
-                .px_1()
-                .child(
+            .when_some(clipboard_label, |el, clip| {
+                el.child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(p.accent_text)
-                        .child(label),
+                        .text_size(px(10.5))
+                        .text_color(p.muted)
+                        .child(format!("剪贴板：{clip}")),
                 )
-                .when_some(clipboard_label, |el, clip| {
-                    el.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.muted)
-                            .child(format!("剪贴板：{clip}")),
+            });
+        if rows {
+            bar = bar.child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("grid-selection-move-up")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(IconName::ArrowUp)
+                            .label("上移")
+                            .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(-1, cx))),
                     )
-                })
-                .child(actions)
-                .into_any_element(),
-        )
+                    .child(
+                        Button::new("grid-selection-move-down")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(IconName::ArrowDown)
+                            .label("下移")
+                            .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(1, cx))),
+                    ),
+            );
+        }
+        Some(bar.into_any_element())
     }
 
     fn render_grid_row(
@@ -1098,6 +1050,17 @@ impl LubanEvoApp {
                 })
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.click_grid_row(row_index, event.modifiers().shift, cx);
+                }))
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.is_right_click() {
+                        cx.stop_propagation();
+                        this.open_grid_context_menu(
+                            GridContextTarget::Row { slot: row_index },
+                            event.position(),
+                            window,
+                            cx,
+                        );
+                    }
                 }))
                 .child(format!("{}", row_index + 1)),
         );
@@ -1265,6 +1228,20 @@ impl LubanEvoApp {
                         cx.notify();
                     }
                 }))
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.is_right_click() {
+                        cx.stop_propagation();
+                        this.open_grid_context_menu(
+                            GridContextTarget::Cell {
+                                slot: row_index,
+                                column: col_index,
+                            },
+                            event.position(),
+                            window,
+                            cx,
+                        );
+                    }
+                }))
                 .on_drag(
                     GridRangeDragPayload {
                         anchor: GridCellPos {
@@ -1379,6 +1356,17 @@ impl LubanEvoApp {
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.click_grid_row(slot_index, event.modifiers().shift, cx);
                 }))
+                .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.is_right_click() {
+                        cx.stop_propagation();
+                        this.open_grid_context_menu(
+                            GridContextTarget::Row { slot: slot_index },
+                            event.position(),
+                            window,
+                            cx,
+                        );
+                    }
+                }))
                 .child(format!("{}", slot_index + 1)),
         );
         for (col_index, spec) in layout.iter().enumerate() {
@@ -1415,6 +1403,20 @@ impl LubanEvoApp {
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if event.click_count() >= 2 {
                             this.activate_blank_grid_cell(slot_index, col_index, cx);
+                        }
+                    }))
+                    .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if event.is_right_click() {
+                            cx.stop_propagation();
+                            this.open_grid_context_menu(
+                                GridContextTarget::Cell {
+                                    slot: slot_index,
+                                    column: col_index,
+                                },
+                                event.position(),
+                                window,
+                                cx,
+                            );
                         }
                     }))
                     .on_drag(

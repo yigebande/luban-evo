@@ -26,6 +26,7 @@ use super::components::{CODE_FONT, UI_FONT, icon, icon_button};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::folder_actions::FolderContextMenu;
+use super::grid_context::GridContextMenu;
 use super::grid_ops::{GridClipboard, GridSelection, GridSlot};
 use super::inspector::{InspectorEnumDropdown, InspectorTextEdit};
 use super::menus::TopMenu;
@@ -248,6 +249,7 @@ pub struct LubanEvoApp {
     pub(crate) overlay: Option<Overlay>,
     pub(crate) dialog: Option<Dialog>,
     pub(crate) context_menu: Option<TableContextMenu>,
+    pub(crate) grid_context_menu: Option<GridContextMenu>,
     pub(crate) folder_context_menu: Option<FolderContextMenu>,
     pub(crate) drag_hover: Option<TableDropHover>,
     pub(crate) schema_drafts: BTreeMap<String, TableSchemaDraft>,
@@ -365,6 +367,7 @@ impl LubanEvoApp {
             overlay: None,
             dialog: None,
             context_menu: None,
+            grid_context_menu: None,
             folder_context_menu: None,
             drag_hover: None,
             schema_drafts: BTreeMap::new(),
@@ -718,6 +721,7 @@ impl LubanEvoApp {
         }
         self.open_menu = None;
         self.context_menu = None;
+        self.grid_context_menu = None;
         self.folder_context_menu = None;
         self.drag_hover = None;
         self.search_epoch = self.search_epoch.wrapping_add(1);
@@ -1350,6 +1354,7 @@ impl LubanEvoApp {
             || self.overlay.is_some()
             || self.search.open
             || self.context_menu.is_some()
+            || self.grid_context_menu.is_some()
             || self.folder_context_menu.is_some()
             || self.editing.is_some()
             || self.table_desc_edit.is_some()
@@ -1387,6 +1392,7 @@ impl LubanEvoApp {
             || self.overlay.is_some()
             || self.search.open
             || self.context_menu.is_some()
+            || self.grid_context_menu.is_some()
             || self.folder_context_menu.is_some()
             || self.editing.is_some()
             || self.table_desc_edit.is_some()
@@ -1973,6 +1979,7 @@ impl LubanEvoApp {
             || self.overlay.is_some()
             || self.search.open
             || self.context_menu.is_some()
+            || self.grid_context_menu.is_some()
             || self.folder_context_menu.is_some();
         let text_focus = self.editing.is_some()
             || self.table_desc_edit.is_some()
@@ -1984,6 +1991,9 @@ impl LubanEvoApp {
                 cx.notify();
             } else if self.folder_context_menu.is_some() {
                 self.folder_context_menu = None;
+                cx.notify();
+            } else if self.grid_context_menu.is_some() {
+                self.grid_context_menu = None;
                 cx.notify();
             } else if self.context_menu.is_some() {
                 self.context_menu = None;
@@ -2251,6 +2261,7 @@ impl Render for LubanEvoApp {
         let overlays = self.render_overlays(window, cx);
         let dialog = self.render_dialog(window, cx);
         let context_menu = self.render_table_context_menu(window, cx);
+        let grid_context_menu = self.render_grid_context_menu(cx);
         let folder_context_menu = self.render_folder_context_menu(window, cx);
         let menu_overlay = self.render_menu_overlay(cx);
 
@@ -2318,6 +2329,7 @@ impl Render for LubanEvoApp {
             .children(overlays)
             .when_some(dialog, |el, dialog| el.child(dialog))
             .when_some(context_menu, |el, menu| el.child(menu))
+            .when_some(grid_context_menu, |el, menu| el.child(menu))
             .when_some(folder_context_menu, |el, menu| el.child(menu))
             .children(menu_overlay)
     }
