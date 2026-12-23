@@ -26,11 +26,12 @@ use super::components::{CODE_FONT, UI_FONT, icon, icon_button};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::folder_actions::FolderContextMenu;
+use super::inspector::{InspectorEnumDropdown, InspectorTextEdit};
 use super::menus::TopMenu;
 use super::overlays::{
     EnumPicker, ExportMenu, Overlay, RefPicker, ref_candidate_search_key, ref_search_key_matches,
 };
-use super::schema_editor::{SchemaFieldDrop, TableSchemaDraft};
+use super::schema_editor::{SchemaFieldDragState, SchemaRowMotion, TableSchemaDraft};
 use super::table_actions::{TableContextMenu, TableDragPayload, TableDragPreview, TableDropHover};
 use super::table_view::{
     GridColumn, GridKind, SortSpec, UndoEntry, build_grid_columns, get_json_path, json_val_plain,
@@ -232,6 +233,9 @@ pub struct LubanEvoApp {
     pub(crate) focus_field: Option<String>,
     pub(crate) editing: Option<CellEdit>,
     pub(crate) table_desc_edit: Option<TableDescEdit>,
+    /// 属性抽屉里常驻的标量输入框（与 `inspector_enum_dropdown` 一起构成就地编辑状态）。
+    pub(crate) inspector_text_edits: Vec<InspectorTextEdit>,
+    pub(crate) inspector_enum_dropdown: Option<InspectorEnumDropdown>,
     pub(crate) studio_selected: Option<StudioSelection>,
     pub(crate) overlay: Option<Overlay>,
     pub(crate) dialog: Option<Dialog>,
@@ -239,7 +243,10 @@ pub struct LubanEvoApp {
     pub(crate) folder_context_menu: Option<FolderContextMenu>,
     pub(crate) drag_hover: Option<TableDropHover>,
     pub(crate) schema_drafts: BTreeMap<String, TableSchemaDraft>,
-    pub(crate) schema_field_drop: Option<SchemaFieldDrop>,
+    pub(crate) schema_field_drag: Option<SchemaFieldDragState>,
+    /// 表结构行换位后的滑动动画状态，按 protobuf 字段编号索引。
+    pub(crate) schema_row_motions: BTreeMap<u32, SchemaRowMotion>,
+    pub(crate) schema_row_motion_seq: u64,
     pub(crate) export_scope: ExportScope,
     pub(crate) undo: super::table_view::UndoStack,
     pub(crate) grid_scroll: UniformListScrollHandle,
@@ -339,6 +346,8 @@ impl LubanEvoApp {
             focus_field: None,
             editing: None,
             table_desc_edit: None,
+            inspector_text_edits: Vec::new(),
+            inspector_enum_dropdown: None,
             studio_selected: None,
             overlay: None,
             dialog: None,
@@ -346,7 +355,9 @@ impl LubanEvoApp {
             folder_context_menu: None,
             drag_hover: None,
             schema_drafts: BTreeMap::new(),
-            schema_field_drop: None,
+            schema_field_drag: None,
+            schema_row_motions: BTreeMap::new(),
+            schema_row_motion_seq: 0,
             export_scope: ExportScope::All,
             undo: super::table_view::UndoStack::default(),
             grid_scroll: UniformListScrollHandle::new(),
@@ -556,6 +567,7 @@ impl LubanEvoApp {
             self.selected_pk = None;
             self.focus_field = None;
             self.inspector_open = false;
+            self.clear_inspector_edit_state();
             self.backlinks.clear();
         }
         if let Some(edit) = &self.editing
@@ -816,6 +828,7 @@ impl LubanEvoApp {
         }
         if changed {
             self.editing = None;
+            self.clear_inspector_edit_state();
             self.backlinks.clear();
         }
         self.selected_pk = Some(pk);
@@ -1139,6 +1152,10 @@ impl LubanEvoApp {
                 return false;
             }
         }
+        if !self.flush_inspector_text_edits(cx) {
+            cx.notify();
+            return false;
+        }
         true
     }
 
@@ -1225,6 +1242,10 @@ impl LubanEvoApp {
 
     /// Ctrl+Z / toolbar 撤销：回放最近一次行级编辑（更新字段 / 新增行 / 删除行）。
     pub(crate) fn undo_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 属性抽屉的常驻输入框没有独立的「编辑模式」：先落盘未提交的文本，再回放历史。
+        if !self.flush_inspector_text_edits(cx) {
+            return;
+        }
         if self.view != MainView::Table
             || self.dialog.is_some()
             || self.overlay.is_some()
@@ -1259,6 +1280,9 @@ impl LubanEvoApp {
 
     /// Ctrl+Shift+Z / Ctrl+Y / toolbar 重做。
     pub(crate) fn redo_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_inspector_text_edits(cx) {
+            return;
+        }
         if self.view != MainView::Table
             || self.dialog.is_some()
             || self.overlay.is_some()
@@ -1850,7 +1874,9 @@ impl LubanEvoApp {
             || self.search.open
             || self.context_menu.is_some()
             || self.folder_context_menu.is_some();
-        let text_focus = self.editing.is_some() || self.table_desc_edit.is_some();
+        let text_focus = self.editing.is_some()
+            || self.table_desc_edit.is_some()
+            || self.inspector_text_focus(window, cx);
 
         if key == "escape" {
             if self.open_menu.is_some() {
@@ -1896,6 +1922,10 @@ impl LubanEvoApp {
                 cx.notify();
             } else if self.table_desc_edit.is_some() {
                 self.cancel_table_desc_edit(cx);
+            } else if self.inspector_enum_dropdown.is_some() {
+                self.close_inspector_enum_dropdown(cx);
+            } else if self.cancel_focused_inspector_text(window, cx) {
+                // 已把聚焦输入框还原为当前行值；不再关闭抽屉。
             } else if self.inspector_open && self.view == MainView::Table {
                 self.inspector_open = false;
                 self.focus_field = None;

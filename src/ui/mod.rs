@@ -11,6 +11,7 @@ pub mod dialog;
 pub mod field_form;
 pub mod filter_builder;
 pub mod folder_actions;
+pub mod inspector;
 pub mod item_editor;
 pub mod menus;
 pub mod overlays;

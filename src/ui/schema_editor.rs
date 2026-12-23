@@ -1,6 +1,8 @@
 //! 表结构页的草稿状态：字段修改、删除、添加与拖拽排序只改这里，
 //! 直到用户点「保存」才通过 `replace_table_fields` 真正写入 proto 与 SQLite。
 
+use gpui_kit::component::Sizable;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::proto_writer::{EditableField, ProtoWorkspace};
@@ -197,51 +199,221 @@ mod tests {
         untouched.rebase_metadata(&fresh);
         assert!(!untouched.is_dirty());
     }
+
+    #[test]
+    fn changed_row_offsets_start_moved_rows_at_their_previous_slots() {
+        // 把 a 从 0 拖到 2：顺序变成 b、c、a；b/c 各上移一行，a 下移两行。
+        let offsets = super::changed_row_offsets(&[1, 2, 3, 4], &[2, 3, 1, 4], 56.);
+        assert_eq!(offsets.len(), 3);
+        assert!(offsets.contains(&(1, -112.)));
+        assert!(offsets.contains(&(2, 56.)));
+        assert!(offsets.contains(&(3, 56.)));
+        assert!(!offsets.iter().any(|(number, _)| *number == 4));
+
+        // 顺序未变时没有动画。
+        assert!(super::changed_row_offsets(&[1, 2, 3], &[1, 2, 3], 56.).is_empty());
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct SchemaFieldDragPayload {
-    pub from: usize,
-    pub label: String,
+    pub field: EditableField,
+    /// 拖动开始时的序号，用于整行浮层的左侧徽标。
+    pub ordinal: usize,
+    /// 真实字段行宽度（窗口逻辑像素），浮层与真实行等宽以便无缝“接管”这一行。
+    pub width: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SchemaFieldDrop {
-    pub insert_at: usize,
+/// 换位前后每个发生位移的字段：(字段编号, 起始纵向偏移)。
+/// 偏移 =（旧索引 − 新索引）× 行高；叠在已换位的新槽位上即回到旧位置，动画再把 `top` 归零。
+fn changed_row_offsets(before: &[u32], after: &[u32], row_height: f32) -> Vec<(u32, f32)> {
+    let mut offsets = Vec::new();
+    for (new_index, number) in after.iter().enumerate() {
+        let Some(old_index) = before.iter().position(|candidate| candidate == number) else {
+            continue;
+        };
+        if old_index == new_index {
+            continue;
+        }
+        offsets.push((*number, (old_index as f32 - new_index as f32) * row_height));
+    }
+    offsets
 }
+
+/// 当前正在拖动的字段。插入位置不在这里：跨过行中线就立即重排草稿，
+/// 因此草稿顺序本身就是实时预览，松手时不需要再做一次移动。
+pub(crate) struct SchemaFieldDragState {
+    pub field_number: u32,
+}
+
+/// 换位后的滑动动画：`seq` 每次换位递增以重新播放，`from` 为相对新槽位的起始纵向偏移。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SchemaRowMotion {
+    pub seq: u64,
+    pub from: f32,
+}
+
+/// 表结构字段行的固定高度；换位滑动距离 = 行号差 × 该高度，必须与真实布局一致。
+pub(crate) const SCHEMA_ROW_HEIGHT: f32 = 56.;
 
 pub(crate) struct SchemaFieldDragPreview {
-    pub label: String,
-    pub offset: Point<Pixels>,
+    pub field: EditableField,
+    pub ordinal: usize,
+    pub width: f32,
 }
 
 impl Render for SchemaFieldDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = active_palette();
+        let field = &self.field;
+        let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
+        if field.primary_key {
+            badges = badges.child(schema_tag(
+                if field.auto_increment {
+                    "PK · 自增"
+                } else {
+                    "PK"
+                },
+                p.accent_soft,
+                p.accent_text,
+            ));
+        }
+        if field.index {
+            badges = badges.child(schema_tag("索引", p.header, p.text2));
+        }
+        if field.export == crate::schema::ExportTarget::Both {
+            badges = badges.child(
+                div()
+                    .font_family(CODE_FONT)
+                    .text_size(px(10.))
+                    .text_color(p.muted)
+                    .child("导出 c,s"),
+            );
+        } else {
+            let (bg, fg) = super::app::export_colors(&p, field.export);
+            badges = badges.child(schema_tag(field.export.as_str(), bg, fg));
+        }
+
         div()
-            .pl(self.offset.x + px(14.))
-            .pt(self.offset.y + px(12.))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .w(px(self.width))
+            .h(px(SCHEMA_ROW_HEIGHT))
+            .px_3()
+            .rounded(px(6.))
+            .bg(p.panel)
+            .border_1()
+            .border_color(p.accent)
+            .shadow(vec![BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if p.dark { 0.42 } else { 0.18 }),
+                offset: point(px(0.), px(6.)),
+                blur_radius: px(20.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
             .child(
                 div()
-                    .px_3()
-                    .py_1()
-                    .rounded(px(6.))
-                    .bg(p.panel)
-                    .border_1()
-                    .border_color(p.accent)
-                    .text_color(p.text)
-                    .text_size(px(12.))
-                    .font_family(CODE_FONT)
-                    .shadow(vec![BoxShadow {
-                        color: hsla(0.0, 0.0, 0.0, if p.dark { 0.38 } else { 0.16 }),
-                        offset: point(px(0.), px(5.)),
-                        blur_radius: px(16.),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }])
-                    .child(self.label.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.))
+                    .w(px(50.))
+                    .flex_none()
+                    .child(
+                        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::GripVertical)
+                            .with_size(px(13.))
+                            .text_color(p.muted),
+                    )
+                    .child(ordinal_badge(self.ordinal, &p)),
             )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(CODE_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.5))
+                                    .text_color(p.text)
+                                    .child(field.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(CODE_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(p.text2)
+                                    .child(super::field_form::describe_editable_type(
+                                        &field.field_type,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .font_family(CODE_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .child(format!("#{}", field.number)),
+                            )
+                            .child(badges),
+                    )
+                    .when(!field.desc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_color(p.muted)
+                                .text_size(px(11.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(field.desc.clone()),
+                        )
+                    }),
+            )
+            // 为操作列占位，保证浮层中段文字与真实行逐列对齐。
+            .child(div().w(px(210.)).flex_none())
     }
+}
+
+fn schema_tag(label: &str, bg: Hsla, fg: Hsla) -> AnyElement {
+    div()
+        .px_2()
+        .py(px(2.))
+        .rounded(px(4.))
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(10.5))
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn ordinal_badge(index: usize, p: &super::app::Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(24.))
+        .h(px(22.))
+        .rounded(px(5.))
+        .bg(p.header)
+        .border_1()
+        .border_color(p.border)
+        .font_family(CODE_FONT)
+        .text_size(px(10.5))
+        .text_color(p.muted)
+        .child(index.to_string())
+        .into_any_element()
 }
 
 impl LubanEvoApp {
@@ -324,7 +496,8 @@ impl LubanEvoApp {
         self.folder_context_menu = None;
         self.table_desc_edit = None;
         self.search.open = false;
-        self.schema_field_drop = None;
+        self.schema_field_drag = None;
+        self.schema_row_motions.clear();
         cx.notify();
     }
 
@@ -332,7 +505,8 @@ impl LubanEvoApp {
         if let Some(draft) = self.schema_drafts.get_mut(table_name) {
             draft.reset();
         }
-        self.schema_field_drop = None;
+        self.schema_field_drag = None;
+        self.schema_row_motions.clear();
         cx.notify();
     }
 
@@ -359,7 +533,8 @@ impl LubanEvoApp {
         })();
         match result {
             Ok(()) => {
-                self.schema_field_drop = None;
+                self.schema_field_drag = None;
+                self.schema_row_motions.clear();
                 self.set_toast(false, format!("已保存 {table_name} 的表结构"));
             }
             Err(err) => {
@@ -373,6 +548,8 @@ impl LubanEvoApp {
         cx.notify();
     }
 
+    /// `insert_at` 是移除被拖字段前在 `fields` 中的插入位置（0..=len）。
+    /// 实际发生换位时为移动的行记录滑动动画的起始偏移。
     pub(crate) fn reorder_schema_draft_field(
         &mut self,
         table_name: &str,
@@ -380,31 +557,86 @@ impl LubanEvoApp {
         insert_at: usize,
         cx: &mut Context<Self>,
     ) -> bool {
-        let changed = self
-            .schema_drafts
-            .get_mut(table_name)
-            .is_some_and(|draft| draft.move_field(from, insert_at));
-        self.schema_field_drop = None;
-        if changed {
-            if let Some(draft) = self.schema_drafts.get_mut(table_name) {
-                draft.error = None;
+        let before: Vec<u32>;
+        let after: Vec<u32>;
+        {
+            let Some(draft) = self.schema_drafts.get_mut(table_name) else {
+                return false;
+            };
+            before = draft.fields.iter().map(|field| field.number).collect();
+            if !draft.move_field(from, insert_at) {
+                return false;
             }
-            cx.notify();
+            draft.error = None;
+            after = draft.fields.iter().map(|field| field.number).collect();
         }
-        changed
+        for (number, from) in changed_row_offsets(&before, &after, SCHEMA_ROW_HEIGHT) {
+            self.schema_row_motion_seq = self.schema_row_motion_seq.wrapping_add(1);
+            self.schema_row_motions.insert(
+                number,
+                SchemaRowMotion {
+                    seq: self.schema_row_motion_seq,
+                    from,
+                },
+            );
+        }
+        cx.notify();
+        true
     }
 
-    pub(crate) fn finish_schema_field_drag(
+    /// 拖动经过某一行：指针跨过该行中线就立即重排草稿，字段行随鼠标实时换位。
+    pub(crate) fn drag_schema_field_over_row(
         &mut self,
         payload: &SchemaFieldDragPayload,
+        hovered_index: usize,
+        insert_after: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(drop) = self.schema_field_drop.take() else {
-            return;
-        };
+        if self
+            .schema_field_drag
+            .as_ref()
+            .is_none_or(|drag| drag.field_number != payload.field.number)
+        {
+            // 新一次拖动开始：清掉上一次残留的动画偏移。
+            self.schema_row_motions.clear();
+            self.schema_field_drag = Some(SchemaFieldDragState {
+                field_number: payload.field.number,
+            });
+            cx.notify();
+        }
         let Some(table_name) = self.active_table.clone() else {
             return;
         };
-        self.reorder_schema_draft_field(&table_name, payload.from, drop.insert_at, cx);
+        let Some(draft) = self.schema_drafts.get(&table_name) else {
+            return;
+        };
+        let Some(from) = draft
+            .fields
+            .iter()
+            .position(|field| field.number == payload.field.number)
+        else {
+            return;
+        };
+        let insert_at = hovered_index + usize::from(insert_after);
+        let target = if insert_at > from {
+            insert_at - 1
+        } else {
+            insert_at
+        };
+        if target == from {
+            return;
+        }
+        self.reorder_schema_draft_field(&table_name, from, insert_at, cx);
+    }
+
+    /// 松手：实时重排已经写进草稿，这里只结束拖动状态并停止占位行的淡化。
+    pub(crate) fn finish_schema_field_drag(
+        &mut self,
+        _payload: &SchemaFieldDragPayload,
+        cx: &mut Context<Self>,
+    ) {
+        if self.schema_field_drag.take().is_some() {
+            cx.notify();
+        }
     }
 }

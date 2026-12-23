@@ -53,17 +53,6 @@ pub struct RefPicker {
     pub(crate) _sub: Subscription,
 }
 
-pub struct ValueInputState {
-    pub table_name: String,
-    pub pk: String,
-    pub path: Vec<String>,
-    pub field_label: String,
-    pub scalar: ScalarType,
-    pub input: Entity<InputState>,
-    pub error: Option<String>,
-    _sub: Subscription,
-}
-
 pub struct ListEditorState {
     pub table_name: String,
     pub pk: String,
@@ -81,7 +70,6 @@ pub enum Overlay {
     Export(ExportMenu),
     Enum(EnumPicker),
     Ref(RefPicker),
-    Value(ValueInputState),
     List(ListEditorState),
     ListItem(Box<ListItemEditorState>),
 }
@@ -365,59 +353,6 @@ impl LubanEvoApp {
                         .into_any_element();
                     modal_backdrop("overlay-ref-backdrop", BackdropTarget::Overlay, p, cx, card)
                 }
-                Overlay::Value(m) => {
-                    let state = m.input.clone();
-                    let title = format!("编辑 · {}", m.field_label);
-                    let subtitle = m.scalar.display_name().to_string();
-                    let error = m.error.clone();
-                    let mut body = div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_4()
-                        .child(Input::new(&state).w_full());
-                    if let Some(err) = error {
-                        body =
-                            body.child(div().text_color(p.danger).text_size(px(11.5)).child(err));
-                    }
-                    body = body.child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .pt_2()
-                            .child(
-                                Button::new("value-cancel")
-                                    .ghost()
-                                    .small()
-                                    .label("取消")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.overlay = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("value-save")
-                                    .primary()
-                                    .small()
-                                    .label("保存")
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.save_value_overlay(cx)),
-                                    ),
-                            ),
-                    );
-                    let card = modal_card("overlay-value-card", 460., p, cx)
-                        .child(overlay_header(title, subtitle, p))
-                        .child(body)
-                        .into_any_element();
-                    modal_backdrop(
-                        "overlay-value-backdrop",
-                        BackdropTarget::Overlay,
-                        p,
-                        cx,
-                        card,
-                    )
-                }
                 Overlay::List(m) => self.render_list_overlay(
                     m.table_name.clone(),
                     m.pk.clone(),
@@ -678,30 +613,6 @@ impl LubanEvoApp {
             .into_any_element();
         modal_backdrop("search-backdrop", BackdropTarget::Search, p, cx, card)
     }
-    pub(crate) fn save_value_overlay(&mut self, cx: &mut Context<Self>) {
-        let Some(Overlay::Value(v)) = &self.overlay else {
-            return;
-        };
-        let raw = v.input.read(cx).value().to_string();
-        let Some(value) = parse_scalar_str(v.scalar, &raw) else {
-            let msg = format!("无法解析为 {}：{}", v.scalar.display_name(), raw.trim());
-            if let Some(Overlay::Value(v)) = self.overlay.as_mut() {
-                v.error = Some(msg.clone());
-            }
-            self.set_toast(true, msg);
-            cx.notify();
-            return;
-        };
-        let table_name = v.table_name.clone();
-        let pk = v.pk.clone();
-        let path = v.path.clone();
-        let _ = table_name;
-        if self.commit_cell_value(&pk, &path, value, cx) {
-            self.overlay = None;
-        }
-        cx.notify();
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn render_list_overlay(
         &mut self,
@@ -1024,51 +935,6 @@ impl LubanEvoApp {
                 }),
             ),
         }
-    }
-
-    /// 供属性抽屉打开标量值编辑浮层
-    pub(crate) fn open_value_input(
-        &mut self,
-        pk: &str,
-        path: &[String],
-        field_label: &str,
-        scalar: ScalarType,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.flush_pending_edits(cx) {
-            return;
-        }
-        let Some(table) = self.active_table_schema() else {
-            return;
-        };
-        let Some(row) = self.find_row(&table, pk) else {
-            return;
-        };
-        let current = super::table_view::get_json_path(row, path)
-            .map(json_val_plain)
-            .unwrap_or_default();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
-        input.update(cx, |state, cx| state.focus(window, cx));
-        let sub = cx.subscribe(&input, |this, _state, event, cx| {
-            if matches!(
-                event,
-                gpui_kit::component::input::InputEvent::PressEnter { .. }
-            ) {
-                this.save_value_overlay(cx);
-            }
-        });
-        self.overlay = Some(Overlay::Value(ValueInputState {
-            table_name: table.name,
-            pk: pk.to_string(),
-            path: path.to_vec(),
-            field_label: field_label.to_string(),
-            scalar,
-            input,
-            error: None,
-            _sub: sub,
-        }));
-        cx.notify();
     }
 
     pub(crate) fn open_list_editor(

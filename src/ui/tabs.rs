@@ -86,8 +86,9 @@ impl LubanEvoApp {
         self.folder_context_menu = None;
         self.editing = None;
         self.table_desc_edit = None;
+        self.clear_inspector_edit_state();
         self.drag_hover = None;
-        self.schema_field_drop = None;
+        self.schema_field_drag = None;
     }
 
     /// 将指定标签的工作快照装载到扁平字段中，并重新加载当前表的行数据。
@@ -214,7 +215,7 @@ impl LubanEvoApp {
             if let Some(WorkspaceTab::Table(state)) = self.tabs.get_mut(self.active_tab) {
                 state.view = MainView::Table;
             }
-            self.schema_field_drop = None;
+            self.schema_field_drag = None;
             self.editing = None;
             self.table_desc_edit = None;
             cx.notify();
@@ -290,7 +291,7 @@ impl LubanEvoApp {
         if let Some(WorkspaceTab::Table(state)) = self.tabs.get_mut(self.active_tab) {
             state.view = MainView::Table;
         }
-        self.schema_field_drop = None;
+        self.schema_field_drag = None;
         self.editing = None;
         self.table_desc_edit = None;
         cx.notify();

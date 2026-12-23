@@ -3,6 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value as JsonValue;
@@ -17,9 +18,8 @@ use crate::storage::{LeafKind, SortDir};
 use super::app::{LubanEvoApp, MainView, Palette, StudioSelection, export_colors};
 use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon};
-use super::field_form::{describe_editable_type, describe_schema_type};
-use super::overlays::{EnumPicker, Overlay};
-use super::schema_editor::{SchemaFieldDragPayload, SchemaFieldDragPreview, SchemaFieldDrop};
+use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
+use super::schema_editor::{SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview};
 use super::table_view::{
     GridColumn, GridKind, cell_display_text, find_field_by_path, format_list_value,
     format_ref_value, get_json_path, json_val_plain, row_pk_display,
@@ -956,7 +956,7 @@ impl LubanEvoApp {
     /// 独立的表结构页：字段的顺序、类型与去留先进入草稿，只有点「保存」才会写回 proto 与 SQLite。
     fn render_table_structure(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -987,22 +987,24 @@ impl LubanEvoApp {
         let fields = draft.fields.clone();
         let dirty = draft.is_dirty();
         let draft_error = draft.error.clone();
-        let row_count = self
-            .row_counts
-            .get(&table_name)
-            .copied()
-            .unwrap_or(self.total_rows);
         let field_count = fields.len();
-        let pk_name = fields
-            .iter()
-            .find(|field| field.primary_key)
-            .map(|field| field.name.clone())
-            .unwrap_or_else(|| table.primary_key_field.clone());
-        let drop_target = if cx.has_active_drag() {
-            self.schema_field_drop
+        // 拖动结束后（包括在行外松手）清理残留的活动拖动状态。
+        if !cx.has_active_drag() && self.schema_field_drag.is_some() {
+            self.schema_field_drag = None;
+        }
+        let dragging_number = if cx.has_active_drag() {
+            self.schema_field_drag
+                .as_ref()
+                .map(|drag| drag.field_number)
         } else {
             None
         };
+        // 拖动的整行浮层需要与真实行等宽：主区域宽度 = 视口 - 活动栏 - 侧栏 - 页面左右内边距。
+        let row_width = (f32::from(window.viewport_size().width)
+            - 46.
+            - if self.sidebar_open { 248. } else { 0. }
+            - 24.)
+            .max(320.);
 
         let mut title = div()
             .flex()
@@ -1071,45 +1073,15 @@ impl LubanEvoApp {
                     .child(save_btn),
             );
 
-        let mut meta = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .text_size(px(11.))
-            .text_color(p.muted)
-            .child(format!("{field_count} 个字段"))
-            .child("·")
-            .child(format!("{row_count} 行"))
-            .child("·")
-            .child(format!("主键 {pk_name}"));
-        if !table.desc.is_empty() {
-            meta = meta.child("·").child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .whitespace_nowrap()
-                    .child(table.desc.clone()),
-            );
-        }
         let meta_row = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap_3()
+            .justify_end()
             .w_full()
-            .min_w_0()
-            .child(meta)
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(10.5))
-                    .text_color(p.muted)
-                    .child("拖放整行或 ↑↓ 调整顺序 · 修改后点保存生效"),
-            );
+            .text_size(px(10.5))
+            .text_color(p.muted)
+            .child("拖放整行或 ↑↓ 调整顺序");
 
         let column_header = div()
             .flex()
@@ -1248,9 +1220,7 @@ impl LubanEvoApp {
                 down_btn
             };
 
-            let show_before = drop_target.is_some_and(|drop| drop.insert_at == idx);
-            let show_after = idx + 1 == field_count
-                && drop_target.is_some_and(|drop| drop.insert_at == field_count);
+            let is_dragged = dragging_number == Some(field.number);
             let row = div()
                 .id(SharedString::from(format!("schema-row-{idx}")))
                 .relative()
@@ -1258,24 +1228,28 @@ impl LubanEvoApp {
                 .flex_row()
                 .items_center()
                 .gap_3()
+                .h(px(SCHEMA_ROW_HEIGHT))
                 .px_3()
-                .py(px(7.))
-                .min_h(px(48.))
                 .bg(p.panel)
                 .border_b_1()
                 .border_color(p.border)
                 .cursor(CursorStyle::OpenHand)
-                .hover(move |style| style.bg(p.header))
+                .when(!is_dragged, move |el| {
+                    el.hover(move |style| style.bg(p.header))
+                })
+                .when(is_dragged, |el| el.bg(p.accent_soft).opacity(0.45))
                 .on_drag(
                     SchemaFieldDragPayload {
-                        from: idx,
-                        label: field_name.clone(),
+                        field: field.clone(),
+                        ordinal: idx + 1,
+                        width: row_width,
                     },
-                    |drag: &SchemaFieldDragPayload, offset, _, cx| {
+                    |drag: &SchemaFieldDragPayload, _offset, _, cx| {
                         cx.stop_propagation();
                         cx.new(|_| SchemaFieldDragPreview {
-                            label: drag.label.clone(),
-                            offset,
+                            field: drag.field.clone(),
+                            ordinal: drag.ordinal,
+                            width: drag.width,
                         })
                     },
                 )
@@ -1287,13 +1261,9 @@ impl LubanEvoApp {
                         let pointer_y = f32::from(event.event.position.y);
                         let center_y = f32::from(event.bounds.origin.y)
                             + f32::from(event.bounds.size.height) * 0.5;
-                        let next = Some(SchemaFieldDrop {
-                            insert_at: if pointer_y < center_y { idx } else { idx + 1 },
-                        });
-                        if this.schema_field_drop != next {
-                            this.schema_field_drop = next;
-                            cx.notify();
-                        }
+                        let payload = event.drag(cx).clone();
+                        // 实时重排：跨过行中线时立即换位，其他行以滑动动画让出位置。
+                        this.drag_schema_field_over_row(&payload, idx, pointer_y >= center_y, cx);
                     },
                 ))
                 .on_drop(
@@ -1423,32 +1393,23 @@ impl LubanEvoApp {
                                     );
                                 })),
                         ),
-                )
-                .when(show_before, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left(px(8.))
-                            .right(px(8.))
-                            .h(px(2.))
-                            .rounded(px(1.))
-                            .bg(p.accent),
-                    )
-                })
-                .when(show_after, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left(px(8.))
-                            .right(px(8.))
-                            .h(px(2.))
-                            .rounded(px(1.))
-                            .bg(p.accent),
-                    )
-                });
-            list = list.child(row);
+                );
+            // 换位后的行从旧位置滑动到新槽位：一帧内用 `top` 偏移回旧位置，再用动画归零。
+            let motion = self.schema_row_motions.get(&field.number).copied();
+            if let Some(motion) = motion {
+                let from = motion.from;
+                let motion_id = SharedString::from(format!(
+                    "schema-row-motion-{}-{}",
+                    field.number, motion.seq
+                ));
+                list = list.child(row.with_animation(
+                    motion_id,
+                    Animation::new(std::time::Duration::from_millis(210)).with_easing(ease_in_out),
+                    move |el, t| el.top(px(from * (1.0 - t))),
+                ));
+            } else {
+                list = list.child(row);
+            }
         }
 
         let panel = div()
@@ -1536,13 +1497,7 @@ impl LubanEvoApp {
             )
             .when(total > 0, |el| {
                 el.child(tag(&total.to_string(), p.accent_soft, p.accent_text, p))
-            })
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(p.muted)
-                    .child("直接定义在这张表内 · 随表保存"),
-            );
+            });
         let enum_owner = root_owner.clone();
         let object_owner = root_owner;
         header = header.child(
@@ -1916,39 +1871,13 @@ impl LubanEvoApp {
         column.into_any_element()
     }
 
-    pub(crate) fn open_enum_picker_for_field(
-        &mut self,
-        pk: &str,
-        path: &[String],
-        label: &str,
-        variants: Vec<(String, i32)>,
-        current: String,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.flush_pending_edits(cx) {
-            return;
-        }
-        let Some(table) = self.active_table_schema() else {
-            return;
-        };
-        self.overlay = Some(Overlay::Enum(EnumPicker {
-            table_name: table.name,
-            pk: pk.to_string(),
-            path: path.to_vec(),
-            field_label: label.to_string(),
-            variants,
-            current,
-        }));
-        cx.notify();
-    }
-
     // ---------------------------------------------------------------------
     // 右侧属性抽屉
     // ---------------------------------------------------------------------
 
     pub(crate) fn render_inspector(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -1961,6 +1890,7 @@ impl LubanEvoApp {
         let Some(row) = self.find_row(&table, &selected_pk).cloned() else {
             return div().into_any_element();
         };
+        self.sync_inspector_edits(&table, &row, &selected_pk, window, cx);
         let title_name = row
             .get("name")
             .and_then(|value| value.as_str())
@@ -2028,126 +1958,325 @@ impl LubanEvoApp {
 
             let value_row = match &leaf.field.kind {
                 FieldKind::Scalar(scalar) => {
-                    let text = match scalar {
-                        ScalarType::Bool => value
-                            .as_bool()
-                            .map(|boolean| boolean.to_string())
-                            .unwrap_or_default(),
-                        ScalarType::Bytes => format!(
-                            "<{} bytes>",
-                            value.as_array().map(|array| array.len()).unwrap_or(0)
-                        ),
-                        _ => json_val_plain(&value),
-                    };
-                    let is_string = matches!(scalar, ScalarType::String);
-                    let text_element = div()
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_hidden()
-                        .when(is_string, |el| el.whitespace_normal().line_clamp(4))
-                        .when(!is_string, |el| el.text_ellipsis().whitespace_nowrap())
-                        .text_size(px(12.))
-                        .font_family(if is_string { UI_FONT } else { CODE_FONT })
-                        .text_color(if text.is_empty() { p.muted } else { p.text })
-                        .child(if text.is_empty() {
-                            "（空）".to_string()
-                        } else {
-                            text
-                        });
-                    let mut row_el = div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(text_element);
-                    if !leaf.field.primary_key {
-                        if *scalar == ScalarType::Bytes {
-                            row_el = row_el
-                                .child(div().text_color(p.muted).text_size(px(10.)).child("只读"));
-                        } else if *scalar == ScalarType::Bool {
-                            let current = value.as_bool().unwrap_or(false);
-                            let pk = selected_pk.clone();
-                            let path = leaf.path.clone();
-                            for boolean in [true, false] {
-                                let chip = super::components::ui_chip(
-                                    SharedString::from(format!(
-                                        "insp-bool-{}-{}",
-                                        leaf.label, boolean
-                                    )),
-                                    if boolean { "true" } else { "false" },
-                                    current == boolean,
-                                    &p,
-                                );
-                                let pk = pk.clone();
-                                let path = path.clone();
-                                row_el = row_el.child(chip.on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.set_bool_cell(&pk, &path, boolean, cx);
-                                    },
-                                )));
+                    let inline_editable = !leaf.field.primary_key
+                        && !matches!(scalar, ScalarType::Bool | ScalarType::Bytes);
+                    if inline_editable {
+                        // 可直接写入的基本类型：常驻输入框，Enter / 失焦即保存，不再有「编辑」按钮。
+                        let control = self
+                            .inspector_text_edits
+                            .iter()
+                            .find(|edit| {
+                                edit.table_name == table.name
+                                    && edit.pk == selected_pk
+                                    && edit.path == leaf.path
+                            })
+                            .map(|edit| (edit.input.clone(), edit.error.clone()));
+                        match control {
+                            Some((input, error)) => {
+                                let mut column = div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .w_full()
+                                    .child(Input::new(&input).small().w_full());
+                                if let Some(err) = error {
+                                    column = column.child(
+                                        div().text_color(p.danger).text_size(px(10.5)).child(err),
+                                    );
+                                }
+                                column.into_any_element()
                             }
-                        } else {
-                            let pk = selected_pk.clone();
-                            let path = leaf.path.clone();
-                            let label = leaf.label.clone();
-                            let scalar = *scalar;
-                            row_el =
-                                row_el.child(
-                                    Button::new(SharedString::from(format!(
-                                        "insp-edit-{}",
-                                        leaf.label
-                                    )))
-                                    .ghost()
-                                    .small()
-                                    .compact()
-                                    .icon(IconName::SquarePen)
-                                    .label("编辑")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_value_input(
-                                            &pk, &path, &label, scalar, window, cx,
-                                        );
-                                    })),
-                                );
+                            None => div().into_any_element(),
                         }
+                    } else {
+                        let text = match scalar {
+                            ScalarType::Bool => value
+                                .as_bool()
+                                .map(|boolean| boolean.to_string())
+                                .unwrap_or_default(),
+                            ScalarType::Bytes => format!(
+                                "<{} bytes>",
+                                value.as_array().map(|array| array.len()).unwrap_or(0)
+                            ),
+                            _ => json_val_plain(&value),
+                        };
+                        let is_string = matches!(scalar, ScalarType::String);
+                        let text_element = div()
+                            .min_w_0()
+                            .flex_1()
+                            .overflow_hidden()
+                            .when(is_string, |el| el.whitespace_normal().line_clamp(4))
+                            .when(!is_string, |el| el.text_ellipsis().whitespace_nowrap())
+                            .text_size(px(12.))
+                            .font_family(if is_string { UI_FONT } else { CODE_FONT })
+                            .text_color(if text.is_empty() { p.muted } else { p.text })
+                            .child(if text.is_empty() {
+                                "（空）".to_string()
+                            } else {
+                                text
+                            });
+                        let mut row_el = div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(text_element);
+                        if !leaf.field.primary_key {
+                            if *scalar == ScalarType::Bytes {
+                                row_el = row_el.child(
+                                    div().text_color(p.muted).text_size(px(10.)).child("只读"),
+                                );
+                            } else if *scalar == ScalarType::Bool {
+                                let current = value.as_bool().unwrap_or(false);
+                                let pk = selected_pk.clone();
+                                let path = leaf.path.clone();
+                                for boolean in [true, false] {
+                                    let chip = super::components::ui_chip(
+                                        SharedString::from(format!(
+                                            "insp-bool-{}-{}",
+                                            leaf.label, boolean
+                                        )),
+                                        if boolean { "true" } else { "false" },
+                                        current == boolean,
+                                        &p,
+                                    );
+                                    let pk = pk.clone();
+                                    let path = path.clone();
+                                    row_el = row_el.child(chip.on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.set_bool_cell(&pk, &path, boolean, cx);
+                                        },
+                                    )));
+                                }
+                            }
+                        }
+                        row_el.into_any_element()
                     }
-                    row_el.into_any_element()
                 }
                 FieldKind::Enum(enumeration) => {
                     let current = json_val_plain(&value);
                     let pk = selected_pk.clone();
                     let path = leaf.path.clone();
                     let label = leaf.label.clone();
-                    let variants = enumeration.variants.clone();
-                    let current_label = current.clone();
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new(SharedString::from(format!("insp-enum-{}", leaf.label)))
-                                .outline()
-                                .small()
-                                .compact()
-                                .icon(IconName::ChevronsUpDown)
-                                .label(if current.is_empty() {
-                                    "选择…".to_string()
-                                } else {
-                                    current
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_enum_picker_for_field(
-                                        &pk,
-                                        &path,
-                                        &label,
-                                        variants.clone(),
-                                        current_label.clone(),
-                                        cx,
+                    let open = self.inspector_enum_dropdown.as_ref().is_some_and(|open| {
+                        open.table_name == table.name
+                            && open.pk == selected_pk
+                            && open.path == leaf.path
+                    });
+                    let row_id = SharedString::from(format!("insp-enum-{}", leaf.label));
+                    let row_pk = pk.clone();
+                    let row_path = path.clone();
+                    // 左对齐的下拉框：占满属性列宽，文字靠左，展开后在字段下方显示可滚动列表。
+                    let mut column = div().flex().flex_col().gap_1().w_full();
+                    column = column.child(
+                        div()
+                            .id(row_id)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .w_full()
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(6.))
+                            .bg(p.panel)
+                            .border_1()
+                            .border_color(if open { p.accent } else { p.border_strong })
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .hover(move |style| style.bg(p.hover))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_align(TextAlign::Left)
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .text_color(if current.is_empty() { p.muted } else { p.text })
+                                    .child(if current.is_empty() {
+                                        "选择枚举项…".to_string()
+                                    } else {
+                                        current.clone()
+                                    }),
+                            )
+                            .child(icon(IconName::ChevronsUpDown, 13., p.muted))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_inspector_enum_dropdown(&row_pk, &row_path, window, cx);
+                            })),
+                    );
+                    if open {
+                        let dropdown = self.inspector_enum_dropdown.as_ref().map(|open| {
+                            (
+                                open.query.clone(),
+                                open.search_input.clone(),
+                                open.scroll.clone(),
+                            )
+                        });
+                        if let Some((query, search_input, scroll)) = dropdown {
+                            let trimmed = query.trim().to_string();
+                            let matched: Vec<(String, i32)> = if trimmed.is_empty() {
+                                enumeration.variants.clone()
+                            } else {
+                                let names: Vec<&str> = enumeration
+                                    .variants
+                                    .iter()
+                                    .map(|(name, _)| name.as_str())
+                                    .collect();
+                                ranked_type_matches(&names, &trimmed)
+                                    .into_iter()
+                                    .filter_map(|name| {
+                                        enumeration
+                                            .variants
+                                            .iter()
+                                            .find(|(variant, _)| variant == name)
+                                            .cloned()
+                                    })
+                                    .collect()
+                            };
+                            let mut panel = div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(p.border_strong)
+                                .bg(p.panel)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .py_1()
+                                        .border_b_1()
+                                        .border_color(p.border)
+                                        .child(
+                                            Input::new(&search_input)
+                                                .small()
+                                                .cleanable(true)
+                                                .w_full(),
+                                        ),
+                                );
+                            if matched.is_empty() {
+                                panel = panel.child(
+                                    div()
+                                        .px_2()
+                                        .py_2()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("没有匹配的枚举项"),
+                                );
+                            } else {
+                                let mut rows = div().flex().flex_col().w_full();
+                                for (variant, number) in matched {
+                                    let selected = current == variant;
+                                    let pick = JsonValue::String(variant.clone());
+                                    let opt_pk = pk.clone();
+                                    let opt_path = path.clone();
+                                    rows = rows.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "insp-enum-opt-{}-{}",
+                                                label, number
+                                            )))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .w_full()
+                                            .h(px(27.))
+                                            .flex_none()
+                                            .pl_2()
+                                            .pr(px(14.))
+                                            .cursor_pointer()
+                                            .when(selected, |el| el.bg(p.selected))
+                                            .hover(move |style| {
+                                                style.bg(if selected {
+                                                    p.selected
+                                                } else {
+                                                    p.hover
+                                                })
+                                            })
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .text_align(TextAlign::Left)
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .whitespace_nowrap()
+                                                    .font_family(CODE_FONT)
+                                                    .text_size(px(11.5))
+                                                    .text_color(if selected {
+                                                        p.accent_text
+                                                    } else {
+                                                        p.text
+                                                    })
+                                                    .child(variant),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(10.))
+                                                    .text_color(p.muted)
+                                                    .child(number.to_string()),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if this.commit_cell_value(
+                                                    &opt_pk,
+                                                    &opt_path,
+                                                    pick.clone(),
+                                                    cx,
+                                                ) {
+                                                    this.inspector_enum_dropdown = None;
+                                                }
+                                                cx.notify();
+                                            })),
                                     );
-                                })),
-                        )
-                        .into_any_element()
+                                }
+                                // 候选区固定最大高度；候选过多时右侧显示常驻滚动条。
+                                panel = panel.child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .max_h(px(188.))
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .id("inspector-enum-list")
+                                                .w_full()
+                                                .max_h(px(188.))
+                                                .overflow_y_scroll()
+                                                .track_scroll(&scroll)
+                                                .child(rows),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom_0()
+                                                .child(
+                                                    Scrollbar::new(&scroll)
+                                                        .id("inspector-enum-scrollbar")
+                                                        .axis(ScrollbarAxis::Vertical)
+                                                        .mode(ScrollbarMode::Always)
+                                                        .viewport_from_layout(),
+                                                ),
+                                        ),
+                                );
+                            }
+                            column = column.child(panel);
+                        }
+                    }
+                    column.into_any_element()
                 }
                 FieldKind::Ref(reference) => {
                     let text = format_ref_value(reference, &value, &self.display_names);
