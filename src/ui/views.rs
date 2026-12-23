@@ -19,11 +19,16 @@ use super::app::{LubanEvoApp, MainView, Palette, StudioSelection, export_colors}
 use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon};
 use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
-use super::schema_editor::{SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview};
+use super::schema_editor::{
+    SCHEMA_ACTION_COLUMN_WIDTH, SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview,
+};
 use super::table_view::{
     GridColumn, GridKind, cell_display_text, find_field_by_path, format_list_value,
     format_ref_value, get_json_path, json_val_plain, row_pk_display,
 };
+
+const SCHEMA_EDIT_BUTTON_WIDTH: f32 = 64.;
+const SCHEMA_DELETE_BUTTON_WIDTH: f32 = 76.;
 
 #[derive(Clone)]
 struct ColumnLayout {
@@ -1100,7 +1105,7 @@ impl LubanEvoApp {
             .child(div().flex_1().child("字段"))
             .child(
                 div()
-                    .w(px(210.))
+                    .w(px(SCHEMA_ACTION_COLUMN_WIDTH))
                     .flex_none()
                     .text_align(TextAlign::Right)
                     .child("操作"),
@@ -1346,7 +1351,7 @@ impl LubanEvoApp {
                         .items_center()
                         .justify_end()
                         .gap_1()
-                        .w(px(210.))
+                        .w(px(SCHEMA_ACTION_COLUMN_WIDTH))
                         .flex_none()
                         .child(up_btn)
                         .child(down_btn)
@@ -1355,6 +1360,7 @@ impl LubanEvoApp {
                                 .outline()
                                 .small()
                                 .compact()
+                                .w(px(SCHEMA_EDIT_BUTTON_WIDTH))
                                 .icon(IconName::SquarePen)
                                 .label("编辑")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1372,6 +1378,7 @@ impl LubanEvoApp {
                                 .ghost()
                                 .small()
                                 .compact()
+                                .w(px(SCHEMA_DELETE_BUTTON_WIDTH))
                                 .icon(if field.primary_key {
                                     IconName::Lock
                                 } else {

@@ -252,6 +252,7 @@ pub struct Button {
     compact: bool,
     disabled: bool,
     full_width: bool,
+    fixed_width: Option<Pixels>,
     icon: Option<IconName>,
     on_click: Option<ClickHandler>,
 }
@@ -265,6 +266,7 @@ impl Button {
             compact: false,
             disabled: false,
             full_width: false,
+            fixed_width: None,
             icon: None,
             on_click: None,
         }
@@ -320,6 +322,12 @@ impl Button {
         self
     }
 
+    /// 固定按钮外框宽度，供操作列等需要跨行逐列对齐的场景使用。
+    pub fn w(mut self, width: Pixels) -> Self {
+        self.fixed_width = Some(width);
+        self
+    }
+
     pub fn on_click(
         mut self,
         handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -341,10 +349,14 @@ impl IntoElement for Button {
             compact,
             disabled,
             full_width,
+            fixed_width,
             icon,
             on_click,
         } = self;
         let mut el = ui_btn(id, label, icon, variant, compact, disabled, &p);
+        if let Some(width) = fixed_width {
+            el = el.w(width);
+        }
         if full_width {
             el = el.w_full();
         }

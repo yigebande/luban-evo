@@ -1,6 +1,7 @@
 //! 表头字段表单、引用条件构造器与所有配置弹窗（GPUI 视图 / 浮层）。
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Popup;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -13,12 +14,16 @@ use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog
 use super::app::{LubanEvoApp, MainView, Palette, WorkspaceDbMigration, export_colors};
 use super::components::{
     BackdropTarget, Button, CODE_FONT, icon, modal_backdrop, modal_card, overlay_header,
+    popover_shadow,
 };
 use super::field_form::{
     FieldDraft, FieldTypeChoice, describe_editable_type, describe_schema_type, ranked_type_matches,
 };
 use super::filter_builder::{FilterClauseDraft, FilterDraft, default_value_for_field};
 use super::table_view::row_pk_json;
+
+const FIELD_FORM_LABEL_WIDTH: f32 = 44.;
+const FIELD_FORM_CONTROL_WIDTH: f32 = 190.;
 
 pub enum Dialog {
     NewTable(NewTableState),
@@ -155,6 +160,11 @@ fn field_label(text: &str, p: &Palette) -> Div {
         .text_size(px(11.5))
         .flex_none()
         .child(text.to_string())
+}
+
+/// 字段表单的固定标签列：标签文字左对齐，同行控件从同一位置开始。
+fn form_label(text: &str, p: &Palette) -> Div {
+    field_label(text, p).w(px(FIELD_FORM_LABEL_WIDTH))
 }
 
 fn apply_auto_increment_start(field: &mut EditableField, raw: &str) -> Result<(), String> {
@@ -862,21 +872,35 @@ impl Render for FieldForm {
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(field_label("字段名", &p))
-                .child(Input::new(&self.name_input).small().w(px(190.)))
-                .child(div().w(px(8.)))
-                .child(field_label("导出端", &p))
-                .children(ExportTarget::ALL.map(|target| {
-                    chip(
-                        SharedString::from(format!("ff-export-{}", target.as_str())),
-                        target.as_str(),
-                        draft.export == target,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.draft.export = target;
-                        cx.notify();
-                    }))
-                })),
+                .w_full()
+                .child(form_label("字段名", &p))
+                .child(
+                    Input::new(&self.name_input)
+                        .small()
+                        .w(px(FIELD_FORM_CONTROL_WIDTH)),
+                )
+                .child(
+                    div()
+                        .ml_4()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(field_label("导出端", &p))
+                        .children(ExportTarget::ALL.map(|target| {
+                            chip(
+                                SharedString::from(format!("ff-export-{}", target.as_str())),
+                                target.as_str(),
+                                draft.export == target,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.draft.export = target;
+                                    cx.notify();
+                                },
+                            ))
+                        })),
+                ),
         );
 
         // 类型分类下拉：只列四个分类；具体内容由选中分类在下方展开。
@@ -887,7 +911,7 @@ impl Render for FieldForm {
             .items_center()
             .justify_between()
             .gap_2()
-            .w(px(180.))
+            .w(px(FIELD_FORM_CONTROL_WIDTH))
             .h(px(28.))
             .px_2()
             .rounded(px(6.))
@@ -919,7 +943,8 @@ impl Render for FieldForm {
             .flex_row()
             .items_center()
             .gap_2()
-            .child(field_label("类型", &p))
+            .w_full()
+            .child(form_label("类型", &p))
             .child(selector);
         if self.allow_list && !type_locked {
             type_row = type_row.child(
@@ -959,9 +984,8 @@ impl Render for FieldForm {
                     ),
             );
         }
-        root = root.child(type_row);
-
-        if self.type_menu_open && !type_locked {
+        // 菜单放在 Popup 的延迟浮层里，不参与表单布局；展开时覆盖下方内容而不会撑高弹窗。
+        let menu = if self.type_menu_open && !type_locked {
             let mut menu = div()
                 .id("ff-type-menu")
                 .flex()
@@ -972,7 +996,8 @@ impl Render for FieldForm {
                 .rounded(px(6.))
                 .bg(p.panel)
                 .border_1()
-                .border_color(p.border_strong);
+                .border_color(p.border_strong)
+                .shadow(popover_shadow(&p));
             for choice in FieldTypeChoice::BASE_CHOICES {
                 let selected = choice == base;
                 menu = menu.child(
@@ -1002,8 +1027,18 @@ impl Render for FieldForm {
                         .child(choice.label()),
                 );
             }
-            root = root.child(menu);
+            Some(menu)
+        } else {
+            None
+        };
+        let mut type_field = Popup::new("ff-type-field", type_row)
+            .anchor(Anchor::TopLeft)
+            .offset(px(6.))
+            .w_full();
+        if let Some(menu) = menu {
+            type_field = type_field.content(menu);
         }
+        root = root.child(type_field);
 
         // 类型相关的配置区（根据四个分类展开具体内容）。
         match base {

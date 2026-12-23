@@ -255,6 +255,8 @@ pub(crate) struct SchemaRowMotion {
 
 /// 表结构字段行的固定高度；换位滑动距离 = 行号差 × 该高度，必须与真实布局一致。
 pub(crate) const SCHEMA_ROW_HEIGHT: f32 = 56.;
+/// 表结构右侧操作列宽：两个 26px 排序按钮 + 64px 编辑 + 76px 删除 + 3×4px 间距。
+pub(crate) const SCHEMA_ACTION_COLUMN_WIDTH: f32 = 204.;
 
 pub(crate) struct SchemaFieldDragPreview {
     pub field: EditableField,
@@ -381,7 +383,7 @@ impl Render for SchemaFieldDragPreview {
                     }),
             )
             // 为操作列占位，保证浮层中段文字与真实行逐列对齐。
-            .child(div().w(px(210.)).flex_none())
+            .child(div().w(px(SCHEMA_ACTION_COLUMN_WIDTH)).flex_none())
     }
 }
 
