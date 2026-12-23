@@ -24,3 +24,4 @@
 - [2026-12-24：表头 / 枚举锚定下拉、字段类型菜单对齐与属性抽屉标题精简](./2026-12-24-anchored-dropdowns-and-dismissible-hints.md)
 - [2026-12-24：稀疏行网格、范围选择与行列剪贴板、稀疏自增主键、枚举 / 值对象删除](./2026-12-24-sparse-grid-range-clipboard-and-type-deletion.md)
 - [2026-12-24：范围拖选去掉跟随浮层，数据行取消拖动换位](./2026-12-24-grid-selection-without-drag-ghost.md)
+- [2026-12-24：表格右键菜单、选区状态机与属性抽屉解耦](./2026-12-24-grid-context-menu-and-selection-fsm.md)
