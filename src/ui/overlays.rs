@@ -22,7 +22,6 @@ use super::table_view::{
 pub struct ExportMenu {
     pub table_name: String,
     pub path: Vec<String>,
-    pub label: String,
     pub current: ExportTarget,
 }
 
@@ -30,7 +29,6 @@ pub struct EnumPicker {
     pub table_name: String,
     pub pk: String,
     pub path: Vec<String>,
-    pub field_label: String,
     pub variants: Vec<(String, i32)>,
     pub current: String,
 }
@@ -87,6 +85,25 @@ pub(crate) fn ref_search_key_matches(search_key: &str, query_lower: &str) -> boo
     query_lower.is_empty() || search_key.contains(query_lower)
 }
 
+/// 锚定下拉的窗口级点击接收层：只负责点击外部或滚动外部时收起浮层。
+/// 真正的菜单位于触发元素旁边的 `Popup` 延迟层中，因此这里保持透明，
+/// 不再绘制居中卡片或整页变暗的模态遮罩。
+fn anchored_dropdown_dismiss(id: &'static str, cx: &mut Context<LubanEvoApp>) -> AnyElement {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.overlay = None;
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
 impl LubanEvoApp {
     pub(crate) fn render_overlays(
         &mut self,
@@ -101,98 +118,8 @@ impl LubanEvoApp {
             let p = self.palette;
             let el = match overlay {
                 Overlay::ListItem(_) => self.render_list_item_overlay(cx),
-                Overlay::Export(m) => {
-                    let table_name = m.table_name.clone();
-                    let path = m.path.clone();
-                    let label = m.label.clone();
-                    let current = m.current;
-                    let mut items = div().flex().flex_col().gap_1().p_3();
-                    for (target, title) in [
-                        (ExportTarget::Both, "c,s  ·  前后端"),
-                        (ExportTarget::Client, "c  ·  仅前端"),
-                        (ExportTarget::Server, "s  ·  仅后端"),
-                    ] {
-                        let selected = target == current;
-                        let mut b = Button::new(SharedString::from(format!(
-                            "export-opt-{}",
-                            target.as_str()
-                        )))
-                        .small()
-                        .label(format!(
-                            "{}   {}",
-                            if selected { "✓" } else { " " },
-                            title
-                        ));
-                        b = if selected { b.primary() } else { b.ghost() };
-                        let t = table_name.clone();
-                        let path = path.clone();
-                        items =
-                            items.child(b.w_full().on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_field_export(&t, &path, target, cx);
-                            })));
-                    }
-                    let card = modal_card("overlay-export-card", 390., p, cx)
-                        .child(overlay_header(format!("导出端 · {label}"), "", p))
-                        .child(items)
-                        .into_any_element();
-                    modal_backdrop(
-                        "overlay-export-backdrop",
-                        BackdropTarget::Overlay,
-                        p,
-                        cx,
-                        card,
-                    )
-                }
-                Overlay::Enum(m) => {
-                    let pk = m.pk.clone();
-                    let path = m.path.clone();
-                    let title = format!("选择 · {}", m.field_label);
-                    let variants = m.variants.clone();
-                    let current = m.current.clone();
-                    let mut list = div()
-                        .id("enum-picker-list")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .p_3()
-                        .gap_1();
-                    for (vname, num) in variants {
-                        let selected = vname == current;
-                        let mut b =
-                            Button::new(SharedString::from(format!("enum-opt-{num}-{vname}")))
-                                .small()
-                                .label(format!("{vname}  ({num})"));
-                        b = if selected { b.primary() } else { b.ghost() };
-                        let pk = pk.clone();
-                        let path = path.clone();
-                        let v = vname.clone();
-                        list =
-                            list.child(b.w_full().on_click(cx.listener(move |this, _, _, cx| {
-                                if this.commit_cell_value(
-                                    &pk,
-                                    &path,
-                                    JsonValue::String(v.clone()),
-                                    cx,
-                                ) {
-                                    this.overlay = None;
-                                }
-                                cx.notify();
-                            })));
-                    }
-                    let card = modal_card("overlay-enum-card", 340., p, cx)
-                        .child(overlay_header(title, "", p))
-                        .child(list)
-                        .into_any_element();
-                    modal_backdrop(
-                        "overlay-enum-backdrop",
-                        BackdropTarget::Overlay,
-                        p,
-                        cx,
-                        card,
-                    )
-                }
+                Overlay::Export(_) => anchored_dropdown_dismiss("overlay-export-dismiss", cx),
+                Overlay::Enum(_) => anchored_dropdown_dismiss("overlay-enum-dismiss", cx),
                 Overlay::Ref(m) => {
                     let pk = m.pk.clone();
                     let path = m.path.clone();

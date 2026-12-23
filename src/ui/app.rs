@@ -1340,7 +1340,6 @@ impl LubanEvoApp {
             table_name: table.name.clone(),
             pk: pk.to_string(),
             path: col.path.clone(),
-            field_label: col.label.clone(),
             variants: en.variants.clone(),
             current,
         }));
@@ -1444,7 +1443,6 @@ impl LubanEvoApp {
         &mut self,
         table_name: &str,
         path: Vec<String>,
-        label: String,
         current: ExportTarget,
         cx: &mut Context<Self>,
     ) {
@@ -1454,7 +1452,6 @@ impl LubanEvoApp {
         self.overlay = Some(Overlay::Export(ExportMenu {
             table_name: table_name.to_string(),
             path,
-            label,
             current,
         }));
         cx.notify();

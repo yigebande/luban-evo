@@ -1,6 +1,7 @@
 //! 主页面板：虚拟化数据网格、表结构草稿页、属性抽屉与对象/枚举库。
 
 use gpui_kit::assets::IconName;
+use gpui_kit::base::Popup;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
@@ -17,8 +18,9 @@ use crate::storage::{LeafKind, SortDir};
 
 use super::app::{LubanEvoApp, MainView, Palette, StudioSelection, export_colors};
 use super::commands::AppCommand;
-use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon};
+use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon, popover_shadow};
 use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
+use super::overlays::Overlay;
 use super::schema_editor::{
     SCHEMA_ACTION_COLUMN_WIDTH, SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview,
 };
@@ -29,6 +31,151 @@ use super::table_view::{
 
 const SCHEMA_EDIT_BUTTON_WIDTH: f32 = 64.;
 const SCHEMA_DELETE_BUTTON_WIDTH: f32 = 76.;
+const ENUM_DROPDOWN_FONT_SIZE: f32 = 11.5;
+const ENUM_DROPDOWN_MIN_WIDTH: f32 = 96.;
+const ENUM_DROPDOWN_HORIZONTAL_EXTRA: f32 = 24.;
+const ENUM_DROPDOWN_MAX_HEIGHT: f32 = 280.;
+
+/// 枚举下拉的宽度由所有选项实际排版后的像素宽度决定，而不是沿用固定卡片宽度。
+fn enum_dropdown_width(window: &Window, variants: &[(String, i32)]) -> Pixels {
+    let longest = variants
+        .iter()
+        .map(|(name, _)| {
+            let run = TextRun {
+                len: name.len(),
+                font: font(CODE_FONT),
+                ..Default::default()
+            };
+            window
+                .text_system()
+                .layout_line(name.clone(), px(ENUM_DROPDOWN_FONT_SIZE), &[run], None)
+                .width
+        })
+        .max()
+        .unwrap_or(px(0.));
+    (longest + px(ENUM_DROPDOWN_HORIZONTAL_EXTRA)).max(px(ENUM_DROPDOWN_MIN_WIDTH))
+}
+
+fn enum_dropdown_menu(
+    variants: &[(String, i32)],
+    current: &str,
+    pk: &str,
+    path: &[String],
+    width: Pixels,
+    p: Palette,
+    cx: &mut Context<LubanEvoApp>,
+) -> AnyElement {
+    let mut menu = div()
+        .id("grid-enum-dropdown")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .w(width)
+        .max_h(px(ENUM_DROPDOWN_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .p_1()
+        .rounded(px(6.))
+        .bg(p.panel)
+        .border_1()
+        .border_color(p.border_strong)
+        .shadow(popover_shadow(&p));
+    for (variant, number) in variants {
+        let selected = variant == current;
+        let pick = JsonValue::String(variant.clone());
+        let opt_pk = pk.to_string();
+        let opt_path = path.to_vec();
+        menu = menu.child(
+            div()
+                .id(SharedString::from(format!(
+                    "grid-enum-option-{number}-{variant}"
+                )))
+                .flex()
+                .items_center()
+                .flex_none()
+                .w_full()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .font_family(CODE_FONT)
+                .text_size(px(ENUM_DROPDOWN_FONT_SIZE))
+                .whitespace_nowrap()
+                .when(selected, |el| {
+                    el.bg(p.accent_soft).text_color(p.accent_text)
+                })
+                .when(!selected, |el| el.text_color(p.text))
+                .hover(move |style| style.bg(if selected { p.accent_soft } else { p.hover }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.commit_cell_value(&opt_pk, &opt_path, pick.clone(), cx) {
+                        this.overlay = None;
+                    }
+                    cx.notify();
+                }))
+                .child(variant.clone()),
+        );
+    }
+    menu.into_any_element()
+}
+
+fn export_dropdown_menu(
+    table_name: &str,
+    path: &[String],
+    current: ExportTarget,
+    p: Palette,
+    cx: &mut Context<LubanEvoApp>,
+) -> AnyElement {
+    let mut menu = div()
+        .id("table-export-dropdown")
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .w(px(174.))
+        .p_1()
+        .rounded(px(6.))
+        .bg(p.panel)
+        .border_1()
+        .border_color(p.border_strong)
+        .shadow(popover_shadow(&p));
+    for (target, label) in [
+        (ExportTarget::Both, "c,s · 前后端"),
+        (ExportTarget::Client, "c · 仅前端"),
+        (ExportTarget::Server, "s · 仅后端"),
+    ] {
+        let selected = target == current;
+        let table_for_click = table_name.to_string();
+        let path_for_click = path.to_vec();
+        menu = menu.child(
+            div()
+                .id(SharedString::from(format!(
+                    "table-export-option-{}",
+                    target.as_str()
+                )))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.))
+                .w_full()
+                .h(px(28.))
+                .px_2()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(11.5))
+                .when(selected, |el| {
+                    el.bg(p.accent_soft).text_color(p.accent_text)
+                })
+                .when(!selected, |el| el.text_color(p.text))
+                .hover(move |style| style.bg(if selected { p.accent_soft } else { p.hover }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_field_export(&table_for_click, &path_for_click, target, cx);
+                }))
+                .child(div().w(px(12.)).flex_none().when(selected, |el| {
+                    el.child(icon(IconName::Check, 11., p.accent_text))
+                }))
+                .child(label),
+        );
+    }
+    menu.into_any_element()
+}
 
 #[derive(Clone)]
 struct ColumnLayout {
@@ -519,15 +666,19 @@ impl LubanEvoApp {
             }
 
             let (ebg, efg) = export_colors(&p, col.export);
-            let export_tip = match col.export {
-                ExportTarget::Both => "导出端：前端 c + 后端 s · 点击修改",
-                ExportTarget::Client => "导出端：仅前端 c · 点击修改",
-                ExportTarget::Server => "导出端：仅后端 s · 点击修改",
-            };
             let table_for_export = table_name.clone();
             let path_for_export = col.path.clone();
-            let label_for_export = col.label.clone();
-            let current_export = col.export;
+            let export_open = matches!(
+                &self.overlay,
+                Some(Overlay::Export(menu))
+                    if menu.table_name == table_name && menu.path == col.path
+            );
+            let current_export = match &self.overlay {
+                Some(Overlay::Export(menu)) if export_open => menu.current,
+                _ => col.export,
+            };
+            let table_for_click = table_for_export.clone();
+            let path_for_click = path_for_export.clone();
             let export_btn = div()
                 .id(SharedString::from(format!("export-{}", col.col_name)))
                 .flex()
@@ -538,12 +689,10 @@ impl LubanEvoApp {
                 .bg(ebg)
                 .cursor_pointer()
                 .hover(move |style| style.bg(p.selected).text_color(p.accent_text))
-                .tooltip(move |_, cx| cx.new(|_| TextTooltip { text: export_tip }).into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.open_export_menu(
-                        &table_for_export,
-                        path_for_export.clone(),
-                        label_for_export.clone(),
+                        &table_for_click,
+                        path_for_click.clone(),
                         current_export,
                         cx,
                     );
@@ -555,6 +704,21 @@ impl LubanEvoApp {
                         .text_color(efg)
                         .child(format!("{} ▾", col.export.as_str())),
                 );
+            let mut export_control = Popup::new(
+                SharedString::from(format!("export-popup-{}-{}", table_name, col.col_name)),
+                export_btn,
+            )
+            .anchor(Anchor::TopLeft)
+            .offset(px(4.));
+            if export_open {
+                export_control = export_control.content(export_dropdown_menu(
+                    &table_for_export,
+                    &path_for_export,
+                    current_export,
+                    p,
+                    cx,
+                ));
+            }
 
             header_row = header_row.child(
                 div()
@@ -587,7 +751,7 @@ impl LubanEvoApp {
                                     .whitespace_nowrap()
                                     .child(col.type_label()),
                             )
-                            .child(export_btn),
+                            .child(export_control),
                     ),
             );
         }
@@ -661,10 +825,16 @@ impl LubanEvoApp {
                 uniform_list(
                     "table-rows",
                     row_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         range
                             .map(|index| {
-                                this.render_grid_row(index, &table_for_rows, &layout_for_rows, cx)
+                                this.render_grid_row(
+                                    index,
+                                    &table_for_rows,
+                                    &layout_for_rows,
+                                    window,
+                                    cx,
+                                )
                             })
                             .collect()
                     }),
@@ -730,6 +900,7 @@ impl LubanEvoApp {
         row_index: usize,
         table: &TableSchema,
         layout: &[ColumnLayout],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
@@ -800,6 +971,14 @@ impl LubanEvoApp {
 
         for (col_index, spec) in layout.iter().enumerate() {
             let col = &spec.col;
+            let active_enum = match (&self.overlay, &col.kind) {
+                (Some(Overlay::Enum(menu)), GridKind::Leaf(LeafKind::Enum(_)))
+                    if menu.table_name == table.name && menu.pk == pk && menu.path == col.path =>
+                {
+                    Some((menu.variants.clone(), menu.current.clone()))
+                }
+                _ => None,
+            };
             let is_editing = edit_key
                 .as_ref()
                 .is_some_and(|(edit_pk, col_name, _)| edit_pk == &pk && col_name == &col.col_name);
@@ -858,102 +1037,117 @@ impl LubanEvoApp {
             } else {
                 None
             };
-            row_el = row_el.child(
-                div()
-                    .id(SharedString::from(format!("cell-{row_index}-{col_index}")))
-                    .w(px(spec.min_width))
-                    .flex_grow(spec.grow)
-                    .flex_shrink(0.)
-                    .flex()
-                    .items_center()
-                    .px_2()
-                    .border_r_1()
-                    .border_color(p.border)
-                    .overflow_hidden()
-                    .cursor(if is_pk {
-                        CursorStyle::Arrow
-                    } else {
-                        CursorStyle::PointingHand
-                    })
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        let dbl = event.click_count() >= 2;
-                        if dbl && !is_pk {
-                            match &kind_for_click {
-                                GridKind::Leaf(LeafKind::Scalar(ScalarType::Bool)) => {
-                                    this.toggle_bool_cell(&pk_for_click, &path_for_click, cx);
-                                    return;
-                                }
-                                GridKind::Leaf(LeafKind::Scalar(ScalarType::Bytes)) => {}
-                                GridKind::Leaf(LeafKind::Scalar(_)) => {
-                                    this.start_cell_edit(
-                                        &pk_for_click,
-                                        &col_for_picker.col_name,
-                                        window,
-                                        cx,
-                                    );
-                                    return;
-                                }
-                                GridKind::Leaf(LeafKind::Enum(_)) => {
-                                    this.open_enum_picker(
+            let cell = div()
+                .id(SharedString::from(format!("cell-{row_index}-{col_index}")))
+                .w(px(spec.min_width))
+                .flex_grow(spec.grow)
+                .flex_shrink(0.)
+                .flex()
+                .items_center()
+                .px_2()
+                .border_r_1()
+                .border_color(p.border)
+                .overflow_hidden()
+                .cursor(if is_pk {
+                    CursorStyle::Arrow
+                } else {
+                    CursorStyle::PointingHand
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    let dbl = event.click_count() >= 2;
+                    if dbl && !is_pk {
+                        match &kind_for_click {
+                            GridKind::Leaf(LeafKind::Scalar(ScalarType::Bool)) => {
+                                this.toggle_bool_cell(&pk_for_click, &path_for_click, cx);
+                                return;
+                            }
+                            GridKind::Leaf(LeafKind::Scalar(ScalarType::Bytes)) => {}
+                            GridKind::Leaf(LeafKind::Scalar(_)) => {
+                                this.start_cell_edit(
+                                    &pk_for_click,
+                                    &col_for_picker.col_name,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            GridKind::Leaf(LeafKind::Enum(_)) => {
+                                this.open_enum_picker(&pk_for_click, &col_for_picker, window, cx);
+                                return;
+                            }
+                            GridKind::Leaf(LeafKind::Ref(reference)) => {
+                                this.open_ref_picker(
+                                    &pk_for_click,
+                                    &path_for_click,
+                                    &label_for_click,
+                                    reference,
+                                    window,
+                                    cx,
+                                );
+                                return;
+                            }
+                            GridKind::List(_) => {
+                                if let Some(field) = &field_for_list {
+                                    this.open_list_editor(
                                         &pk_for_click,
                                         &col_for_picker,
+                                        field,
                                         window,
                                         cx,
                                     );
-                                    return;
                                 }
-                                GridKind::Leaf(LeafKind::Ref(reference)) => {
-                                    this.open_ref_picker(
-                                        &pk_for_click,
-                                        &path_for_click,
-                                        &label_for_click,
-                                        reference,
-                                        window,
-                                        cx,
-                                    );
-                                    return;
-                                }
-                                GridKind::List(_) => {
-                                    if let Some(field) = &field_for_list {
-                                        this.open_list_editor(
-                                            &pk_for_click,
-                                            &col_for_picker,
-                                            field,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    return;
-                                }
+                                return;
                             }
                         }
-                        let focus = match &kind_for_click {
-                            GridKind::Leaf(LeafKind::Ref(_)) | GridKind::List(_) => {
-                                Some(top_field.clone())
-                            }
-                            _ => None,
-                        };
-                        this.select_row(pk_for_click.clone(), focus, cx);
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_align(if spec.numeric {
-                                TextAlign::Right
-                            } else {
-                                TextAlign::Left
-                            })
-                            .text_size(px(12.))
-                            .font_family(if use_mono { CODE_FONT } else { UI_FONT })
-                            .text_color(if text.is_empty() { p.muted } else { text_color })
-                            .when(is_pk, |el| el.font_weight(FontWeight::SEMIBOLD))
-                            .child(text),
-                    ),
-            );
+                    }
+                    let focus = match &kind_for_click {
+                        GridKind::Leaf(LeafKind::Ref(_)) | GridKind::List(_) => {
+                            Some(top_field.clone())
+                        }
+                        _ => None,
+                    };
+                    this.select_row(pk_for_click.clone(), focus, cx);
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .text_align(if spec.numeric {
+                            TextAlign::Right
+                        } else {
+                            TextAlign::Left
+                        })
+                        .text_size(px(12.))
+                        .font_family(if use_mono { CODE_FONT } else { UI_FONT })
+                        .text_color(if text.is_empty() { p.muted } else { text_color })
+                        .when(is_pk, |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .child(text),
+                );
+
+            let cell: AnyElement = if let Some((variants, current)) = active_enum {
+                let dropdown_width = enum_dropdown_width(window, &variants);
+                let dropdown =
+                    enum_dropdown_menu(&variants, &current, &pk, &col.path, dropdown_width, p, cx);
+                // 浮层挂在单元格自身：左缘贴齐单元格，菜单在下一行直接展开；宽度由最长选项实测得出。
+                Popup::new(
+                    SharedString::from(format!("enum-cell-popup-{row_index}-{col_index}")),
+                    cell.w_full().h_full(),
+                )
+                .anchor(Anchor::TopLeft)
+                .offset(px(2.))
+                .w(px(spec.min_width))
+                .h_full()
+                .flex_grow(spec.grow)
+                .flex_shrink(0.)
+                .content(dropdown)
+                .into_any_element()
+            } else {
+                cell.into_any_element()
+            };
+            row_el = row_el.child(cell);
         }
         row_el.into_any_element()
     }
@@ -2562,48 +2756,36 @@ impl LubanEvoApp {
                     .border_b_1()
                     .border_color(p.border)
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
+                        div().flex().flex_col().gap(px(1.)).min_w_0().child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(CODE_FONT)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.))
+                                        .text_color(p.text)
+                                        .child(format!(
+                                            "{} #{}",
+                                            table.row_message_name, selected_pk
+                                        )),
+                                )
+                                .when(!title_name.is_empty(), |el| {
+                                    el.child(
                                         div()
-                                            .font_family(CODE_FONT)
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(px(13.))
-                                            .text_color(p.text)
-                                            .child(format!(
-                                                "{} #{}",
-                                                table.row_message_name, selected_pk
-                                            )),
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_color(p.text2)
+                                            .text_size(px(11.5))
+                                            .child(title_name.clone()),
                                     )
-                                    .when(!title_name.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .min_w_0()
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .text_color(p.text2)
-                                                .text_size(px(11.5))
-                                                .child(title_name.clone()),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_family(CODE_FONT)
-                                    .text_size(px(10.))
-                                    .text_color(p.muted)
-                                    .child(format!("{} · 行属性", table.name)),
-                            ),
+                                }),
+                        ),
                     )
                     .child(
                         icon_action(

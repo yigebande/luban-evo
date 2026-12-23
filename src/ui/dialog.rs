@@ -1021,52 +1021,6 @@ impl Render for FieldForm {
                 }));
         }
 
-        let mut type_row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .w_full()
-            .child(form_label("类型", &p))
-            .child(selector);
-        if self.allow_list && !type_locked {
-            type_row = type_row.child(
-                div()
-                    .id("ff-is-list")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let next = !this.draft.type_choice.is_list();
-                        this.set_list_choice(next);
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .w(px(14.))
-                            .h(px(14.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(3.))
-                            .border_1()
-                            .border_color(if is_list { p.accent } else { p.border_strong })
-                            .bg(if is_list { p.accent } else { p.panel })
-                            .when(is_list, |el| {
-                                el.child(icon(IconName::Check, 11., checked_color))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(p.text2)
-                            .child("是否为列表"),
-                    ),
-            );
-        }
         // 菜单放在 Popup 的延迟浮层里，不参与表单布局；展开时覆盖下方内容而不会撑高弹窗。
         let menu = if self.type_menu_open && !type_locked {
             let mut menu = div()
@@ -1074,7 +1028,7 @@ impl Render for FieldForm {
                 .flex()
                 .flex_col()
                 .gap(px(1.))
-                .w(px(240.))
+                .w(px(FIELD_FORM_CONTROL_WIDTH))
                 .p_1()
                 .rounded(px(6.))
                 .bg(p.panel)
@@ -1114,14 +1068,61 @@ impl Render for FieldForm {
         } else {
             None
         };
-        let mut type_field = Popup::new("ff-type-field", type_row)
+        // Popup 以触发控件自身作为测量对象，菜单和类型选择框同宽、同左缘并贴在其正下方。
+        let mut type_field = Popup::new("ff-type-field", selector)
             .anchor(Anchor::TopLeft)
             .offset(px(6.))
-            .w_full();
+            .w(px(FIELD_FORM_CONTROL_WIDTH));
         if let Some(menu) = menu {
             type_field = type_field.content(menu);
         }
-        left_column = left_column.child(type_field);
+        let mut type_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(form_label("类型", &p))
+            .child(type_field);
+        if self.allow_list && !type_locked {
+            type_row = type_row.child(
+                div()
+                    .id("ff-is-list")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let next = !this.draft.type_choice.is_list();
+                        this.set_list_choice(next);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(3.))
+                            .border_1()
+                            .border_color(if is_list { p.accent } else { p.border_strong })
+                            .bg(if is_list { p.accent } else { p.panel })
+                            .when(is_list, |el| {
+                                el.child(icon(IconName::Check, 11., checked_color))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.text2)
+                            .child("是否为列表"),
+                    ),
+            );
+        }
+        left_column = left_column.child(type_row);
 
         let mut type_panel = div()
             .flex()
