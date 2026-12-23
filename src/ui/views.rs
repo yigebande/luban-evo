@@ -21,8 +21,8 @@ use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon, popover_shadow};
 use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
 use super::grid_ops::{
-    GRID_ROW_HEIGHT, GridCellPos, GridRangeDragPayload, GridRangeDragPreview, GridRowDragPayload,
-    GridRowDragPreview, GridSelectionMode, GridSlot,
+    GRID_ROW_HEIGHT, GridCellPos, GridRangeDragPayload, GridSelectionDragPreview,
+    GridSelectionMode, GridSlot,
 };
 use super::overlays::Overlay;
 use super::schema_editor::{
@@ -1065,11 +1065,6 @@ impl LubanEvoApp {
             .border_b_1()
             .border_color(p.border)
             .hover(move |style| style.bg(hover_bg))
-            .on_drop(
-                cx.listener(move |this, payload: &GridRowDragPayload, _, cx| {
-                    this.move_grid_row_to_slot(&payload.pk, row_index, cx);
-                }),
-            )
             .when(is_selected || row_in_range, |el| {
                 el.child(
                     div()
@@ -1082,7 +1077,6 @@ impl LubanEvoApp {
                 )
             });
 
-        let pk_for_drag = pk.clone();
         row_el = row_el.child(
             div()
                 .id(SharedString::from(format!("rowidx-{row_index}")))
@@ -1105,18 +1099,6 @@ impl LubanEvoApp {
                 .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                     this.click_grid_row(row_index, event.modifiers().shift, cx);
                 }))
-                .on_drag(
-                    GridRowDragPayload {
-                        pk: pk_for_drag,
-                        from_slot: row_index,
-                    },
-                    |drag: &GridRowDragPayload, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.new(|_| GridRowDragPreview {
-                            pk: drag.pk.clone(),
-                        })
-                    },
-                )
                 .child(format!("{}", row_index + 1)),
         );
 
@@ -1207,8 +1189,21 @@ impl LubanEvoApp {
                 .cursor(if is_pk {
                     CursorStyle::Arrow
                 } else {
-                    CursorStyle::PointingHand
+                    CursorStyle::Crosshair
                 })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        // 与电子表格一致：按下左键就建立当前单元格 / 范围锚点，拖动只负责扩展。
+                        let extend = event.modifiers.shift;
+                        let inspector_was_open = this.inspector_open;
+                        this.click_grid_cell(row_index, col_index, extend, cx);
+                        if !inspector_was_open {
+                            // 等松手确认是单击后再展开属性抽屉；拖选期间保持网格宽度稳定。
+                            this.inspector_open = false;
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                     let dbl = event.click_count() >= 2;
                     if dbl && !is_pk {
@@ -1280,9 +1275,7 @@ impl LubanEvoApp {
                     },
                     |_, _, _, cx| {
                         cx.stop_propagation();
-                        cx.new(|_| GridRangeDragPreview {
-                            label: "选择范围".to_string(),
-                        })
+                        cx.new(|_| GridSelectionDragPreview)
                     },
                 )
                 .on_drag_move(cx.listener(
@@ -1367,12 +1360,7 @@ impl LubanEvoApp {
             .bg(bg)
             .border_b_1()
             .border_color(p.border)
-            .hover(move |style| style.bg(hover_bg))
-            .on_drop(
-                cx.listener(move |this, payload: &GridRowDragPayload, _, cx| {
-                    this.move_grid_row_to_slot(&payload.pk, slot_index, cx);
-                }),
-            );
+            .hover(move |style| style.bg(hover_bg));
         row_el = row_el.child(
             div()
                 .id(SharedString::from(format!("blank-rowidx-{slot_index}")))
@@ -1418,16 +1406,15 @@ impl LubanEvoApp {
                             p.selected
                         })
                     })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.click_grid_cell(slot_index, col_index, event.modifiers.shift, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if event.click_count() >= 2 {
                             this.activate_blank_grid_cell(slot_index, col_index, cx);
-                        } else {
-                            this.click_grid_cell(
-                                slot_index,
-                                col_index,
-                                event.modifiers().shift,
-                                cx,
-                            );
                         }
                     }))
                     .on_drag(
@@ -1440,9 +1427,7 @@ impl LubanEvoApp {
                         },
                         |_, _, _, cx| {
                             cx.stop_propagation();
-                            cx.new(|_| GridRangeDragPreview {
-                                label: "选择范围".to_string(),
-                            })
+                            cx.new(|_| GridSelectionDragPreview)
                         },
                     )
                     .on_drag_move(cx.listener(

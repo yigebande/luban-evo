@@ -1,6 +1,5 @@
 //! 数据网格的稀疏槽位、范围选择、内部剪贴板与行移动操作。
 
-use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use serde_json::{Value as JsonValue, json};
 
@@ -8,7 +7,6 @@ use crate::schema::TableSchema;
 use crate::storage::LeafKind;
 
 use super::app::LubanEvoApp;
-use super::components::{CODE_FONT, active_palette, icon};
 use super::field_form::default_scalar_json;
 use super::table_view::{
     GridColumn, GridKind, UndoEntry, get_json_path, json_val_plain, row_pk_display, set_json_path,
@@ -85,57 +83,14 @@ pub struct GridRangeDragPayload {
     pub mode: GridSelectionMode,
 }
 
-#[derive(Debug, Clone)]
-pub struct GridRowDragPayload {
-    pub pk: String,
-    pub from_slot: usize,
-}
+/// 范围拖选借 GPUI 的拖拽会话接收指针移动，但故意不渲染任何跟随指针的视图。
+///
+/// 选区高亮本身就是反馈；再挂一个「选择范围」胶囊会遮住数据，也容易被误认为按钮。
+pub struct GridSelectionDragPreview;
 
-pub struct GridRowDragPreview {
-    pub pk: String,
-}
-
-impl Render for GridRowDragPreview {
+impl Render for GridSelectionDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = active_palette();
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .h(px(28.))
-            .px_3()
-            .rounded(px(6.))
-            .bg(p.panel)
-            .border_1()
-            .border_color(p.accent)
-            .shadow(super::components::popover_shadow(&p))
-            .font_family(CODE_FONT)
-            .text_size(px(11.5))
-            .text_color(p.accent_text)
-            .child(icon(IconName::GripVertical, 12., p.accent_text))
-            .child(format!("移动行 #{}", self.pk))
-    }
-}
-
-pub struct GridRangeDragPreview {
-    pub label: String,
-}
-
-impl Render for GridRangeDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let p = active_palette();
-        div()
-            .h(px(24.))
-            .px_2()
-            .flex()
-            .items_center()
-            .rounded(px(5.))
-            .bg(p.accent_soft)
-            .border_1()
-            .border_color(p.accent)
-            .text_size(px(10.5))
-            .text_color(p.accent_text)
-            .child(self.label.clone())
+        div().w(px(0.)).h(px(0.))
     }
 }
 
@@ -364,12 +319,23 @@ impl LubanEvoApp {
                 column
             },
         };
-        let Some(mut selection) = self.grid_selection.clone() else {
-            return;
+        let starts_new_range = self
+            .grid_selection
+            .as_ref()
+            .is_none_or(|old| old.anchor != payload.anchor || old.mode != payload.mode);
+        if starts_new_range {
+            // 与在 Excel 里直接按住未选中的单元格拖选一致：按下处先成为当前单元格，
+            // 随后才随指针扩展范围。此前没有选区时也能从零开始拖选。
+            let inspector_was_open = self.inspector_open;
+            self.click_grid_cell(payload.anchor.slot, payload.anchor.column, false, cx);
+            // 拖选过程中不突然展开右侧编辑器，避免网格列宽在指针下方跳动。
+            self.inspector_open = inspector_was_open;
+        }
+        let selection = GridSelection {
+            anchor: payload.anchor,
+            focus,
+            mode: payload.mode,
         };
-        selection.anchor = payload.anchor;
-        selection.focus = focus;
-        selection.mode = payload.mode;
         if self.grid_selection.as_ref().is_none_or(|old| {
             old.anchor != selection.anchor
                 || old.focus != selection.focus
