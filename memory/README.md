@@ -23,3 +23,4 @@
 - [2026-12-23：固定双栏字段弹窗、长结果滚动条与属性抽屉嵌套滚动隔离](./2026-12-23-fixed-field-canvas-and-nested-scroll-isolation.md)
 - [2026-12-24：表头 / 枚举锚定下拉、字段类型菜单对齐与属性抽屉标题精简](./2026-12-24-anchored-dropdowns-and-dismissible-hints.md)
 - [2026-12-24：稀疏行网格、范围选择与行列剪贴板、稀疏自增主键、枚举 / 值对象删除](./2026-12-24-sparse-grid-range-clipboard-and-type-deletion.md)
+- [2026-12-24：范围拖选去掉跟随浮层，数据行取消拖动换位](./2026-12-24-grid-selection-without-drag-ghost.md)
