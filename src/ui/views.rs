@@ -2144,6 +2144,7 @@ impl LubanEvoApp {
                                     .collect()
                             };
                             let mut panel = div()
+                                .id("inspector-enum-panel")
                                 .w_full()
                                 .flex()
                                 .flex_col()
@@ -2152,6 +2153,8 @@ impl LubanEvoApp {
                                 .border_color(p.border_strong)
                                 .bg(p.panel)
                                 .overflow_hidden()
+                                // 下拉面板独占滚轮：内层候选区消费滚动后，不再冒泡到整条属性抽屉。
+                                .on_scroll(|_, _, cx| cx.stop_propagation())
                                 .child(
                                     div()
                                         .flex()
@@ -2526,23 +2529,13 @@ impl LubanEvoApp {
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
+            .justify_end()
             .gap_2()
             .px_3()
             .py_2()
             .flex_none()
             .border_t_1()
             .border_color(p.border)
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(p.muted)
-                    .child(if can_delete {
-                        "删除后可在数据页撤销"
-                    } else {
-                        "先处理引用它的行，再删除"
-                    }),
-            )
             .child(delete_btn.on_click(cx.listener(move |this, _, _, cx| {
                 this.delete_current_row(&pk_for_delete, cx);
             })));

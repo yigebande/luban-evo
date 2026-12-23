@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Popup;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -24,6 +24,12 @@ use super::table_view::row_pk_json;
 
 const FIELD_FORM_LABEL_WIDTH: f32 = 44.;
 const FIELD_FORM_CONTROL_WIDTH: f32 = 190.;
+const FIELD_FORM_LEFT_WIDTH: f32 = 440.;
+const FIELD_FORM_EMBEDDED_HEIGHT: f32 = 280.;
+const FIELD_DIALOG_WIDTH: f32 = 1000.;
+const FIELD_DIALOG_HEIGHT: f32 = 640.;
+const FIELD_REF_RESULTS_HEIGHT: f32 = 184.;
+const FIELD_REF_EMBEDDED_RESULTS_HEIGHT: f32 = 80.;
 
 pub enum Dialog {
     NewTable(NewTableState),
@@ -195,6 +201,8 @@ pub struct FieldForm {
     pub number: u32,
     pub allow_pk: bool,
     pub allow_list: bool,
+    /// 作为独立字段弹窗主体时填满固定画布；嵌入新建表 / 值对象时只占自身固定高度。
+    pub standalone: bool,
     pub original: Option<EditableField>,
     pub source_table: Option<String>,
     pub catalog: SchemaCatalog,
@@ -211,18 +219,22 @@ pub struct FieldForm {
     pub enum_search_input: Entity<InputState>,
     pub object_search_input: Entity<InputState>,
     pub ref_search_input: Entity<InputState>,
+    /// 类型搜索结果列表的滚动句柄；三个分类共用，输入变化时回到顶部。
+    pub type_results_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
-/// 创建字段表单里的类型搜索框：订阅 Change 只是为了在输入时重绘候选列表。
+/// 创建字段表单里的类型搜索框：输入变化时重绘候选列表并回到结果顶部。
 fn field_type_search_input(
     window: &mut Window,
     cx: &mut Context<FieldForm>,
     placeholder: &'static str,
+    scroll: ScrollHandle,
 ) -> (Entity<InputState>, Subscription) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-    let sub = cx.subscribe(&input, |_, _, event, cx| {
+    let sub = cx.subscribe(&input, move |_, _, event, cx| {
         if matches!(event, InputEvent::Change) {
+            scroll.set_offset(point(px(0.), px(0.)));
             cx.notify();
         }
     });
@@ -297,17 +309,32 @@ impl FieldForm {
                 .placeholder("1")
                 .default_value("1")
         });
-        let (enum_search_input, enum_sub) =
-            field_type_search_input(window, cx, "搜索枚举（精确或模糊匹配）");
-        let (object_search_input, object_sub) =
-            field_type_search_input(window, cx, "输入对象名进行搜索");
-        let (ref_search_input, ref_sub) = field_type_search_input(window, cx, "搜索要引用的配置表");
+        let type_results_scroll = ScrollHandle::new();
+        let (enum_search_input, enum_sub) = field_type_search_input(
+            window,
+            cx,
+            "搜索枚举（精确或模糊匹配）",
+            type_results_scroll.clone(),
+        );
+        let (object_search_input, object_sub) = field_type_search_input(
+            window,
+            cx,
+            "输入对象名进行搜索",
+            type_results_scroll.clone(),
+        );
+        let (ref_search_input, ref_sub) = field_type_search_input(
+            window,
+            cx,
+            "搜索要引用的配置表",
+            type_results_scroll.clone(),
+        );
         let mut draft = FieldDraft::new(number);
         draft.normalize_excluding(&catalog, source_table.as_deref());
         Self {
             number,
             allow_pk,
             allow_list,
+            standalone: false,
             original: None,
             source_table,
             catalog,
@@ -322,6 +349,7 @@ impl FieldForm {
             enum_search_input,
             object_search_input,
             ref_search_input,
+            type_results_scroll,
             _subs: vec![enum_sub, object_sub, ref_sub],
         }
     }
@@ -356,15 +384,30 @@ impl FieldForm {
                 .placeholder("1")
                 .default_value(start_value)
         });
-        let (enum_search_input, enum_sub) =
-            field_type_search_input(window, cx, "搜索枚举（精确或模糊匹配）");
-        let (object_search_input, object_sub) =
-            field_type_search_input(window, cx, "输入对象名进行搜索");
-        let (ref_search_input, ref_sub) = field_type_search_input(window, cx, "搜索要引用的配置表");
+        let type_results_scroll = ScrollHandle::new();
+        let (enum_search_input, enum_sub) = field_type_search_input(
+            window,
+            cx,
+            "搜索枚举（精确或模糊匹配）",
+            type_results_scroll.clone(),
+        );
+        let (object_search_input, object_sub) = field_type_search_input(
+            window,
+            cx,
+            "输入对象名进行搜索",
+            type_results_scroll.clone(),
+        );
+        let (ref_search_input, ref_sub) = field_type_search_input(
+            window,
+            cx,
+            "搜索要引用的配置表",
+            type_results_scroll.clone(),
+        );
         Self {
             number,
             allow_pk: false,
             allow_list: true,
+            standalone: false,
             original: Some(field),
             source_table,
             catalog,
@@ -379,6 +422,7 @@ impl FieldForm {
             enum_search_input,
             object_search_input,
             ref_search_input,
+            type_results_scroll,
             _subs: vec![enum_sub, object_sub, ref_sub],
         }
     }
@@ -481,6 +525,7 @@ impl FieldForm {
     fn set_base_type(&mut self, base: FieldTypeChoice) {
         let is_list = self.allow_list && self.draft.type_choice.is_list();
         self.set_type(base.with_list(is_list));
+        self.type_results_scroll.set_offset(point(px(0.), px(0.)));
         self.type_menu_open = false;
     }
 
@@ -807,7 +852,40 @@ impl FieldForm {
     }
 }
 
-const FIELD_TYPE_SEARCH_LIMIT: usize = 60;
+/// 固定高度的类型搜索结果视口：内容溢出时右侧常驻滚动条，内容较少时不绘制轨道。
+fn type_results_viewport(id: &'static str, scroll: &ScrollHandle, rows: impl IntoElement) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(
+            div()
+                .id(id)
+                .w_full()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(scroll)
+                .child(rows),
+        )
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .child(
+                    Scrollbar::new(scroll)
+                        .id(SharedString::from(format!("{id}-scrollbar")))
+                        .axis(ScrollbarAxis::Vertical)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+        )
+}
 
 /// 类型搜索结果行：左对齐的类型名 + 右侧弱化元信息（项数 / 字段数 / 行数）。
 fn type_search_row(
@@ -825,7 +903,8 @@ fn type_search_row(
         .items_center()
         .gap_2()
         .w_full()
-        .px_2()
+        .pl_2()
+        .pr(px(14.))
         .py(px(5.))
         .rounded(px(4.))
         .cursor_pointer()
@@ -866,42 +945,46 @@ impl Render for FieldForm {
         let is_list = draft.type_choice.is_list();
         let checked_color: Hsla = rgb(0xffffff).into();
 
-        let mut root = div().flex().flex_col().gap_2().w_full().child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .w_full()
-                .child(form_label("字段名", &p))
-                .child(
-                    Input::new(&self.name_input)
-                        .small()
-                        .w(px(FIELD_FORM_CONTROL_WIDTH)),
-                )
-                .child(
-                    div()
-                        .ml_4()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(field_label("导出端", &p))
-                        .children(ExportTarget::ALL.map(|target| {
-                            chip(
-                                SharedString::from(format!("ff-export-{}", target.as_str())),
-                                target.as_str(),
-                                draft.export == target,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.draft.export = target;
-                                    cx.notify();
-                                },
-                            ))
-                        })),
-                ),
-        );
+        let name_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(form_label("字段名", &p))
+            .child(
+                Input::new(&self.name_input)
+                    .small()
+                    .w(px(FIELD_FORM_CONTROL_WIDTH)),
+            )
+            .child(
+                div()
+                    .ml_4()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(field_label("导出端", &p))
+                    .children(ExportTarget::ALL.map(|target| {
+                        chip(
+                            SharedString::from(format!("ff-export-{}", target.as_str())),
+                            target.as_str(),
+                            draft.export == target,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.draft.export = target;
+                            cx.notify();
+                        }))
+                    })),
+            );
+        let mut left_column = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(FIELD_FORM_LEFT_WIDTH))
+            .flex_none()
+            .h_full()
+            .child(name_row);
 
         // 类型分类下拉：只列四个分类；具体内容由选中分类在下方展开。
         let mut selector = div()
@@ -1038,9 +1121,29 @@ impl Render for FieldForm {
         if let Some(menu) = menu {
             type_field = type_field.content(menu);
         }
-        root = root.child(type_field);
+        left_column = left_column.child(type_field);
 
-        // 类型相关的配置区（根据四个分类展开具体内容）。
+        let mut type_panel = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .h_full()
+            .min_w_0()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.header)
+            .p_3()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(11.5))
+                    .text_color(p.text2)
+                    .child(base.label()),
+            );
+
+        // 类型相关的搜索与结果统一放在右栏，切换分类时右栏尺寸保持不变。
         match base {
             FieldTypeChoice::Scalar => {
                 let mut chips = div().flex().flex_wrap().gap_1().items_center();
@@ -1064,7 +1167,8 @@ impl Render for FieldForm {
                     };
                     chips = chips.child(b);
                 }
-                root = root.child(div().flex().flex_row().items_center().gap_2().child(chips));
+                type_panel =
+                    type_panel.child(div().flex().flex_row().items_center().gap_2().child(chips));
             }
             FieldTypeChoice::Enum => {
                 let query = self.enum_search_input.read(cx).value().to_string();
@@ -1080,27 +1184,19 @@ impl Render for FieldForm {
                         .collect();
                     ranked_type_matches(&names, &query)
                 };
-                let mut column = div().flex().flex_col().gap_1().w_full().child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Input::new(&self.enum_search_input)
-                                .small()
-                                .w(px(320.))
-                                .cleanable(true),
-                        )
-                        .when(!query.trim().is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .child(format!("匹配 {} 个", matches.len())),
-                            )
-                        }),
-                );
+                let mut column = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        Input::new(&self.enum_search_input)
+                            .small()
+                            .w_full()
+                            .cleanable(true),
+                    );
                 if self.catalog.enums.is_empty() {
                     column = column.child(
                         div()
@@ -1132,7 +1228,16 @@ impl Render for FieldForm {
                                     } else {
                                         current.clone()
                                     }),
-                            ),
+                            )
+                            .when(!query.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .ml_auto()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child(format!("匹配 {} 个", matches.len())),
+                                )
+                            }),
                     );
                     if !query.trim().is_empty() {
                         if matches.is_empty() {
@@ -1144,16 +1249,8 @@ impl Render for FieldForm {
                                     .child("没有匹配的枚举"),
                             );
                         } else {
-                            let mut list = div()
-                                .id("ff-enum-results")
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .w_full()
-                                .max_w(px(560.))
-                                .max_h(px(192.))
-                                .overflow_y_scrollbar();
-                            for name in matches.iter().take(FIELD_TYPE_SEARCH_LIMIT) {
+                            let mut rows = div().flex().flex_col().gap(px(1.)).w_full();
+                            for name in &matches {
                                 let name = (*name).to_string();
                                 let count = self
                                     .catalog
@@ -1164,7 +1261,7 @@ impl Render for FieldForm {
                                     .unwrap_or(0);
                                 let selected = draft.enum_type == name;
                                 let pick = name.clone();
-                                list = list.child(type_search_row(
+                                rows = rows.child(type_search_row(
                                     format!("ff-enum-{name}"),
                                     name,
                                     format!("{count} 项"),
@@ -1180,19 +1277,15 @@ impl Render for FieldForm {
                                     }),
                                 ));
                             }
-                            column = column.child(list);
-                            if matches.len() > FIELD_TYPE_SEARCH_LIMIT {
-                                column = column.child(
-                                    div().text_size(px(10.5)).text_color(p.muted).child(format!(
-                                        "还有 {} 个匹配，继续输入可缩小范围",
-                                        matches.len() - FIELD_TYPE_SEARCH_LIMIT
-                                    )),
-                                );
-                            }
+                            column = column.child(type_results_viewport(
+                                "ff-enum-results",
+                                &self.type_results_scroll,
+                                rows,
+                            ));
                         }
                     }
                 }
-                root = root.child(column);
+                type_panel = type_panel.child(column);
             }
             FieldTypeChoice::Object => {
                 let query = self.object_search_input.read(cx).value().to_string();
@@ -1211,27 +1304,19 @@ impl Render for FieldForm {
                 } else {
                     ranked_type_matches(&names, &query)
                 };
-                let mut column = div().flex().flex_col().gap_1().w_full().child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Input::new(&self.object_search_input)
-                                .small()
-                                .w(px(320.))
-                                .cleanable(true),
-                        )
-                        .when(!query.trim().is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .child(format!("匹配 {} 个", matches.len())),
-                            )
-                        }),
-                );
+                let mut column = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        Input::new(&self.object_search_input)
+                            .small()
+                            .w_full()
+                            .cleanable(true),
+                    );
                 if objects.is_empty() {
                     column = column.child(
                         div()
@@ -1263,7 +1348,16 @@ impl Render for FieldForm {
                                     } else {
                                         draft.object_name.clone()
                                     }),
-                            ),
+                            )
+                            .when(!query.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .ml_auto()
+                                        .text_size(px(10.5))
+                                        .text_color(p.muted)
+                                        .child(format!("匹配 {} 个", matches.len())),
+                                )
+                            }),
                     );
                     if !query.trim().is_empty() {
                         if matches.is_empty() {
@@ -1275,16 +1369,8 @@ impl Render for FieldForm {
                                     .child("没有匹配的自定义对象"),
                             );
                         } else {
-                            let mut list = div()
-                                .id("ff-object-results")
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.))
-                                .w_full()
-                                .max_w(px(560.))
-                                .max_h(px(192.))
-                                .overflow_y_scrollbar();
-                            for name in matches.iter().take(FIELD_TYPE_SEARCH_LIMIT) {
+                            let mut rows = div().flex().flex_col().gap(px(1.)).w_full();
+                            for name in &matches {
                                 let name = (*name).to_string();
                                 let field_count = objects
                                     .iter()
@@ -1295,7 +1381,7 @@ impl Render for FieldForm {
                                     .unwrap_or(0);
                                 let selected = draft.object_name == name;
                                 let pick = name.clone();
-                                list = list.child(type_search_row(
+                                rows = rows.child(type_search_row(
                                     format!("ff-object-{name}"),
                                     name,
                                     format!("{field_count} 字段"),
@@ -1311,19 +1397,15 @@ impl Render for FieldForm {
                                     }),
                                 ));
                             }
-                            column = column.child(list);
-                            if matches.len() > FIELD_TYPE_SEARCH_LIMIT {
-                                column = column.child(
-                                    div().text_size(px(10.5)).text_color(p.muted).child(format!(
-                                        "还有 {} 个匹配，继续输入可缩小范围",
-                                        matches.len() - FIELD_TYPE_SEARCH_LIMIT
-                                    )),
-                                );
-                            }
+                            column = column.child(type_results_viewport(
+                                "ff-object-results",
+                                &self.type_results_scroll,
+                                rows,
+                            ));
                         }
                     }
                 }
-                root = root.child(column);
+                type_panel = type_panel.child(column);
             }
             FieldTypeChoice::Ref => {
                 let targets: Vec<String> = self
@@ -1340,47 +1422,76 @@ impl Render for FieldForm {
                 } else {
                     ranked_type_matches(&target_refs, &query)
                 };
-                let mut column = div().flex().flex_col().gap_1().w_full().child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Input::new(&self.ref_search_input)
-                                .small()
-                                .w(px(320.))
-                                .cleanable(true),
-                        )
-                        .when(!query.trim().is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .child(format!("匹配 {} 个", matches.len())),
-                            )
-                        }),
-                );
-                if !query.trim().is_empty() {
-                    if matches.is_empty() {
-                        column = column.child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(p.muted)
-                                .py_1()
-                                .child("没有匹配的配置表"),
-                        );
-                    } else {
-                        let mut list = div()
-                            .id("ff-ref-results")
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
+                let target = self.target_table();
+                let mut column = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        Input::new(&self.ref_search_input)
+                            .small()
                             .w_full()
-                            .max_w(px(560.))
-                            .max_h(px(192.))
-                            .overflow_y_scrollbar();
-                        for name in matches.iter().take(FIELD_TYPE_SEARCH_LIMIT) {
+                            .cleanable(true),
+                    );
+
+                let mut status = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .h(px(20.))
+                    .w_full();
+                if let Some(target) = &target {
+                    status = status.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_color(p.text2)
+                            .text_size(px(11.5))
+                            .child(format!(
+                                "→ {}.{}  ({})",
+                                target.name,
+                                target.primary_key_field,
+                                target.primary_key_type.display_name()
+                            )),
+                    );
+                }
+                if !query.trim().is_empty() {
+                    status = status.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(format!("匹配 {} 个", matches.len())),
+                    );
+                }
+                column = column.child(status);
+
+                if !query.trim().is_empty() {
+                    let results_height = if self.standalone {
+                        FIELD_REF_RESULTS_HEIGHT
+                    } else {
+                        FIELD_REF_EMBEDDED_RESULTS_HEIGHT
+                    };
+                    let result_area = if matches.is_empty() {
+                        div()
+                            .w_full()
+                            .h_full()
+                            .px_1()
+                            .py_1()
+                            .text_size(px(11.5))
+                            .text_color(p.muted)
+                            .child("没有匹配的配置表")
+                            .into_any_element()
+                    } else {
+                        let mut rows = div().flex().flex_col().gap(px(1.)).w_full();
+                        for name in &matches {
                             let name = (*name).to_string();
                             let field_count = self
                                 .catalog
@@ -1389,7 +1500,7 @@ impl Render for FieldForm {
                                 .unwrap_or(0);
                             let selected = draft.ref_table == name;
                             let pick = name.clone();
-                            list = list.child(type_search_row(
+                            rows = rows.child(type_search_row(
                                 format!("ff-reftable-{name}"),
                                 name,
                                 format!("{field_count} 字段"),
@@ -1403,30 +1514,27 @@ impl Render for FieldForm {
                                 }),
                             ));
                         }
-                        column = column.child(list);
-                        if matches.len() > FIELD_TYPE_SEARCH_LIMIT {
-                            column = column.child(
-                                div().text_size(px(10.5)).text_color(p.muted).child(format!(
-                                    "还有 {} 个匹配，继续输入可缩小范围",
-                                    matches.len() - FIELD_TYPE_SEARCH_LIMIT
-                                )),
-                            );
-                        }
-                    }
+                        type_results_viewport("ff-ref-results", &self.type_results_scroll, rows)
+                            .into_any_element()
+                    };
+                    column = column.child(
+                        div()
+                            .id("ff-ref-results-wrap")
+                            .flex()
+                            .flex_col()
+                            .flex_none()
+                            .w_full()
+                            .h(px(results_height))
+                            .child(result_area),
+                    );
                 }
-                if let Some(target) = self.target_table() {
-                    column =
-                        column.child(div().text_color(p.text2).text_size(px(11.5)).child(format!(
-                            "→ {}.{}  ({})",
-                            target.name,
-                            target.primary_key_field,
-                            target.primary_key_type.display_name()
-                        )));
 
+                if let Some(target) = target {
                     let mut cl = div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_2()
+                        .w_full()
                         .child(field_label("引用条件（AND）", &p));
                     let clauses = self.draft.filter.clauses.clone();
                     if !clauses.is_empty() {
@@ -1504,9 +1612,19 @@ impl Render for FieldForm {
                                 })),
                         );
                     }
-                    column = column.child(cl);
+                    column = column.child(
+                        div()
+                            .id("ff-clause-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(cl),
+                    );
                 }
-                root = root.child(column);
+                type_panel = type_panel.child(column);
             }
             FieldTypeChoice::ListScalar
             | FieldTypeChoice::ListEnum
@@ -1561,10 +1679,30 @@ impl Render for FieldForm {
                 cx.notify();
             })),
         );
-        options = options
-            .child(field_label("说明", &p))
-            .child(Input::new(&self.desc_input).small().w(px(340.)));
-        root = root.child(options);
+        options = options.child(field_label("说明", &p)).child(
+            div()
+                .flex_1()
+                .min_w(px(150.))
+                .child(Input::new(&self.desc_input).small().w_full()),
+        );
+        left_column = left_column.child(div().mt_auto().w_full().child(options));
+
+        let main_row = div()
+            .flex()
+            .flex_row()
+            .gap_4()
+            .w_full()
+            .when(self.standalone, |el| el.flex_1().min_h_0())
+            .when(!self.standalone, |el| el.h(px(FIELD_FORM_EMBEDDED_HEIGHT)))
+            .child(left_column)
+            .child(type_panel);
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w_full()
+            .when(self.standalone, |el| el.h_full())
+            .child(main_row);
 
         if self.original.is_some() && self.changes_storage_type() {
             root = root.child(
@@ -1848,8 +1986,11 @@ pub(crate) fn open_add_field_dialog(
     let catalog = app.catalog.clone();
     let palette = app.palette;
     let source = Some(table.name.clone());
-    let form =
-        cx.new(|cx| FieldForm::new(window, cx, number, false, true, catalog, palette, source));
+    let form = cx.new(|cx| {
+        let mut form = FieldForm::new(window, cx, number, false, true, catalog, palette, source);
+        form.standalone = true;
+        form
+    });
     focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::AddField(AddFieldState {
         table_name: table.name,
@@ -1888,14 +2029,16 @@ pub(crate) fn open_edit_field_dialog(
     let catalog = app.catalog.clone();
     let palette = app.palette;
     let form = cx.new(|cx| {
-        FieldForm::from_existing(
+        let mut form = FieldForm::from_existing(
             window,
             cx,
             field,
             catalog,
             palette,
             Some(table_name.to_string()),
-        )
+        );
+        form.standalone = true;
+        form
     });
     focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::EditField(EditFieldState {
@@ -1968,6 +2111,7 @@ pub(crate) fn open_edit_object_field_dialog(
     // 对象内部不支持 repeated（仅表根层级支持列表）。
     form.update(cx, |form, cx| {
         form.allow_list = false;
+        form.standalone = true;
         cx.notify();
     });
     focus_form_name(&form, window, cx);
@@ -2017,8 +2161,11 @@ pub(crate) fn open_add_object_field_dialog(
     let catalog = app.catalog.clone();
     let palette = app.palette;
     let source = source_table_for_object(app, object_name);
-    let form =
-        cx.new(|cx| FieldForm::new(window, cx, number, false, false, catalog, palette, source));
+    let form = cx.new(|cx| {
+        let mut form = FieldForm::new(window, cx, number, false, false, catalog, palette, source);
+        form.standalone = true;
+        form
+    });
     focus_form_name(&form, window, cx);
     app.dialog = Some(Dialog::AddObjectField(AddObjectFieldState {
         object_name: obj.name.clone(),
@@ -2980,7 +3127,23 @@ impl LubanEvoApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(d.form.clone()),
+            );
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -3017,7 +3180,8 @@ impl LubanEvoApp {
                         .on_click(cx.listener(|this, _, _, cx| this.save_add_field(cx))),
                 ),
         );
-        modal_card("dialog-add-field", 860., p, cx)
+        modal_card("dialog-add-field", FIELD_DIALOG_WIDTH, p, cx)
+            .h(px(FIELD_DIALOG_HEIGHT))
             .child(overlay_header(
                 format!("添加字段 · {}", d.table_name),
                 "",
@@ -3033,7 +3197,23 @@ impl LubanEvoApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(d.form.clone()),
+            );
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -3070,7 +3250,8 @@ impl LubanEvoApp {
                         .on_click(cx.listener(|this, _, _, cx| this.save_edit_field(cx))),
                 ),
         );
-        modal_card("dialog-edit-field", 860., p, cx)
+        modal_card("dialog-edit-field", FIELD_DIALOG_WIDTH, p, cx)
+            .h(px(FIELD_DIALOG_HEIGHT))
             .child(overlay_header(
                 format!("编辑字段 · {}.{}", d.table_name, d.field_name),
                 "",
@@ -3198,7 +3379,23 @@ impl LubanEvoApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(d.form.clone()),
+            );
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -3231,7 +3428,8 @@ impl LubanEvoApp {
                         .on_click(cx.listener(|this, _, _, cx| this.save_add_object_field(cx))),
                 ),
         );
-        modal_card("dialog-add-object-field", 860., p, cx)
+        modal_card("dialog-add-object-field", FIELD_DIALOG_WIDTH, p, cx)
+            .h(px(FIELD_DIALOG_HEIGHT))
             .child(overlay_header(
                 format!("添加对象字段 · {}", d.object_name),
                 "",
@@ -3247,7 +3445,23 @@ impl LubanEvoApp {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut body = div().flex().flex_col().gap_2().p_4().child(d.form.clone());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .child(d.form.clone()),
+            );
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -3280,7 +3494,8 @@ impl LubanEvoApp {
                         .on_click(cx.listener(|this, _, _, cx| this.save_edit_object_field(cx))),
                 ),
         );
-        modal_card("dialog-edit-object-field", 860., p, cx)
+        modal_card("dialog-edit-object-field", FIELD_DIALOG_WIDTH, p, cx)
+            .h(px(FIELD_DIALOG_HEIGHT))
             .child(overlay_header(
                 format!("编辑对象字段 · {}.{}", d.object_path, d.field_name),
                 "",
