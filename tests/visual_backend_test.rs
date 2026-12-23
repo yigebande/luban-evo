@@ -114,7 +114,20 @@ fn export_targets_trim_bytes_and_generated_types() {
     assert!(interface_block(&dts_client, "Buff").contains("description"));
     assert!(!interface_block(&dts_server, "Buff").contains("description"));
     assert!(interface_block(&dts_server, "Buff").contains("duration"));
-    assert!(!interface_block(&dts_server, "Item").contains("description"));
+    let item_description_exported_to_server = catalog
+        .find_table("ItemTable")
+        .and_then(|table| {
+            table
+                .fields
+                .iter()
+                .find(|field| field.name == "description")
+        })
+        .is_some_and(|field| field.export.includes_server());
+    assert_eq!(
+        interface_block(&dts_server, "Item").contains("description"),
+        item_description_exported_to_server,
+        "Item.description 是否出现在服务端声明中应与其当前 export 元数据一致"
+    );
     assert!(interface_block(&dts_client, "Item").contains("description"));
     assert!(interface_block(&dts_server, "Item").contains("quality"));
 

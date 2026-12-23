@@ -173,10 +173,13 @@ fn sync_after_direct_delete_field_drops_column_and_keeps_other_data() {
     let before = item_rows(&ConfigDb::open(&db_path).unwrap(), &old);
 
     edit_proto(&dir, |text| {
-        text.replace(
-            "    string description = 3 [(luban_evo.field) = { export: \"c\", desc: \"道具描述（仅前端展示）\" }];\n",
-            "",
-        )
+        let mut removed = text
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("string description = 3 "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        removed.push('\n');
+        removed
     });
     let new = SchemaCatalog::load(&dir, "tables.proto").unwrap();
     let mut db = ConfigDb::open(&db_path).unwrap();
