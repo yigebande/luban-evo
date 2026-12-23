@@ -17,3 +17,4 @@
 - [2026-12-23：许可证切换为 MIT + NO CLAUDE（MITNC-1.0）](./2026-12-23-license-mitnc.md)
 - [2026-12-23：Zed 式工作台刷新、虚拟化网格与编辑安全加固（菜单/标签/四页重构、性能与三轮评审）](./2026-12-23-zed-workspace-refresh.md)
 - [2026-12-23：工作台收敛第二轮（迁移序列、局部 Undo、过滤语法、引用选择器与子表单键盘边界）](./2026-12-23-workspace-hardening-round2.md)
+- [2026-12-23：直接改 Proto 自动对账（不再重编 / 坏索引修复 / 保数据迁移）+ 表内嵌套定义（枚举与对象树）](./2026-12-23-proto-auto-reconcile-and-nested-types.md)
