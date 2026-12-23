@@ -20,6 +20,10 @@ use super::app::{LubanEvoApp, MainView, Palette, StudioSelection, export_colors}
 use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon, popover_shadow};
 use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
+use super::grid_ops::{
+    GRID_ROW_HEIGHT, GridCellPos, GridRangeDragPayload, GridRangeDragPreview, GridRowDragPayload,
+    GridRowDragPreview, GridSelectionMode, GridSlot,
+};
 use super::overlays::Overlay;
 use super::schema_editor::{
     SCHEMA_ACTION_COLUMN_WIDTH, SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview,
@@ -365,6 +369,12 @@ impl LubanEvoApp {
             .collect();
         let total_min_width = 40.0 + layout.iter().map(|column| column.min_width).sum::<f32>();
         let row_count = self.visible_row_count();
+        let fill_rows = (((f32::from(window.viewport_size().height) - 230.).max(0.)
+            / GRID_ROW_HEIGHT)
+            .ceil() as usize
+            + 2)
+        .max(24);
+        let grid_row_count = self.grid_slots.len().max(fill_rows);
         let table_name = table.name.clone();
 
         // ---------------- 上下文标题：面包屑 + 表说明 + 上下文动作 ----------------
@@ -758,7 +768,7 @@ impl LubanEvoApp {
 
         // ---------------- 行：GPUI 虚拟列表，仅构建可见区 ----------------
         let body: AnyElement =
-            if row_count == 0 {
+            if row_count == 0 && self.total_rows > 0 {
                 let is_filtered = self.total_rows > 0;
                 let mut empty =
                     div()
@@ -824,12 +834,12 @@ impl LubanEvoApp {
                 let layout_for_rows = layout.clone();
                 uniform_list(
                     "table-rows",
-                    row_count,
+                    grid_row_count,
                     cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                         range
-                            .map(|index| {
+                            .map(|slot| {
                                 this.render_grid_row(
-                                    index,
+                                    slot,
                                     &table_for_rows,
                                     &layout_for_rows,
                                     window,
@@ -879,6 +889,7 @@ impl LubanEvoApp {
                     ),
             );
 
+        let selection_bar = self.render_grid_selection_bar(p, cx);
         div()
             .flex()
             .flex_col()
@@ -891,8 +902,108 @@ impl LubanEvoApp {
             .gap_2()
             .child(title_row)
             .child(filter_row)
+            .when_some(selection_bar, |el, bar| el.child(bar))
             .child(grid)
             .into_any_element()
+    }
+
+    fn render_grid_selection_bar(
+        &mut self,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let selection = self.grid_selection.clone()?;
+        let label = self.selection_summary(&selection);
+        let clipboard_label = self.grid_clipboard.as_ref().map(|clip| clip.label());
+        let rows = selection.mode == GridSelectionMode::Rows;
+        let mut actions = div().ml_auto().flex().flex_row().items_center().gap_1();
+        if rows {
+            actions = actions
+                .child(
+                    Button::new("grid-selection-move-up")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(IconName::ArrowUp)
+                        .label("上移")
+                        .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(-1, cx))),
+                )
+                .child(
+                    Button::new("grid-selection-move-down")
+                        .ghost()
+                        .small()
+                        .compact()
+                        .icon(IconName::ArrowDown)
+                        .label("下移")
+                        .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(1, cx))),
+                );
+        }
+        actions = actions
+            .child(
+                Button::new("grid-selection-copy")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .label(if rows { "复制行" } else { "复制" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_grid_selection(false, cx);
+                    })),
+            )
+            .child(
+                Button::new("grid-selection-cut")
+                    .ghost()
+                    .small()
+                    .compact()
+                    .label(if rows { "剪切行" } else { "剪切" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_grid_selection(true, cx);
+                    })),
+            );
+        let mut paste = Button::new("grid-selection-paste")
+            .ghost()
+            .small()
+            .compact()
+            .label("粘贴");
+        if clipboard_label.is_some() {
+            paste = paste.on_click(cx.listener(|this, _, _, cx| {
+                this.paste_grid_clipboard(cx);
+            }));
+        } else {
+            paste = paste.disabled(true);
+        }
+        actions = actions.child(paste).child(
+            Button::new("grid-selection-delete")
+                .ghost()
+                .small()
+                .compact()
+                .label(if rows { "删除行" } else { "清空" })
+                .on_click(cx.listener(|this, _, _, cx| this.delete_grid_selection(cx))),
+        );
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .min_h(px(30.))
+                .px_1()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(p.accent_text)
+                        .child(label),
+                )
+                .when_some(clipboard_label, |el, clip| {
+                    el.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(format!("剪贴板：{clip}")),
+                    )
+                })
+                .child(actions)
+                .into_any_element(),
+        )
     }
 
     fn render_grid_row(
@@ -904,12 +1015,27 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
-        let Some(row) = self.visible_row(row_index) else {
-            return div().into_any_element();
+        let row_layout = self.grid_slot_at(row_index);
+        let (row, _row_order) = match row_layout {
+            GridSlot::Row {
+                row_index: all_index,
+                order,
+            } => {
+                let Some(row) = self.all_rows.get(all_index).cloned() else {
+                    return div().into_any_element();
+                };
+                (row, order)
+            }
+            GridSlot::Blank { .. } => {
+                return self.render_blank_grid_row(row_index, layout, cx);
+            }
         };
-        let pk = row_pk_display(table, row);
+        let pk = row_pk_display(table, &row);
         let is_selected = !pk.is_empty() && self.selected_pk.as_deref() == Some(pk.as_str());
-        let bg = if is_selected {
+        let row_in_range = self.grid_selection.as_ref().is_some_and(|selection| {
+            selection.mode == GridSelectionMode::Rows && selection.contains_cell(row_index, 0)
+        });
+        let bg = if is_selected || row_in_range {
             p.selected
         } else if row_index % 2 == 1 {
             p.row_alt
@@ -920,7 +1046,11 @@ impl LubanEvoApp {
             .editing
             .as_ref()
             .map(|edit| (edit.pk.clone(), edit.col_name.clone(), edit.input.clone()));
-        let hover_bg = if is_selected { p.selected } else { p.hover };
+        let hover_bg = if is_selected || row_in_range {
+            p.selected
+        } else {
+            p.hover
+        };
 
         let mut row_el = div()
             .id(SharedString::from(format!("row-{row_index}")))
@@ -935,7 +1065,12 @@ impl LubanEvoApp {
             .border_b_1()
             .border_color(p.border)
             .hover(move |style| style.bg(hover_bg))
-            .when(is_selected, |el| {
+            .on_drop(
+                cx.listener(move |this, payload: &GridRowDragPayload, _, cx| {
+                    this.move_grid_row_to_slot(&payload.pk, row_index, cx);
+                }),
+            )
+            .when(is_selected || row_in_range, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -947,7 +1082,7 @@ impl LubanEvoApp {
                 )
             });
 
-        let pk_for_index = pk.clone();
+        let pk_for_drag = pk.clone();
         row_el = row_el.child(
             div()
                 .id(SharedString::from(format!("rowidx-{row_index}")))
@@ -962,10 +1097,26 @@ impl LubanEvoApp {
                 .cursor_pointer()
                 .text_size(px(10.5))
                 .font_family(CODE_FONT)
-                .text_color(if is_selected { p.accent_text } else { p.muted })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_row(pk_for_index.clone(), None, cx);
+                .text_color(if is_selected || row_in_range {
+                    p.accent_text
+                } else {
+                    p.muted
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.click_grid_row(row_index, event.modifiers().shift, cx);
                 }))
+                .on_drag(
+                    GridRowDragPayload {
+                        pk: pk_for_drag,
+                        from_slot: row_index,
+                    },
+                    |drag: &GridRowDragPayload, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| GridRowDragPreview {
+                            pk: drag.pk.clone(),
+                        })
+                    },
+                )
                 .child(format!("{}", row_index + 1)),
         );
 
@@ -1000,7 +1151,11 @@ impl LubanEvoApp {
                 continue;
             }
 
-            let text = cell_display_text(col, row, &self.display_names);
+            let in_selection = self
+                .grid_selection
+                .as_ref()
+                .is_some_and(|selection| selection.contains_cell(row_index, col_index));
+            let text = cell_display_text(col, &row, &self.display_names);
             let text_color = match &col.kind {
                 GridKind::Leaf(LeafKind::Scalar(ScalarType::Bytes)) => p.muted,
                 GridKind::Leaf(LeafKind::Ref(_)) => p.accent_text,
@@ -1048,6 +1203,7 @@ impl LubanEvoApp {
                 .border_r_1()
                 .border_color(p.border)
                 .overflow_hidden()
+                .when(in_selection, |el| el.bg(p.accent_soft))
                 .cursor(if is_pk {
                     CursorStyle::Arrow
                 } else {
@@ -1106,8 +1262,38 @@ impl LubanEvoApp {
                         }
                         _ => None,
                     };
-                    this.select_row(pk_for_click.clone(), focus, cx);
+                    let extend = event.modifiers().shift;
+                    this.click_grid_cell(row_index, col_index, extend, cx);
+                    if !extend && this.selected_pk.is_some() {
+                        this.focus_field = focus;
+                        this.inspector_open = true;
+                        cx.notify();
+                    }
                 }))
+                .on_drag(
+                    GridRangeDragPayload {
+                        anchor: GridCellPos {
+                            slot: row_index,
+                            column: col_index,
+                        },
+                        mode: GridSelectionMode::Cells,
+                    },
+                    |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| GridRangeDragPreview {
+                            label: "选择范围".to_string(),
+                        })
+                    },
+                )
+                .on_drag_move(cx.listener(
+                    move |this, event: &DragMoveEvent<GridRangeDragPayload>, _, cx| {
+                        if !event.bounds.contains(&event.event.position) {
+                            return;
+                        }
+                        let payload = event.drag(cx).clone();
+                        this.extend_grid_selection(&payload, row_index, col_index, cx);
+                    },
+                ))
                 .child(
                     div()
                         .min_w_0()
@@ -1148,6 +1334,127 @@ impl LubanEvoApp {
                 cell.into_any_element()
             };
             row_el = row_el.child(cell);
+        }
+        row_el.into_any_element()
+    }
+
+    fn render_blank_grid_row(
+        &mut self,
+        slot_index: usize,
+        layout: &[ColumnLayout],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let row_in_range = self.grid_selection.as_ref().is_some_and(|selection| {
+            selection.mode == GridSelectionMode::Rows && selection.contains_cell(slot_index, 0)
+        });
+        let bg = if row_in_range {
+            p.selected
+        } else if slot_index % 2 == 1 {
+            p.row_alt
+        } else {
+            p.panel
+        };
+        let hover_bg = if row_in_range { p.selected } else { p.hover };
+        let mut row_el = div()
+            .id(SharedString::from(format!("blank-row-{slot_index}")))
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .h(px(GRID_ROW_HEIGHT))
+            .w_full()
+            .flex_none()
+            .bg(bg)
+            .border_b_1()
+            .border_color(p.border)
+            .hover(move |style| style.bg(hover_bg))
+            .on_drop(
+                cx.listener(move |this, payload: &GridRowDragPayload, _, cx| {
+                    this.move_grid_row_to_slot(&payload.pk, slot_index, cx);
+                }),
+            );
+        row_el = row_el.child(
+            div()
+                .id(SharedString::from(format!("blank-rowidx-{slot_index}")))
+                .w(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_end()
+                .pr_2()
+                .border_r_1()
+                .border_color(p.border)
+                .cursor_pointer()
+                .text_size(px(10.5))
+                .font_family(CODE_FONT)
+                .text_color(if row_in_range { p.accent_text } else { p.muted })
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    this.click_grid_row(slot_index, event.modifiers().shift, cx);
+                }))
+                .child(format!("{}", slot_index + 1)),
+        );
+        for (col_index, spec) in layout.iter().enumerate() {
+            let in_selection = self
+                .grid_selection
+                .as_ref()
+                .is_some_and(|selection| selection.contains_cell(slot_index, col_index));
+            row_el = row_el.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "blank-cell-{slot_index}-{col_index}"
+                    )))
+                    .w(px(spec.min_width))
+                    .flex_grow(spec.grow)
+                    .flex_shrink(0.)
+                    .h_full()
+                    .border_r_1()
+                    .border_color(p.border)
+                    .cursor_pointer()
+                    .when(in_selection, |el| el.bg(p.accent_soft))
+                    .hover(move |style| {
+                        style.bg(if in_selection {
+                            p.accent_soft
+                        } else {
+                            p.selected
+                        })
+                    })
+                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                        if event.click_count() >= 2 {
+                            this.activate_blank_grid_cell(slot_index, col_index, cx);
+                        } else {
+                            this.click_grid_cell(
+                                slot_index,
+                                col_index,
+                                event.modifiers().shift,
+                                cx,
+                            );
+                        }
+                    }))
+                    .on_drag(
+                        GridRangeDragPayload {
+                            anchor: GridCellPos {
+                                slot: slot_index,
+                                column: col_index,
+                            },
+                            mode: GridSelectionMode::Cells,
+                        },
+                        |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| GridRangeDragPreview {
+                                label: "选择范围".to_string(),
+                            })
+                        },
+                    )
+                    .on_drag_move(cx.listener(
+                        move |this, event: &DragMoveEvent<GridRangeDragPayload>, _, cx| {
+                            if !event.bounds.contains(&event.event.position) {
+                                return;
+                            }
+                            let payload = event.drag(cx).clone();
+                            this.extend_grid_selection(&payload, slot_index, col_index, cx);
+                        },
+                    )),
+            );
         }
         row_el.into_any_element()
     }
@@ -2814,6 +3121,12 @@ impl LubanEvoApp {
             return;
         };
         let deleted_row = self.find_row(&table, pk).cloned();
+        let deleted_order = self
+            .all_rows
+            .iter()
+            .position(|row| row_pk_display(&table, row) == pk)
+            .and_then(|index| self.all_orders.get(index).copied())
+            .unwrap_or(0);
         match self.db.delete_row(&self.catalog, &name, pk) {
             Ok(_) => {
                 if let Some(row) = deleted_row {
@@ -2821,6 +3134,7 @@ impl LubanEvoApp {
                         table_name: name.clone(),
                         pk: pk.to_string(),
                         row,
+                        order: deleted_order,
                         label: format!("删除行 #{pk}"),
                     });
                 }
@@ -3123,21 +3437,39 @@ impl LubanEvoApp {
                                 &p,
                             ))
                             .child(
-                                div().ml_auto().child(
-                                    Button::new("studio-add-field")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::Plus)
-                                        .label("添加字段")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            super::dialog::open_add_object_field_dialog(
-                                                this,
-                                                &object_name,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
+                                div()
+                                    .ml_auto()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("studio-add-field")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::Plus)
+                                            .label("添加字段")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                super::dialog::open_add_object_field_dialog(
+                                                    this,
+                                                    &object_name,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("studio-delete-object")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Trash)
+                                            .label("删除值对象")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                super::dialog::open_delete_value_object_dialog(
+                                                    this, &name, cx,
+                                                );
+                                            })),
+                                    ),
                             ),
                     );
                     let mut field_panel = div()
@@ -3169,6 +3501,7 @@ impl LubanEvoApp {
                     .cloned()
                 {
                     let enum_name = enumeration.proto_type_name.clone();
+                    let enum_for_delete = enum_name.clone();
                     content = content.child(
                         div()
                             .flex()
@@ -3198,18 +3531,38 @@ impl LubanEvoApp {
                                 ))
                             })
                             .child(
-                                div().ml_auto().child(
-                                    Button::new("studio-edit-enum")
-                                        .outline()
-                                        .small()
-                                        .icon(IconName::SquarePen)
-                                        .label("编辑枚举")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            super::dialog::open_edit_enum_dialog(
-                                                this, &enum_name, window, cx,
-                                            );
-                                        })),
-                                ),
+                                div()
+                                    .ml_auto()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("studio-edit-enum")
+                                            .outline()
+                                            .small()
+                                            .icon(IconName::SquarePen)
+                                            .label("编辑枚举")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                super::dialog::open_edit_enum_dialog(
+                                                    this, &enum_name, window, cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("studio-delete-enum")
+                                            .ghost()
+                                            .small()
+                                            .icon(IconName::Trash)
+                                            .label("删除枚举")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                super::dialog::open_delete_enum_dialog(
+                                                    this,
+                                                    &enum_for_delete,
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
                             ),
                     );
                     content = content.child(

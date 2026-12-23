@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::app::{LubanEvoApp, MainView};
 use super::components::{CODE_FONT, UI_FONT, icon, icon_button};
+use super::grid_ops::GridSelection;
 use super::table_view::{SortSpec, UndoStack};
 
 #[derive(Clone)]
@@ -20,6 +21,7 @@ pub(crate) struct TableTabState {
     pub selected_pk: Option<String>,
     pub focus_field: Option<String>,
     pub inspector_open: bool,
+    pub grid_selection: Option<Box<GridSelection>>,
     pub undo: UndoStack,
     /// 每标签独立的虚拟列表滚动句柄；切换回来时恢复上次位置。
     pub scroll: UniformListScrollHandle,
@@ -35,6 +37,7 @@ impl TableTabState {
             selected_pk: None,
             focus_field: None,
             inspector_open: false,
+            grid_selection: None,
             undo: UndoStack::default(),
             scroll: UniformListScrollHandle::new(),
         }
@@ -73,6 +76,7 @@ impl LubanEvoApp {
         state.selected_pk = self.selected_pk.clone();
         state.focus_field = self.focus_field.clone();
         state.inspector_open = self.inspector_open;
+        state.grid_selection = self.grid_selection.clone().map(Box::new);
         state.undo = self.undo.clone();
         state.scroll = self.grid_scroll.clone();
     }
@@ -88,6 +92,7 @@ impl LubanEvoApp {
         self.table_desc_edit = None;
         self.clear_inspector_edit_state();
         self.drag_hover = None;
+        self.grid_selection = None;
         self.schema_field_drag = None;
     }
 
@@ -113,6 +118,7 @@ impl LubanEvoApp {
                 self.selected_pk = state.selected_pk;
                 self.focus_field = state.focus_field;
                 self.inspector_open = state.inspector_open;
+                self.grid_selection = state.grid_selection.map(|selection| *selection);
                 self.undo = state.undo;
                 let has_saved_scroll = state.scroll.0.borrow().base_handle.offset().y < px(0.);
                 self.quick_filter_input.update(cx, |input, cx| {

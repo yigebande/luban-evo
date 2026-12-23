@@ -44,6 +44,7 @@ pub enum Dialog {
     AddObjectField(AddObjectFieldState),
     EditObjectField(EditObjectFieldState),
     DeleteObjectField(DeleteObjectFieldState),
+    DeleteStudioType(DeleteStudioTypeState),
     NewEnum(EnumFormState),
     NewObject(NewObjectState),
     Help,
@@ -135,6 +136,21 @@ pub struct DeleteObjectFieldState {
     pub object_path: String,
     pub field_name: String,
     pub type_label: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StudioTypeKind {
+    Enum,
+    Object,
+}
+
+pub struct DeleteStudioTypeState {
+    pub kind: StudioTypeKind,
+    /// 枚举使用 catalog 的 proto 类型路径，值对象使用顶层消息名。
+    pub proto_name: String,
+    /// 界面短名，仅用于确认文案。
+    pub display_name: String,
     pub error: Option<String>,
 }
 
@@ -2334,6 +2350,45 @@ pub(crate) fn open_edit_enum_dialog(
     cx.notify();
 }
 
+pub(crate) fn open_delete_enum_dialog(
+    app: &mut LubanEvoApp,
+    proto_name: &str,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(en) = app.catalog.find_enum(proto_name) else {
+        return;
+    };
+    app.dialog = Some(Dialog::DeleteStudioType(DeleteStudioTypeState {
+        kind: StudioTypeKind::Enum,
+        proto_name: en.proto_type_name.clone(),
+        display_name: en.name.clone(),
+        error: None,
+    }));
+    cx.notify();
+}
+
+pub(crate) fn open_delete_value_object_dialog(
+    app: &mut LubanEvoApp,
+    name: &str,
+    cx: &mut Context<LubanEvoApp>,
+) {
+    let Some(object) = app
+        .catalog
+        .value_objects
+        .iter()
+        .find(|object| object.name == name)
+    else {
+        return;
+    };
+    app.dialog = Some(Dialog::DeleteStudioType(DeleteStudioTypeState {
+        kind: StudioTypeKind::Object,
+        proto_name: object.name.clone(),
+        display_name: object.name.clone(),
+        error: None,
+    }));
+    cx.notify();
+}
+
 // =========================================================================
 // 渲染弹窗
 // =========================================================================
@@ -2359,6 +2414,7 @@ impl LubanEvoApp {
             Dialog::AddObjectField(d) => self.render_add_object_field_dialog(d, p, cx),
             Dialog::EditObjectField(d) => self.render_edit_object_field_dialog(d, p, cx),
             Dialog::DeleteObjectField(d) => self.render_delete_object_field_dialog(d, p, cx),
+            Dialog::DeleteStudioType(d) => self.render_delete_studio_type_dialog(d, p, cx),
             Dialog::NewEnum(d) => self.render_enum_dialog(d, p, cx),
             Dialog::NewObject(d) => self.render_new_object_dialog(d, p, cx),
             Dialog::Help => self.render_help_dialog(p, cx),
@@ -3554,6 +3610,66 @@ impl LubanEvoApp {
         );
         modal_card("dialog-delete-object-field", 560., p, cx)
             .child(overlay_header("删除对象字段", "", p))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_delete_studio_type_dialog(
+        &mut self,
+        d: &DeleteStudioTypeState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kind_label = match d.kind {
+            StudioTypeKind::Enum => "枚举",
+            StudioTypeKind::Object => "值对象",
+        };
+        let mut body = div().flex().flex_col().gap_2().p_4().child(
+            div().text_color(p.text2).text_size(px(12.)).child(format!(
+                "确定删除{kind_label} '{}'？该操作会写回 proto 并立即生效；若仍有表字段或其他对象引用它，删除会被拒绝。",
+                d.proto_name
+            )),
+        );
+        if let Some(err) = &d.error {
+            body = body.child(
+                div()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(err.clone()),
+            );
+        }
+        body = body.child(
+            div()
+                .flex()
+                .justify_end()
+                .gap_2()
+                .pt_2()
+                .child(
+                    Button::new("delete-studio-type-cancel")
+                        .ghost()
+                        .small()
+                        .label("取消")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dialog = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("delete-studio-type-confirm")
+                        .danger()
+                        .small()
+                        .label(format!("删除{kind_label}"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_delete_studio_type(cx);
+                        })),
+                ),
+        );
+        modal_card("dialog-delete-studio-type", 560., p, cx)
+            .child(overlay_header(
+                format!("删除{kind_label} · {}", d.display_name),
+                "",
+                p,
+            ))
             .child(body)
             .into_any_element()
     }
@@ -4848,6 +4964,40 @@ impl LubanEvoApp {
                 if let Some(Dialog::DeleteObjectField(d)) = self.dialog.as_mut() {
                     d.error = Some(format!("{err:#}"));
                 }
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_delete_studio_type(&mut self, cx: &mut Context<Self>) {
+        let Some(Dialog::DeleteStudioType(d)) = self.dialog.as_ref() else {
+            return;
+        };
+        let kind = d.kind;
+        let proto_name = d.proto_name.clone();
+        let mut ws = self.workspace.clone();
+        let save: anyhow::Result<()> = (|| {
+            match kind {
+                StudioTypeKind::Enum => ws.delete_enum(&proto_name)?,
+                StudioTypeKind::Object => ws.delete_value_object(&proto_name)?,
+            }
+            self.persist_workspace(ws, true)
+        })();
+        match save {
+            Ok(()) => {
+                self.dialog = None;
+                let kind_label = match kind {
+                    StudioTypeKind::Enum => "枚举",
+                    StudioTypeKind::Object => "值对象",
+                };
+                self.set_toast(false, format!("已删除{kind_label} {proto_name}"));
+            }
+            Err(err) => {
+                let message = format!("无法删除：{err:#}");
+                if let Some(Dialog::DeleteStudioType(d)) = self.dialog.as_mut() {
+                    d.error = Some(message.clone());
+                }
+                self.set_toast(true, message);
             }
         }
         cx.notify();

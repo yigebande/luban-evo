@@ -11,6 +11,16 @@ use crate::schema::{
     RefSchema, ScalarType, SchemaCatalog, TableSchema,
 };
 
+/// 主表内部的显示顺序列。它不进入 Proto / JSON 数据模型，只用于让稀疏行保持位置：
+/// `_luban_order` 允许出现空洞，空洞在 UI 中显示为空行，导出时自然被跳过。
+pub const ROW_ORDER_COLUMN: &str = "_luban_order";
+
+#[derive(Debug, Clone)]
+pub struct RowLayout {
+    pub order: i64,
+    pub row: JsonValue,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortDir {
     Asc,
@@ -247,7 +257,7 @@ impl ConfigDb {
         }
 
         let snapshot = read_schema_snapshot(&self.conn);
-        let db_matches_new = db_columns_match_tables(&self.conn, &catalog.tables)?;
+        let db_matches_new = db_columns_match_tables(&self.conn, &catalog.tables, true)?;
         let snapshot_matches_new = snapshot
             .as_ref()
             .is_some_and(|old| tables_storage_equal(old, &catalog.tables));
@@ -266,7 +276,7 @@ impl ConfigDb {
 
         // 有可信的上次快照（数据库列与快照一致）：按字段编号做无损迁移。
         if let Some(old_tables) = snapshot.as_ref()
-            && db_columns_match_tables(&self.conn, old_tables)?
+            && db_columns_match_tables(&self.conn, old_tables, false)?
         {
             let ddl_log = self.migrate_tables_from_snapshot(old_tables, catalog)?;
             self.ensure_database_healthy()?;
@@ -504,14 +514,73 @@ impl ConfigDb {
         table_name: &str,
         row: &JsonValue,
     ) -> Result<JsonValue> {
+        self.upsert_row_at(catalog, table_name, row, None)
+    }
+
+    /// 新增或更新一行；`desired_order` 只在主键不存在时指定稀疏网格位置。
+    pub fn upsert_row_at(
+        &mut self,
+        catalog: &SchemaCatalog,
+        table_name: &str,
+        row: &JsonValue,
+        desired_order: Option<i64>,
+    ) -> Result<JsonValue> {
         let table = catalog
             .find_table(table_name)
             .ok_or_else(|| anyhow!("未知配置表: {table_name}"))?;
         let tx = self.conn.transaction()?;
-        let pk_val = upsert_row_tx(&tx, catalog, table, row)?;
+        let pk_val = upsert_row_tx_at(&tx, catalog, table, row, desired_order)?;
         validate_all_tx(&tx, catalog)?;
         tx.commit()?;
         sql_to_json(&LeafKind::Scalar(table.primary_key_type), &pk_val)
+    }
+
+    /// 为从 `target_order` 开始插入 `count` 行腾出连续位置；之后的实际行整体后移。
+    pub fn make_room_at_order(
+        &mut self,
+        table_name: &str,
+        target_order: i64,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 || !table_exists(&self.conn, table_name)? {
+            return Ok(());
+        }
+        let shift = i64::try_from(count).context("行数超出可表示范围")?;
+        self.conn.execute(
+            &format!(
+                r#"UPDATE "{table_name}" SET "{ROW_ORDER_COLUMN}" = "{ROW_ORDER_COLUMN}" + ?1 WHERE "{ROW_ORDER_COLUMN}" >= ?2"#
+            ),
+            params![shift, target_order],
+        )?;
+        Ok(())
+    }
+
+    /// 批量写回若干行的显示位置（主键字符串使用界面显示格式）。
+    pub fn set_row_orders(
+        &mut self,
+        catalog: &SchemaCatalog,
+        table_name: &str,
+        orders: &[(String, i64)],
+    ) -> Result<()> {
+        let table = catalog
+            .find_table(table_name)
+            .ok_or_else(|| anyhow!("未知配置表: {table_name}"))?;
+        let tx = self.conn.transaction()?;
+        for (pk_raw, order) in orders {
+            let pk_val = parse_pk_str(table.primary_key_type, pk_raw)?;
+            let changed = tx.execute(
+                &format!(
+                    r#"UPDATE "{}" SET "{ROW_ORDER_COLUMN}" = ?1 WHERE "{}" = ?2"#,
+                    table.name, table.primary_key_field
+                ),
+                params![order, pk_val],
+            )?;
+            if changed != 1 {
+                bail!("表 {} 中未找到要移动的行 '{}'", table.name, pk_raw);
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// 删除单行（如果被其他表引用，SQLite ON DELETE RESTRICT 会自动阻止）
@@ -560,6 +629,20 @@ impl ConfigDb {
             .find_table(table_name)
             .ok_or_else(|| anyhow!("未知配置表: {table_name}"))?;
         query_rows_conn(&self.conn, table, where_clause, sort_by)
+    }
+
+    /// 与 `query_rows_sorted` 相同，但同时返回内部显示顺序，供稀疏网格渲染和移动操作使用。
+    pub fn query_rows_layout(
+        &self,
+        catalog: &SchemaCatalog,
+        table_name: &str,
+        where_clause: Option<&str>,
+        sort_by: Option<(&str, SortDir)>,
+    ) -> Result<Vec<RowLayout>> {
+        let table = catalog
+            .find_table(table_name)
+            .ok_or_else(|| anyhow!("未知配置表: {table_name}"))?;
+        query_rows_layout_conn(&self.conn, table, where_clause, sort_by, true)
     }
 
     /// 全局索引搜索：按主键 ID 或 name 字段跨全库检索，结果仅返回主键 id 与 name（附表定位元信息）
@@ -711,7 +794,7 @@ impl ConfigDb {
         let rows = query_rows_conn_inner(&self.conn, target, None, None, false)?;
         let mut out = Vec::new();
 
-        for row_json in rows {
+        for (_, row_json) in rows {
             let Some(obj) = row_json.as_object() else {
                 continue;
             };
@@ -1471,7 +1554,10 @@ fn create_schema_objects(conn: &Connection, catalog: &SchemaCatalog) -> Result<V
 
     for table in &catalog.tables {
         let main_cols = flatten_fields(&table.fields, "", &[]);
-        let mut col_defs = Vec::new();
+        // 行在表中的物理位置独立于主键：删除/剪切一行会留下顺序空洞，之后可把其他行移入。
+        let mut col_defs = vec![format!(
+            r#""{ROW_ORDER_COLUMN}" INTEGER NOT NULL DEFAULT 0"#
+        )];
         let mut indexes = Vec::new();
 
         for col in &main_cols {
@@ -1871,13 +1957,20 @@ fn read_schema_snapshot(conn: &Connection) -> Option<Vec<TableSchema>> {
 }
 
 /// 数据库实际列（主表展平列 + repeated 子表列）是否恰好等于这些表结构。
-fn db_columns_match_tables(conn: &Connection, tables: &[TableSchema]) -> Result<bool> {
+fn db_columns_match_tables(
+    conn: &Connection,
+    tables: &[TableSchema],
+    require_row_order: bool,
+) -> Result<bool> {
     let mut expected: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     for table in tables {
-        let main_cols: HashSet<String> = flatten_fields(&table.fields, "", &[])
+        let mut main_cols: HashSet<String> = flatten_fields(&table.fields, "", &[])
             .into_iter()
             .map(|col| col.col_name)
             .collect();
+        if require_row_order {
+            main_cols.insert(ROW_ORDER_COLUMN.to_string());
+        }
         expected.insert(table.name.clone(), main_cols);
         for (lf, item_kind) in list_fields(table) {
             let child = child_table_name(&table.name, &lf.name);
@@ -1909,7 +2002,12 @@ fn db_columns_match_tables(conn: &Connection, tables: &[TableSchema]) -> Result<
         if !actual.iter().any(|candidate| candidate == name) {
             return Ok(false);
         }
-        if existing_table_columns(conn, name)? != *cols {
+        let mut actual_cols = existing_table_columns(conn, name)?;
+        if !require_row_order {
+            // 旧版本快照不认识内部顺序列；迁移前允许它缺失，也允许已存在的列被保留。
+            actual_cols.remove(ROW_ORDER_COLUMN);
+        }
+        if actual_cols != *cols {
             return Ok(false);
         }
     }
@@ -1997,11 +2095,68 @@ fn escape_like(s: &str) -> String {
         .replace('_', "\\_")
 }
 
+/// 稀疏自增分配：从 `max(配置起点, 当前最小主键)` 开始找第一个未占用整数。
+/// 它不追求严格 `max + 1`，因此可以回收中间空洞，也允许人工预留区间。
+fn next_auto_increment_pk(conn: &Connection, table: &TableSchema) -> Result<i64> {
+    let pk = &table.primary_key_field;
+    let min_existing: Option<i64> = conn.query_row(
+        &format!(r#"SELECT MIN("{pk}") FROM "{}""#, table.name),
+        [],
+        |row| row.get(0),
+    )?;
+    let configured_floor = table.primary_key_auto_increment_start.max(1);
+    let mut candidate = min_existing
+        .map(|minimum| configured_floor.max(minimum))
+        .unwrap_or(configured_floor);
+    loop {
+        let exists: Option<i64> = conn
+            .query_row(
+                &format!(r#"SELECT 1 FROM "{}" WHERE "{pk}" = ?1"#, table.name),
+                [candidate],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            let fits = match table.primary_key_type {
+                ScalarType::Int32 | ScalarType::Uint32 => i32::try_from(candidate).is_ok(),
+                _ => true,
+            };
+            if !fits {
+                bail!("表 {} 的自增主键已超过类型上限", table.name);
+            }
+            return Ok(candidate);
+        }
+        candidate = candidate
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("表 {} 的自增主键空间已耗尽", table.name))?;
+    }
+}
+
+fn next_row_order(conn: &Connection, table_name: &str) -> Result<i64> {
+    let next: i64 = conn.query_row(
+        &format!(r#"SELECT COALESCE(MAX("{ROW_ORDER_COLUMN}") + 1, 0) FROM "{table_name}""#),
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(next)
+}
+
 fn upsert_row_tx(
     tx: &Transaction<'_>,
     catalog: &SchemaCatalog,
     table: &TableSchema,
     row: &JsonValue,
+) -> Result<SqlValue> {
+    upsert_row_tx_at(tx, catalog, table, row, None)
+}
+
+/// 写入一行；`desired_order` 仅对新增行生效，已有主键更新时保留原位置。
+fn upsert_row_tx_at(
+    tx: &Transaction<'_>,
+    catalog: &SchemaCatalog,
+    table: &TableSchema,
+    row: &JsonValue,
+    desired_order: Option<i64>,
 ) -> Result<SqlValue> {
     let row_obj = row
         .as_object()
@@ -2037,6 +2192,11 @@ fn upsert_row_tx(
 
     for col in &main_cols {
         if col.primary_key && auto_assign_pk {
+            let allocated = next_auto_increment_pk(tx, table)?;
+            let sql_val = SqlValue::Integer(allocated);
+            pk_sql_val = Some(sql_val.clone());
+            col_names.push(col.col_name.clone());
+            values.push(sql_val);
             continue;
         }
         let json_val = extract_json_path(row, &col.path);
@@ -2051,58 +2211,43 @@ fn upsert_row_tx(
         values.push(sql_val);
     }
 
-    let pk_val = if auto_assign_pk {
-        if col_names.is_empty() {
-            let sql = format!(r#"INSERT INTO "{}" DEFAULT VALUES"#, table.name);
-            tx.execute(&sql, [])
-                .with_context(|| format!("自增写入主表 {} 失败", table.name))?;
-        } else {
-            let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
-            let placeholders: Vec<String> =
-                (1..=col_names.len()).map(|i| format!("?{i}")).collect();
-            let sql = format!(
-                r#"INSERT INTO "{}" ({}) VALUES ({})"#,
-                table.name,
-                cols_quoted.join(", "),
-                placeholders.join(", ")
-            );
-            tx.execute(&sql, params_from_iter(values.iter()))
-                .with_context(|| format!("自增写入主表 {} 失败", table.name))?;
-        }
-        SqlValue::Integer(tx.last_insert_rowid())
+    let pk_val = pk_sql_val.ok_or_else(|| anyhow!("表 {} 缺少主键值", table.name))?;
+    let existing_order: Option<i64> = tx
+        .query_row(
+            &format!(
+                r#"SELECT "{ROW_ORDER_COLUMN}" FROM "{}" WHERE "{}" = ?1"#,
+                table.name, table.primary_key_field
+            ),
+            [&pk_val],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let order = if let Some(order) = existing_order {
+        order
+    } else if let Some(order) = desired_order {
+        order
     } else {
-        let pk_val = pk_sql_val.ok_or_else(|| anyhow!("表 {} 缺少主键值", table.name))?;
-        let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
-        let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
-        let updates: Vec<String> = col_names
-            .iter()
-            .filter(|c| **c != table.primary_key_field)
-            .map(|c| format!(r#""{c}" = excluded."{c}""#))
-            .collect();
-
-        let sql = if updates.is_empty() {
-            format!(
-                r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO NOTHING"#,
-                table.name,
-                cols_quoted.join(", "),
-                placeholders.join(", "),
-                table.primary_key_field
-            )
-        } else {
-            format!(
-                r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO UPDATE SET {}"#,
-                table.name,
-                cols_quoted.join(", "),
-                placeholders.join(", "),
-                table.primary_key_field,
-                updates.join(", ")
-            )
-        };
-
-        tx.execute(&sql, params_from_iter(values.iter()))
-            .with_context(|| format!("写入主表 {} 失败", table.name))?;
-        pk_val
+        next_row_order(tx, &table.name)?
     };
+    col_names.push(ROW_ORDER_COLUMN.to_string());
+    values.push(SqlValue::Integer(order));
+    let cols_quoted: Vec<String> = col_names.iter().map(|c| format!(r#""{c}""#)).collect();
+    let placeholders: Vec<String> = (1..=col_names.len()).map(|i| format!("?{i}")).collect();
+    let updates: Vec<String> = col_names
+        .iter()
+        .filter(|c| **c != table.primary_key_field)
+        .map(|c| format!(r#""{c}" = excluded."{c}""#))
+        .collect();
+    let sql = format!(
+        r#"INSERT INTO "{}" ({}) VALUES ({}) ON CONFLICT("{}") DO UPDATE SET {}"#,
+        table.name,
+        cols_quoted.join(", "),
+        placeholders.join(", "),
+        table.primary_key_field,
+        updates.join(", ")
+    );
+    tx.execute(&sql, params_from_iter(values.iter()))
+        .with_context(|| format!("写入主表 {} 失败", table.name))?;
 
     // 写入各个 repeated 子表
     for (lf, item_kind) in list_fields(table) {
@@ -2583,6 +2728,7 @@ pub fn query_rows_conn(
     sort_by: Option<(&str, SortDir)>,
 ) -> Result<Vec<JsonValue>> {
     query_rows_conn_inner(conn, table, where_clause, sort_by, true)
+        .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
 }
 
 fn query_rows_conn_inner(
@@ -2591,12 +2737,31 @@ fn query_rows_conn_inner(
     where_clause: Option<&str>,
     sort_by: Option<(&str, SortDir)>,
     include_repeated: bool,
-) -> Result<Vec<JsonValue>> {
+) -> Result<Vec<(i64, JsonValue)>> {
+    Ok(
+        query_rows_layout_conn(conn, table, where_clause, sort_by, include_repeated)?
+            .into_iter()
+            .map(|layout| (layout.order, layout.row))
+            .collect(),
+    )
+}
+
+fn query_rows_layout_conn(
+    conn: &Connection,
+    table: &TableSchema,
+    where_clause: Option<&str>,
+    sort_by: Option<(&str, SortDir)>,
+    include_repeated: bool,
+) -> Result<Vec<RowLayout>> {
     let main_cols = flatten_fields(&table.fields, "", &[]);
-    let cols_sql: Vec<String> = main_cols
+    let has_order_column = existing_table_columns(conn, &table.name)?.contains(ROW_ORDER_COLUMN);
+    let mut cols_sql: Vec<String> = main_cols
         .iter()
         .map(|c| format!(r#""{}""#, c.col_name))
         .collect();
+    if has_order_column {
+        cols_sql.push(format!(r#""{ROW_ORDER_COLUMN}""#));
+    }
 
     let mut sql = format!(r#"SELECT {} FROM "{}""#, cols_sql.join(", "), table.name);
     if let Some(w) = where_clause
@@ -2622,6 +2787,11 @@ fn query_rows_conn_inner(
                 table.primary_key_field
             ));
         }
+    } else if has_order_column {
+        sql.push_str(&format!(
+            r#" ORDER BY "{ROW_ORDER_COLUMN}" ASC, "{}" ASC"#,
+            table.primary_key_field
+        ));
     } else {
         sql.push_str(&format!(r#" ORDER BY "{}" ASC"#, table.primary_key_field));
     }
@@ -2634,7 +2804,7 @@ fn query_rows_conn_inner(
             .prepare(&sql)
             .with_context(|| format!("执行查询失败: {sql}"))?;
         let mut rows = stmt.query([])?;
-        let mut pending: Vec<(JsonMap<String, JsonValue>, String)> = Vec::new();
+        let mut pending: Vec<(JsonMap<String, JsonValue>, i64, String)> = Vec::new();
         let mut matched_keys: Vec<SqlValue> = Vec::new();
         while let Some(row) = rows.next()? {
             let mut obj = JsonMap::new();
@@ -2647,11 +2817,17 @@ fn query_rows_conn_inner(
                 let jv = sql_to_json(&col.kind, &v)?;
                 insert_json_path(&mut obj, &col.path, jv);
             }
+            let order = if has_order_column {
+                row.get(main_cols.len())?
+            } else {
+                // 旧库尚未迁移出顺序列时保持原来的主键顺序。
+                pending.len() as i64
+            };
             let pk = pk_val.ok_or_else(|| anyhow!("读取表 {} 主键失败", table.name))?;
             if has_where {
                 matched_keys.push(pk.clone());
             }
-            pending.push((obj, format_pk_plain(&pk)));
+            pending.push((obj, order, format_pk_plain(&pk)));
         }
         (pending, matched_keys)
     };
@@ -2673,14 +2849,17 @@ fn query_rows_conn_inner(
         .collect::<Result<Vec<_>>>()?;
 
     let mut out = Vec::with_capacity(pending.len());
-    for (mut obj, pk_key) in pending {
+    for (mut obj, order, pk_key) in pending {
         for ((field, _), grouped) in child_fields.iter().zip(child_maps.iter_mut()) {
             obj.insert(
                 field.name.clone(),
                 JsonValue::Array(grouped.remove(&pk_key).unwrap_or_default()),
             );
         }
-        out.push(JsonValue::Object(obj));
+        out.push(RowLayout {
+            order,
+            row: JsonValue::Object(obj),
+        });
     }
     Ok(out)
 }

@@ -26,6 +26,7 @@ use super::components::{CODE_FONT, UI_FONT, icon, icon_button};
 use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::folder_actions::FolderContextMenu;
+use super::grid_ops::{GridClipboard, GridSelection, GridSlot};
 use super::inspector::{InspectorEnumDropdown, InspectorTextEdit};
 use super::menus::TopMenu;
 use super::overlays::{
@@ -219,8 +220,15 @@ pub struct LubanEvoApp {
     pub(crate) search: SearchState,
     /// 当前排序下的完整行快照；快速筛选只改 `row_indices`，不重查 SQLite。
     pub(crate) all_rows: Vec<JsonValue>,
+    /// 与 `all_rows` 对齐的内部显示顺序；该列不进入 JSON 与导出。
+    pub(crate) all_orders: Vec<i64>,
     /// 当前快速筛选命中行在 `all_rows` 中的索引（保持排序顺序）。
     pub(crate) row_indices: Vec<usize>,
+    /// 网格实际渲染的槽位：默认视图包含有序空洞，排序 / 筛选后压缩为实际命中行。
+    pub(crate) grid_slots: Vec<GridSlot>,
+    pub(crate) next_append_order: i64,
+    pub(crate) grid_selection: Option<GridSelection>,
+    pub(crate) grid_clipboard: Option<GridClipboard>,
     pub(crate) total_rows: usize,
     pub(crate) grid_columns: Vec<GridColumn>,
     pub(crate) display_names: BTreeMap<String, BTreeMap<String, String>>,
@@ -333,7 +341,12 @@ impl LubanEvoApp {
                 scroll: ScrollHandle::new(),
             },
             all_rows: Vec::new(),
+            all_orders: Vec::new(),
             row_indices: Vec::new(),
+            grid_slots: Vec::new(),
+            next_append_order: 0,
+            grid_selection: None,
+            grid_clipboard: None,
             total_rows: 0,
             grid_columns: Vec::new(),
             display_names: BTreeMap::new(),
@@ -497,7 +510,10 @@ impl LubanEvoApp {
         self.editing = None;
         let Some(name) = self.active_table.clone() else {
             self.all_rows.clear();
+            self.all_orders.clear();
             self.row_indices.clear();
+            self.grid_slots.clear();
+            self.grid_selection = None;
             self.total_rows = 0;
             self.display_names.clear();
             self.backlinks.clear();
@@ -506,7 +522,10 @@ impl LubanEvoApp {
         };
         let Some(table) = self.catalog.find_table(&name).cloned() else {
             self.all_rows.clear();
+            self.all_orders.clear();
             self.row_indices.clear();
+            self.grid_slots.clear();
+            self.grid_selection = None;
             self.total_rows = 0;
             self.grid_columns.clear();
             return;
@@ -520,7 +539,7 @@ impl LubanEvoApp {
             self.sort = None;
         }
         let sort_arg = self.sort.as_ref().map(|s| (s.col_name.clone(), s.dir));
-        let rows = match self.db.query_rows_sorted(
+        let layouts = match self.db.query_rows_layout(
             &self.catalog,
             &name,
             None,
@@ -530,12 +549,13 @@ impl LubanEvoApp {
             Err(_) => {
                 self.sort = None;
                 self.db
-                    .query_rows_sorted(&self.catalog, &name, None, None)
+                    .query_rows_layout(&self.catalog, &name, None, None)
                     .unwrap_or_default()
             }
         };
-        self.total_rows = rows.len();
-        self.all_rows = rows;
+        self.total_rows = layouts.len();
+        self.all_orders = layouts.iter().map(|layout| layout.order).collect();
+        self.all_rows = layouts.into_iter().map(|layout| layout.row).collect();
         self.refresh_display_names_for(&table);
         self.update_visible_rows(&table);
         self.refresh_backlinks();
@@ -561,6 +581,45 @@ impl LubanEvoApp {
                 }
             }
         }
+        self.grid_slots.clear();
+        let compact = !quick.is_empty() || self.sort.is_some();
+        if compact {
+            for row_index in &self.row_indices {
+                self.grid_slots.push(GridSlot::Row {
+                    row_index: *row_index,
+                    order: self.all_orders.get(*row_index).copied().unwrap_or(0),
+                });
+            }
+            // 过滤 / 排序结果紧凑排列；尾部空槽用于继续粘贴或追加。
+            self.grid_slots.sort_by_key(|slot| match slot {
+                GridSlot::Row { row_index, .. } => *row_index,
+                GridSlot::Blank { .. } => usize::MAX,
+            });
+        } else {
+            let mut by_order = BTreeMap::new();
+            for row_index in &self.row_indices {
+                if let Some(order) = self.all_orders.get(*row_index) {
+                    by_order.insert(*order, *row_index);
+                }
+            }
+            if let Some(max_order) = by_order.keys().next_back().copied() {
+                for order in 0..=max_order {
+                    self.grid_slots.push(match by_order.get(&order) {
+                        Some(row_index) => GridSlot::Row {
+                            row_index: *row_index,
+                            order,
+                        },
+                        None => GridSlot::Blank { order },
+                    });
+                }
+            }
+        }
+        self.next_append_order = self
+            .all_orders
+            .iter()
+            .max()
+            .and_then(|max| max.checked_add(1))
+            .unwrap_or(0);
         if let Some(selected) = self.selected_pk.as_deref()
             && self.visible_row_index_for_pk(table, selected).is_none()
         {
@@ -580,18 +639,13 @@ impl LubanEvoApp {
 
     /// 快速筛选只过滤内存行快照，不重查 SQLite、不重建显示名映射。
     pub(crate) fn apply_quick_filter(&mut self, table: &TableSchema, cx: &mut Context<Self>) {
+        self.grid_selection = None;
         self.update_visible_rows(table);
         cx.notify();
     }
 
     pub(crate) fn visible_row_count(&self) -> usize {
         self.row_indices.len()
-    }
-
-    pub(crate) fn visible_row(&self, index: usize) -> Option<&JsonValue> {
-        self.row_indices
-            .get(index)
-            .and_then(|row_index| self.all_rows.get(*row_index))
     }
 
     pub(crate) fn find_row(&self, table: &TableSchema, pk: &str) -> Option<&JsonValue> {
@@ -847,29 +901,44 @@ impl LubanEvoApp {
         let Some(table) = self.active_table_schema() else {
             return;
         };
-        let count = self.visible_row_count();
-        if count == 0 {
+        let actual_slots: Vec<usize> = self
+            .grid_slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, item)| matches!(item, GridSlot::Row { .. }).then_some(slot))
+            .collect();
+        if actual_slots.is_empty() {
             return;
         }
-        let current = self
-            .selected_pk
-            .as_deref()
-            .and_then(|pk| self.visible_row_index_for_pk(&table, pk));
-        let next = match current {
-            Some(index) => (index as isize + delta).clamp(0, count as isize - 1) as usize,
-            None if delta < 0 => count - 1,
+        let current_slot = self
+            .grid_selection
+            .as_ref()
+            .map(|selection| selection.focus.slot);
+        let position =
+            current_slot.and_then(|slot| actual_slots.iter().position(|item| *item == slot));
+        let next_position = match position {
+            Some(index) => {
+                (index as isize + delta).clamp(0, actual_slots.len() as isize - 1) as usize
+            }
+            None if delta < 0 => actual_slots.len() - 1,
             None => 0,
         };
-        let Some(row) = self.visible_row(next) else {
+        let slot = actual_slots[next_position];
+        let Some(row) = self.grid_slot_row(slot).cloned() else {
             return;
         };
-        let pk = row_pk_display(&table, row);
+        let pk = row_pk_display(&table, &row);
         if pk.is_empty() {
             return;
         }
+        self.grid_selection = Some(GridSelection {
+            anchor: super::grid_ops::GridCellPos { slot, column: 0 },
+            focus: super::grid_ops::GridCellPos { slot, column: 0 },
+            mode: super::grid_ops::GridSelectionMode::Rows,
+        });
         self.select_row_inner(pk, None, self.inspector_open, cx);
         self.grid_scroll
-            .scroll_to_item(next, ScrollStrategy::Nearest);
+            .scroll_to_item(slot, ScrollStrategy::Nearest);
     }
 
     pub(crate) fn toggle_sort(&mut self, col_name: &str, cx: &mut Context<Self>) {
@@ -899,6 +968,7 @@ impl LubanEvoApp {
         };
         self.sort = next;
         self.editing = None;
+        self.grid_selection = None;
         self.reload_table();
         self.scroll_to_selected_row();
         cx.notify();
@@ -1182,13 +1252,15 @@ impl LubanEvoApp {
                 table_name,
                 pk,
                 row,
+                order,
                 ..
             } => {
                 if undo {
                     self.db.delete_row(&self.catalog, table_name, pk)?;
                     Ok(None)
                 } else {
-                    self.db.upsert_row(&self.catalog, table_name, row)?;
+                    self.db
+                        .upsert_row_at(&self.catalog, table_name, row, Some(*order))?;
                     Ok(Some(pk.clone()))
                 }
             }
@@ -1196,15 +1268,27 @@ impl LubanEvoApp {
                 table_name,
                 pk,
                 row,
+                order,
                 ..
             } => {
                 if undo {
-                    self.db.upsert_row(&self.catalog, table_name, row)?;
+                    self.db
+                        .upsert_row_at(&self.catalog, table_name, row, Some(*order))?;
                     Ok(Some(pk.clone()))
                 } else {
                     self.db.delete_row(&self.catalog, table_name, pk)?;
                     Ok(None)
                 }
+            }
+            UndoEntry::Reorder {
+                table_name,
+                before,
+                after,
+                ..
+            } => {
+                let orders = if undo { before } else { after };
+                self.db.set_row_orders(&self.catalog, table_name, orders)?;
+                Ok(orders.first().map(|(pk, _)| pk.clone()))
             }
         }
     }
@@ -1235,6 +1319,21 @@ impl LubanEvoApp {
         if self.catalog.find_table(table_name).is_some() {
             self.locate_sidebar_table(table_name);
             self.reload_table();
+            self.grid_selection = select_pk.and_then(|pk| {
+                let table = self.active_table_schema()?;
+                let slot = self.grid_slots.iter().position(|slot| match slot {
+                    GridSlot::Row { row_index, .. } => self
+                        .all_rows
+                        .get(*row_index)
+                        .is_some_and(|row| row_pk_display(&table, row) == pk),
+                    GridSlot::Blank { .. } => false,
+                })?;
+                Some(GridSelection {
+                    anchor: super::grid_ops::GridCellPos { slot, column: 0 },
+                    focus: super::grid_ops::GridCellPos { slot, column: 0 },
+                    mode: super::grid_ops::GridSelectionMode::Rows,
+                })
+            });
             self.scroll_to_selected_row();
         }
         cx.notify();
@@ -1678,7 +1777,7 @@ impl LubanEvoApp {
                 if let Some(pk) = &pk_override {
                     map.insert(field.name.clone(), pk.clone());
                 } else if field.auto_increment {
-                    // 省略主键，让 SQLite AUTOINCREMENT 分配。
+                    // 省略主键，让存储层按“最小主键下界 + 首个空洞”分配。
                 } else {
                     anyhow::bail!(
                         "表 {} 的主键 {} 未启用自增，请提供主键值后再新增行",
@@ -1750,7 +1849,10 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> anyhow::Result<String> {
         let row = self.build_default_row(table, pk_override)?;
-        let pk_json = self.db.upsert_row(&self.catalog, &table.name, &row)?;
+        let order = self.next_append_order;
+        let pk_json = self
+            .db
+            .upsert_row_at(&self.catalog, &table.name, &row, Some(order))?;
         let pk_display = json_val_plain(&pk_json);
         let mut stored_row = row.clone();
         if let Some(obj) = stored_row.as_object_mut() {
@@ -1760,6 +1862,7 @@ impl LubanEvoApp {
             table_name: table.name.clone(),
             pk: pk_display.clone(),
             row: stored_row,
+            order,
             label: format!("新增行 #{pk_display}"),
         });
         self.quick_filter.clear();
@@ -1949,6 +2052,23 @@ impl LubanEvoApp {
             }
             return;
         }
+        if ctrl
+            && !mods.alt
+            && !modal_open
+            && !text_focus
+            && self.view == MainView::Table
+            && !self.inspector_text_focus(window, cx)
+        {
+            let handled = match key.as_str() {
+                "c" => self.copy_grid_selection(false, cx),
+                "x" => self.copy_grid_selection(true, cx),
+                "v" => self.paste_grid_clipboard(cx),
+                _ => false,
+            };
+            if handled || matches!(key.as_str(), "c" | "x" | "v") {
+                return;
+            }
+        }
         if ctrl && let Some(command) = command_for_shortcut(&key, ctrl, mods.shift, mods.alt) {
             let allowed = match command {
                 AppCommand::Search => self.dialog.is_none() && self.overlay.is_none(),
@@ -1975,6 +2095,8 @@ impl LubanEvoApp {
                 self.move_row_selection(-1, cx);
             } else if key == "down" {
                 self.move_row_selection(1, cx);
+            } else if key == "delete" || key == "backspace" {
+                self.delete_grid_selection(cx);
             } else if key == "enter" && self.selected_pk.is_some() && !self.inspector_open {
                 self.inspector_open = true;
                 cx.notify();

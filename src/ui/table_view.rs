@@ -299,6 +299,8 @@ pub enum UndoEntry {
         table_name: String,
         pk: String,
         row: JsonValue,
+        /// 稀疏网格中的显示位置；撤销/重做时原样恢复，避免行跳回末尾。
+        order: i64,
         label: String,
     },
     /// 删除一行（撤销即恢复该行，重做即再次删除）
@@ -306,6 +308,14 @@ pub enum UndoEntry {
         table_name: String,
         pk: String,
         row: JsonValue,
+        order: i64,
+        label: String,
+    },
+    /// 行位置调整（包括与空槽位互换），不改变行内容与主键。
+    Reorder {
+        table_name: String,
+        before: Vec<(String, i64)>,
+        after: Vec<(String, i64)>,
         label: String,
     },
 }
@@ -315,7 +325,8 @@ impl UndoEntry {
         match self {
             Self::Update { label, .. }
             | Self::Insert { label, .. }
-            | Self::Delete { label, .. } => label,
+            | Self::Delete { label, .. }
+            | Self::Reorder { label, .. } => label,
         }
     }
 
@@ -323,7 +334,8 @@ impl UndoEntry {
         match self {
             Self::Update { table_name, .. }
             | Self::Insert { table_name, .. }
-            | Self::Delete { table_name, .. } => table_name,
+            | Self::Delete { table_name, .. }
+            | Self::Reorder { table_name, .. } => table_name,
         }
     }
 }

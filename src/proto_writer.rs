@@ -427,6 +427,86 @@ impl ProtoWorkspace {
         Ok(())
     }
 
+    /// 删除顶层或嵌套枚举定义；仍被字段引用时直接拒绝。
+    pub fn delete_enum(&mut self, proto_name: &str) -> Result<()> {
+        let usages = self.type_references(proto_name);
+        if !usages.is_empty() {
+            bail!(
+                "枚举 '{proto_name}' 仍被字段引用（{}），请先修改或删除这些字段",
+                usages.join("、")
+            );
+        }
+        if let Some(index) = self
+            .top_enums
+            .iter()
+            .position(|enumeration| enumeration.name == proto_name)
+        {
+            self.top_enums.remove(index);
+            return Ok(());
+        }
+        let Some((owner, short_name)) = proto_name.rsplit_once('.') else {
+            bail!("未找到枚举 '{proto_name}'");
+        };
+        let Some(message) = self.find_message_mut(owner) else {
+            bail!("未找到枚举 '{proto_name}' 的所属对象 '{owner}'");
+        };
+        let before = message.nested_enums.len();
+        message
+            .nested_enums
+            .retain(|enumeration| enumeration.name != short_name);
+        if message.nested_enums.len() == before {
+            bail!("未找到枚举 '{proto_name}'");
+        }
+        Ok(())
+    }
+
+    /// 删除一个顶层值对象；配置表行结构不能通过此入口删除。
+    pub fn delete_value_object(&mut self, name: &str) -> Result<()> {
+        let usages = self.type_references(name);
+        if !usages.is_empty() {
+            bail!(
+                "值对象 '{name}' 仍被字段引用（{}），请先修改或删除这些字段",
+                usages.join("、")
+            );
+        }
+        let Some(index) = self
+            .messages
+            .iter()
+            .position(|message| message.name == name)
+        else {
+            bail!("未找到值对象 '{name}'");
+        };
+        if self.messages[index].is_table_row {
+            bail!("'{name}' 是配置表行结构，不能作为值对象删除");
+        }
+        self.messages.remove(index);
+        Ok(())
+    }
+
+    /// 列出工作区中直接引用某个枚举 / 对象的字段路径。
+    fn type_references(&self, target: &str) -> Vec<String> {
+        fn collect(message: &EditableMessage, target: &str, out: &mut Vec<String>) {
+            for field in &message.fields {
+                let referenced = match &field.field_type {
+                    EditableFieldType::Enum(name) | EditableFieldType::ListEnum(name) => name,
+                    EditableFieldType::Object(name) | EditableFieldType::ListObject(name) => name,
+                    _ => continue,
+                };
+                if referenced == target {
+                    out.push(format!("{}.{}", message.name, field.name));
+                }
+            }
+            for nested in &message.nested_messages {
+                collect(nested, target, out);
+            }
+        }
+        let mut out = Vec::new();
+        for message in &self.messages {
+            collect(message, target, &mut out);
+        }
+        out
+    }
+
     pub fn upsert_value_object(&mut self, name: String, fields: Vec<EditableField>) -> Result<()> {
         validate_proto_type_name(&name, "值对象名称")?;
         if fields.is_empty() {
