@@ -17,6 +17,7 @@ use crate::schema::{ExportTarget, ScalarType};
 
 use super::app::{LubanEvoApp, MainView};
 use super::components::{Button, CODE_FONT, icon};
+use super::grid_layout::{NEW_TABLE_SPLIT_HANDLE_WIDTH, ResizeTarget, resolve_new_table_split};
 use super::schema_editor::TableSchemaDraft;
 use super::tabs::{TableTabState, WorkspaceTab};
 
@@ -31,6 +32,8 @@ pub(crate) struct NewTableEditorState {
     pub folder_input: Entity<InputState>,
     pub desc_input: Entity<InputState>,
     pub preview_scroll: ScrollHandle,
+    /// 用户拖动中间分隔条后记录的左侧卡片宽度；None 表示使用默认 58% 比例。
+    pub left_width: Option<f32>,
     pub error: Option<String>,
 }
 
@@ -117,6 +120,7 @@ pub(crate) fn open_new_table_tab(
         folder_input,
         desc_input,
         preview_scroll: ScrollHandle::new(),
+        left_width: None,
         error: None,
     };
     app.schema_drafts
@@ -195,8 +199,7 @@ impl LubanEvoApp {
             }
             - 24.)
             .max(760.);
-        let preview_width = (content_width * 0.42).clamp(320., 560.);
-        let left_width = (content_width - preview_width - 16.).max(360.);
+        let (left_width, preview_width) = resolve_new_table_split(content_width, editor.left_width);
 
         let title = div()
             .flex()
@@ -535,16 +538,39 @@ impl LubanEvoApp {
                     .child(div().flex_1().child(err)),
             );
         }
+        let split_handle = div()
+            .id("new-table-split-handle")
+            .relative()
+            .w(px(NEW_TABLE_SPLIT_HANDLE_WIDTH))
+            .h_full()
+            .flex_none()
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(move |style| style.bg(p.accent_soft))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event, _, cx| {
+                    this.begin_resize(ResizeTarget::NewTableSplit, left_width, event, cx);
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px((NEW_TABLE_SPLIT_HANDLE_WIDTH - 1.) * 0.5))
+                    .top(px(4.))
+                    .bottom(px(4.))
+                    .w(px(1.))
+                    .bg(p.border),
+            );
         page.child(
             div()
                 .flex()
                 .flex_row()
                 .items_stretch()
-                .gap_4()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(left)
+                .child(split_handle)
                 .child(preview),
         )
         .into_any_element()

@@ -26,6 +26,12 @@ pub const DEFAULT_INSPECTOR_WIDTH: f32 = 344.;
 pub const MIN_INSPECTOR_WIDTH: f32 = 280.;
 pub const MAX_INSPECTOR_WIDTH: f32 = 480.;
 
+/// 新建配置表标签页左右卡片的可拖动分隔条与最小宽度约束。
+pub const NEW_TABLE_SPLIT_HANDLE_WIDTH: f32 = 8.;
+pub const MIN_NEW_TABLE_LEFT_WIDTH: f32 = 360.;
+pub const MIN_NEW_TABLE_PREVIEW_WIDTH: f32 = 320.;
+pub const MAX_NEW_TABLE_LEFT_WIDTH: f32 = 1600.;
+
 /// 文本列按 30 个字符计算自然宽度；超过后保持 30 字符宽度并用省略号显示余下内容。
 const TEXT_FIT_CHAR_LIMIT: usize = 30;
 /// 数字、枚举、引用与列表等非纯文本列留出更宽松的完整显示空间，同时避免异常数据撑破布局。
@@ -166,11 +172,29 @@ pub fn sync_column_styles(
     }
 }
 
+/// 把新表标签页的可用宽度分配给结构化编辑卡片与 Proto 预览卡片。
+/// 未拖动时左侧占 58%；拖动后优先使用保存的左宽，但始终给预览保留最小宽度。
+pub fn resolve_new_table_split(
+    content_width: f32,
+    preferred_left_width: Option<f32>,
+) -> (f32, f32) {
+    let available = (content_width - NEW_TABLE_SPLIT_HANDLE_WIDTH)
+        .max(MIN_NEW_TABLE_LEFT_WIDTH + MIN_NEW_TABLE_PREVIEW_WIDTH);
+    let max_left = (available - MIN_NEW_TABLE_PREVIEW_WIDTH).max(MIN_NEW_TABLE_LEFT_WIDTH);
+    let default_left = (available * 0.58).clamp(MIN_NEW_TABLE_LEFT_WIDTH, max_left);
+    let left = preferred_left_width
+        .unwrap_or(default_left)
+        .clamp(MIN_NEW_TABLE_LEFT_WIDTH, max_left)
+        .round();
+    (left, (available - left).round())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResizeTarget {
     Sidebar,
     Inspector,
     Column(String),
+    NewTableSplit,
 }
 
 #[derive(Debug, Clone)]
@@ -230,6 +254,17 @@ impl LubanEvoApp {
                     && style.width != next
                 {
                     style.width = next;
+                    cx.notify();
+                }
+            }
+            ResizeTarget::NewTableSplit => {
+                let next = (resize.start_width + delta_x)
+                    .clamp(MIN_NEW_TABLE_LEFT_WIDTH, MAX_NEW_TABLE_LEFT_WIDTH)
+                    .round();
+                if let Some(editor) = self.new_table_editor.as_mut()
+                    && editor.left_width != Some(next)
+                {
+                    editor.left_width = Some(next);
                     cx.notify();
                 }
             }
