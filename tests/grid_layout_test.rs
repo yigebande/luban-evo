@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use luban_evo::schema::{ExportTarget, ScalarType};
 use luban_evo::storage::LeafKind;
 use luban_evo::ui::grid_layout::{
-    ColumnAlign, ColumnStyle, MAX_COLUMN_WIDTH, auto_fit_width, default_column_align,
-    sync_column_styles,
+    ColumnAlign, ColumnStyle, MAX_COLUMN_WIDTH, MIN_NEW_TABLE_LEFT_WIDTH,
+    MIN_NEW_TABLE_PREVIEW_WIDTH, NEW_TABLE_SPLIT_HANDLE_WIDTH, auto_fit_width,
+    default_column_align, resolve_new_table_split, sync_column_styles,
 };
 use luban_evo::ui::table_view::{GridColumn, GridKind};
 use serde_json::json;
@@ -72,4 +73,22 @@ fn sync_creates_missing_styles_and_prunes_removed_columns() {
     );
     assert_eq!(styles.get("name").unwrap().width, 300.);
     assert_eq!(styles.len(), 1);
+}
+
+#[test]
+fn new_table_split_preserves_requested_width_and_minimum_preview_space() {
+    let (default_left, default_preview) = resolve_new_table_split(1200., None);
+    assert_eq!(
+        default_left + default_preview + NEW_TABLE_SPLIT_HANDLE_WIDTH,
+        1200.
+    );
+    assert!(default_left > default_preview);
+
+    let (left, preview) = resolve_new_table_split(1200., Some(800.));
+    assert_eq!((left, preview), (800., 392.));
+
+    let (left, preview) = resolve_new_table_split(800., Some(1000.));
+    assert_eq!(left + preview + NEW_TABLE_SPLIT_HANDLE_WIDTH, 800.);
+    assert!(preview >= MIN_NEW_TABLE_PREVIEW_WIDTH);
+    assert!(left >= MIN_NEW_TABLE_LEFT_WIDTH);
 }
