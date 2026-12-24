@@ -5,20 +5,20 @@
 ## 技术形态与视觉基线
 
 - 界面完全采用 Rust GPUI：`gpui-kit = "1"`（当前文档对应 `gpui 0.3.0` / `gpui-component`），保留模式 `Entity` + `Render`，输入使用 `InputState`。
-- 视觉层级参考 Zed：36px 菜单栏、46px 活动栏、248px 配置库侧栏、标签栏、中央画布、344px 右侧属性抽屉、26px 状态栏；数据密度参考 DBX。
+- 视觉层级参考 Zed：36px 菜单栏、46px 活动栏、默认 248px 的可调宽配置库侧栏、标签栏、中央画布、默认 344px 的可调宽常驻属性栏、26px 状态栏；数据密度参考 DBX。左右面板占据独立宽度，不覆盖网格。
 - 默认浅色：白色数据画布、近白面板、浅灰外壳、蓝色选区。`视图 → 外观` 只切换当前会话的中性暗色，重启回到浅色。
 - 中文正文 `Noto Sans SC`，表名/字段/类型/代码/数字 `Consolas`；字体来自系统，GPUI 主题与自绘 Palette 通过 `components::sync_gpui_theme` 同步。
 - `src/ui/mod.rs` 用 `AllAssets` 而非默认 `Assets` 加载资源，侧栏的 Lucide `FilePlus` / `FolderPlus` 才可见；`components::icon_button` 使用 `TextTooltip` 提供悬停提示。
-- 模块职责以 `docs/design.md` 的 `src/ui/` 表为准：`app` 根状态与动作，`views` 主画布，`dialog/overlays` 输入层，`tabs` 标签状态，`commands/menus` 命令与菜单，`grid_ops/grid_context` 数据网格，`schema_editor` 结构草稿，`table_actions/folder_actions` 配置库管理，`inspector/item_editor` 属性与列表编辑。
+- 模块职责以 `docs/design.md` 的 `src/ui/` 表为准：`app` 根状态与动作，`views` 主画布，`dialog/overlays` 输入层，`tabs` 标签状态，`commands/menus` 命令与菜单，`grid_layout` 列宽 / 对齐 / 分栏拖动，`grid_ops/grid_context` 数据网格，`schema_editor` 结构草稿，`table_actions/folder_actions` 配置库管理，`inspector/item_editor` 属性与列表编辑。
 
 ## 命令、菜单与快捷键
 
 `src/ui/commands.rs::AppCommand` 是动作单一注册表；顶部菜单、快捷键匹配与 `F1` 帮助都从它读取 enabled / checked / shortcut。菜单和右键菜单不直接维护另一套业务分支。
 
 - 顶部菜单固定为 `文件 / 编辑 / 视图 / 数据 / 构建 / 帮助`，低频全局动作收在这里；首屏只保留配置表操作与数据任务所需的主要入口。
-- 主要命令键：`Ctrl+K` 搜索、`F1` 帮助、`Ctrl+N` 新建配置表、`Ctrl+Shift+N` 新建目录、`Ctrl+W` 关标签、`Ctrl+Tab` / `Ctrl+Shift+Tab` 切标签、`Ctrl+B` 侧栏、`Ctrl+Shift+I` 属性面板、`Ctrl+Enter` 新增行、`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 行撤销重做。
-- 非撤销类命令执行前统一 `flush_pending_edits`，提交单元格、表说明与抽屉文本；解析失败保留编辑并中止切换/动作。撤销/重做自身在 `undo_row` / `redo_row` 入口先同步抽屉未提交文本，但忙时由 enabled 状态禁用。
-- `Esc` 按层级关闭：顶部菜单 → 表/目录/网格右键菜单 → overlay → dialog → 搜索 → 内联编辑 → 表说明 → 抽屉；抽屉内部先收枚举下拉，再还原当前聚焦输入，最后才允许关抽屉。
+- 主要命令键：`Ctrl+K` 搜索、`F1` 帮助、`Ctrl+N` 新建配置表、`Ctrl+Shift+N` 新建目录、`Ctrl+W` 关标签、`Ctrl+Tab` / `Ctrl+Shift+Tab` 切标签、`Ctrl+B` 侧栏、`Ctrl+Enter` 新增行、`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 行撤销重做。右侧属性栏常驻，已移除 `ToggleInspector` 命令与 `Ctrl+Shift+I`。
+- 非撤销类命令执行前统一 `flush_pending_edits`，提交单元格、表说明与属性栏文本；解析失败保留编辑并中止切换/动作。撤销/重做自身在 `undo_row` / `redo_row` 入口先同步属性栏未提交文本，但忙时由 enabled 状态禁用。
+- `Esc` 按层级关闭：顶部菜单 → 表/目录/网格右键菜单 → overlay → dialog → 搜索 → 内联编辑 → 表说明 → 属性栏枚举下拉 / 输入还原 → 清空当前网格选区。属性栏不会关闭。
 - 弹窗/浮层打开会清掉互斥的菜单与拖动状态；输入框聚焦时全局方向键、删除等快捷键必须让路。
 
 ## 标签与每表状态
@@ -26,7 +26,7 @@
 `WorkspaceTab::{Table(TableTabState), Studio}` 构成工作区。
 
 - 每张表一个标签，`表结构` 只是同一标签内的二级视图，图标随视图变化；对象与枚举库是独立 Studio 标签，不占表标签。
-- `TableTabState` 保存表名、视图、排序、快速筛选原文、选中主键、焦点字段、属性抽屉开关、行级 UndoStack 与 `UniformListScrollHandle`。切换标签前保存，回来时恢复全部状态；已有滚动偏移优先保留，否则把选中行居中。
+- `TableTabState` 保存表名、视图、排序、快速筛选原文、选中主键、焦点字段、选区、`BTreeMap<col_name, ColumnStyle>`、行级 UndoStack（Box 降低枚举体积）、`UniformListScrollHandle` 与横向 `ScrollHandle`。切换标签前保存，回来时恢复全部状态；已有滚动偏移优先保留，否则把选中行居中。列宽与对齐只在当前会话、按标签保存。
 - 从侧栏点表复用已有标签；关闭当前标签切相邻标签，没有表标签时回 Studio；`last_table` 记录最近配置表，`Ctrl+B` 从 Studio 返回时优先它。
 - 重命名表时 `retarget_table_tab` 同步标签 key、活动视图与结构草稿 key，并清该表历史；删除表用 `remove_table_tabs` 移除视图。
 - 标签草稿圆点只反映对应 `TableSchemaDraft::is_dirty()`；关闭带草稿的标签不会删本会话草稿。
@@ -60,13 +60,13 @@
 
 - 全局搜索入口是 `Ctrl+K`、活动栏搜索或菜单栏搜索。按主键 ID 或 `name` 查找，结果包含 `#主键`、名称及所属表/目录；`↑/↓` 移动选中项并保证滚入视区，`Enter` 跳转，查询变化回到顶部。
 - 每次查询 140ms 尾沿 debounce；状态含最新 epoch、pending 与旧结果失效。debounce 期间按 Enter 会立即查询而不是消费旧结果，过期响应不得覆盖新查询。UI 当前最多返回 40 条，SQL 仍在 UI 线程执行。
-- 跳转统一清当前筛选/排序、选中目标行、打开属性抽屉、展开并定位侧栏目录，再滚到主键行。
+- 跳转统一清当前筛选/排序、选中目标行并让常驻属性栏显示它、展开并定位侧栏目录，再滚到主键行。
 - 引用选择器和列表编辑属于数据编辑层，分别见 [05-data-grid-and-editing.md](./05-data-grid-and-editing.md)。
 
 ## 窗口与响应式边界
 
 - 初始窗口 1480×920，由 `Bounds::centered` 限制在可见桌面；最小 1100×680 且不超过桌面可视区域。弹窗最大高度为视口的 92%，长帮助/枚举/字段列表在弹窗内部滚动。
-- 视口较窄时数据页切换紧凑工具条：缩短筛选与统计、隐藏冗余操作提示并允许换行。侧栏与 344px 抽屉同时打开且宽度不足时仍横向滚动，可通过折叠面板腾出空间；目前没有响应式自动收起或手动拖列宽。
+- 视口较窄时数据页切换紧凑工具条：缩短筛选与统计、隐藏冗余操作提示并允许换行。左右分栏由 `ActiveResize` + 根视图 `on_mouse_move` / `on_mouse_up` 拖动：配置库宽 190–360px，属性栏 280–480px；不持久化。网格列宽溢出时不是压缩侧栏，而是保留列宽并显示常驻横向滚动条。
 - 桌面原生 UI 面向 Windows/macOS/Linux；当前只在 Windows 实机验收，其他平台依赖 GPUI 兼容性。
 
 ## 验证索引
