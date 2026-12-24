@@ -8,7 +8,9 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::proto_writer::{EditableField, EditableFieldType};
+use crate::proto_writer::{
+    EditableField, EditableFieldType, EditableTable, render_new_table_preview,
+};
 use crate::schema::{ExportTarget, FieldKind, FilterOp, ScalarType, SchemaCatalog, TableSchema};
 
 use super::app::{LubanEvoApp, MainView, Palette, WorkspaceDbMigration, export_colors};
@@ -59,6 +61,8 @@ pub struct NewTableState {
     pub fields: Vec<EditableField>,
     pub form: Option<Entity<FieldForm>>,
     pub error: Option<String>,
+    preview_scroll: ScrollHandle,
+    _subs: Vec<Subscription>,
 }
 
 pub struct FolderNameState {
@@ -1768,6 +1772,17 @@ pub(crate) fn open_new_table_dialog(
     let folder = cx.new(|cx| InputState::new(window, cx).placeholder("目录（可选）"));
     let desc = cx.new(|cx| InputState::new(window, cx).placeholder("说明（可选）"));
     name.update(cx, |state, cx| state.focus(window, cx));
+    let mut subs = Vec::new();
+    for input in [&name, &row_name, &list_field, &folder, &desc] {
+        subs.push(
+            cx.subscribe(input, |this, _state, _event: &InputEvent, cx| {
+                if let Some(Dialog::NewTable(d)) = this.dialog.as_mut() {
+                    d.error = None;
+                }
+                cx.notify();
+            }),
+        );
+    }
     app.dialog = Some(Dialog::NewTable(NewTableState {
         name,
         row_name,
@@ -1777,6 +1792,8 @@ pub(crate) fn open_new_table_dialog(
         fields: vec![default_pk_field()],
         form: None,
         error: None,
+        preview_scroll: ScrollHandle::new(),
+        _subs: subs,
     }));
     cx.notify();
 }
@@ -2396,13 +2413,13 @@ pub(crate) fn open_delete_value_object_dialog(
 impl LubanEvoApp {
     pub(crate) fn render_dialog(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let dialog = self.dialog.take()?;
         let p = self.palette;
         let card = match &dialog {
-            Dialog::NewTable(d) => self.render_new_table_dialog(d, p, cx),
+            Dialog::NewTable(d) => self.render_new_table_dialog(d, p, window, cx),
             Dialog::FolderName(d) => self.render_folder_name_dialog(d, p, cx),
             Dialog::DeleteFolder(d) => self.render_delete_folder_dialog(d, p, cx),
             Dialog::RenameTable(d) => self.render_rename_table_dialog(d, p, cx),
@@ -2481,7 +2498,7 @@ impl LubanEvoApp {
             vec![
                 row("搜索全库主键 / name", "Ctrl+K").into_any_element(),
                 row("显示 / 隐藏侧栏", "Ctrl+B").into_any_element(),
-                row("显示 / 隐藏属性面板", "Ctrl+Shift+I").into_any_element(),
+                row("属性面板", "右侧常驻，可拖动边界调宽").into_any_element(),
                 row("快捷键与关于", "F1").into_any_element(),
             ],
         );
@@ -2585,76 +2602,42 @@ impl LubanEvoApp {
         &mut self,
         d: &NewTableState,
         p: Palette,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let input_row = |label: &str, input: AnyElement, label2: Option<(&str, AnyElement)>| {
-            let mut row = div()
+        let viewport_width = f32::from(window.viewport_size().width);
+        let modal_width = (viewport_width * 0.96).min(1400.);
+        let show_preview = d.form.is_none() || modal_width >= 1240.;
+        let left_width = if show_preview {
+            (modal_width * 0.56).clamp(560., 760.)
+        } else {
+            modal_width - 32.
+        };
+        let field_group = |label: &str, label_width: f32, input: AnyElement| -> Div {
+            div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .w_full()
+                .flex_1()
+                .min_w_0()
                 .child(
                     div()
-                        .w(px(76.))
+                        .w(px(label_width))
                         .flex_none()
                         .text_color(p.text2)
                         .text_size(px(12.))
                         .child(label.to_string()),
                 )
-                .child(input);
-            if let Some((l2, i2)) = label2 {
-                row = row
-                    .child(
-                        div()
-                            .w(px(68.))
-                            .flex_none()
-                            .text_color(p.text2)
-                            .text_size(px(12.))
-                            .child(l2.to_string()),
-                    )
-                    .child(i2);
-            }
-            row
+                .child(div().flex_1().min_w_0().child(input))
         };
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .child(input_row(
-                "表名",
-                Input::new(&d.name).small().w(px(230.)).into_any_element(),
-                Some((
-                    "行结构名",
-                    Input::new(&d.row_name)
-                        .small()
-                        .w(px(230.))
-                        .into_any_element(),
-                )),
-            ))
-            .child(input_row(
-                "列表字段名",
-                Input::new(&d.list_field)
-                    .small()
-                    .w(px(230.))
-                    .into_any_element(),
-                Some((
-                    "所在目录",
-                    Input::new(&d.folder).small().w(px(230.)).into_any_element(),
-                )),
-            ))
-            .child(input_row(
-                "表说明",
-                Input::new(&d.desc).small().w_full().into_any_element(),
-                None,
-            ));
+
         let mut fields_col = div()
             .id("new-table-fields-list")
             .flex()
             .flex_col()
             .gap_1()
-            .max_h(px(176.))
+            .max_h(px(196.))
             .overflow_y_scroll();
         for (idx, f) in d.fields.iter().enumerate() {
             let (ebg, efg) = export_colors(&p, f.export);
@@ -2662,9 +2645,11 @@ impl LubanEvoApp {
                 .flex()
                 .items_center()
                 .gap_2()
+                .w_full()
+                .min_w_0()
                 .px_2()
-                .py(px(5.))
-                .rounded(px(5.))
+                .py(px(6.))
+                .rounded(px(6.))
                 .bg(p.panel)
                 .border_1()
                 .border_color(p.border)
@@ -2673,12 +2658,15 @@ impl LubanEvoApp {
                         .font_family(CODE_FONT)
                         .text_size(px(10.5))
                         .text_color(p.muted)
+                        .flex_none()
                         .child(format!("{:>2}", f.number)),
                 )
                 .child(
                     div()
+                        .font_family(CODE_FONT)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_size(px(12.))
+                        .whitespace_nowrap()
                         .child(f.name.clone()),
                 )
                 .child(
@@ -2686,6 +2674,7 @@ impl LubanEvoApp {
                         .font_family(CODE_FONT)
                         .text_size(px(10.5))
                         .text_color(p.text2)
+                        .whitespace_nowrap()
                         .child(describe_editable_type(&f.field_type)),
                 )
                 .child(
@@ -2695,6 +2684,7 @@ impl LubanEvoApp {
                         .bg(ebg)
                         .text_color(efg)
                         .text_size(px(10.))
+                        .flex_none()
                         .child(f.export.as_str()),
                 );
             if f.primary_key {
@@ -2703,6 +2693,7 @@ impl LubanEvoApp {
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(4.))
+                        .flex_none()
                         .bg(p.accent_soft)
                         .text_color(p.accent_text)
                         .text_size(px(10.))
@@ -2716,51 +2707,152 @@ impl LubanEvoApp {
             if !f.desc.is_empty() {
                 row = row.child(
                     div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
                         .text_color(p.muted)
                         .text_size(px(10.5))
                         .child(f.desc.clone()),
                 );
+            } else {
+                row = row.child(div().flex_1());
             }
             row = row.child(
-                div().ml_auto().child(
-                    Button::new(SharedString::from(format!("newtable-rm-{idx}")))
-                        .ghost()
-                        .small()
-                        .compact()
-                        .label("移除")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Dialog::NewTable(d)) = this.dialog.as_mut()
-                                && idx < d.fields.len()
-                            {
-                                d.fields.remove(idx);
-                                d.error = None;
-                            }
-                            cx.notify();
-                        })),
-                ),
+                Button::new(SharedString::from(format!("newtable-rm-{idx}")))
+                    .ghost()
+                    .small()
+                    .compact()
+                    .w(px(54.))
+                    .label("移除")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(Dialog::NewTable(d)) = this.dialog.as_mut()
+                            && idx < d.fields.len()
+                        {
+                            d.fields.remove(idx);
+                            d.error = None;
+                        }
+                        cx.notify();
+                    })),
             );
             fields_col = fields_col.child(row);
         }
-        body = body.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div().flex().items_center().gap_2().child(
+
+        let fields_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .w_full()
+            .child(
+                div()
+                    .text_color(p.text2)
+                    .text_size(px(12.))
+                    .child(format!("表头字段 · {} 个", d.fields.len())),
+            )
+            .when(d.form.is_none(), |el| {
+                el.child(
+                    Button::new("newtable-add-field")
+                        .outline()
+                        .small()
+                        .compact()
+                        .icon(IconName::Plus)
+                        .label("添加表头字段")
+                        .w(px(142.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_table_field_form(window, cx)
+                        })),
+                )
+            });
+
+        let mut left = div()
+            .id("new-table-left-scroll")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .w(px(left_width))
+            .flex_none()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pr_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(field_group(
+                        "表名",
+                        42.,
+                        Input::new(&d.name).small().w_full().into_any_element(),
+                    ))
+                    .child(field_group(
+                        "行结构名",
+                        64.,
+                        Input::new(&d.row_name).small().w_full().into_any_element(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .w_full()
+                    .child(field_group(
+                        "列表字段名",
+                        72.,
+                        Input::new(&d.list_field)
+                            .small()
+                            .w_full()
+                            .into_any_element(),
+                    ))
+                    .child(field_group(
+                        "所在目录",
+                        64.,
+                        Input::new(&d.folder).small().w_full().into_any_element(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .w_full()
+                    .child(
                         div()
+                            .w(px(72.))
+                            .flex_none()
                             .text_color(p.text2)
                             .text_size(px(12.))
-                            .child(format!("表头字段 · {} 个", d.fields.len())),
+                            .child("表说明"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&d.desc).small().w_full()),
                     ),
-                )
-                .child(fields_col),
-        );
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .child(fields_header)
+                    .child(fields_col),
+            );
+
         if let Some(form) = &d.form {
-            body = body.child(
+            left = left.child(
                 div()
                     .p_2()
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .bg(p.panel)
                     .border_1()
                     .border_color(p.accent)
@@ -2768,6 +2860,7 @@ impl LubanEvoApp {
                     .child(
                         div()
                             .flex()
+                            .flex_row()
                             .justify_end()
                             .gap_2()
                             .pt_2()
@@ -2791,55 +2884,251 @@ impl LubanEvoApp {
                             ),
                     ),
             );
-        } else {
-            body = body.child(
-                Button::new("newtable-add-field")
-                    .outline()
-                    .small()
-                    .label("＋ 添加表头字段")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_table_field_form(window, cx)
-                    })),
-            );
         }
         if let Some(err) = &d.error {
-            body = body.child(
+            left = left.child(
                 div()
                     .text_color(p.danger)
                     .text_size(px(11.5))
                     .child(err.clone()),
             );
         }
-        body = body.child(
-            div()
-                .flex()
-                .justify_end()
-                .gap_2()
-                .pt_2()
-                .child(
-                    Button::new("new-table-cancel")
-                        .ghost()
-                        .small()
-                        .label("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dialog = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("new-table-save")
-                        .primary()
-                        .small()
-                        .label("创建配置表")
-                        .disabled(d.form.is_some())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.save_new_table(window, cx)),
-                        ),
-                ),
-        );
-        modal_card("dialog-new-table", 820., p, cx)
-            .child(overlay_header("新建配置表", "", p))
+
+        let raw_table_name = d.name.read(cx).value().trim().to_string();
+        let raw_row_name = d.row_name.read(cx).value().trim().to_string();
+        let raw_list_field = d.list_field.read(cx).value().trim().to_string();
+        let using_placeholders =
+            raw_table_name.is_empty() || raw_row_name.is_empty() || raw_list_field.is_empty();
+        let preview_table = EditableTable {
+            name: if raw_table_name.is_empty() {
+                "NewConfigTable".to_string()
+            } else {
+                raw_table_name
+            },
+            desc: d.desc.read(cx).value().trim().to_string(),
+            folder: normalize_folder(&d.folder.read(cx).value()),
+            order: None,
+            list_field_name: if raw_list_field.is_empty() {
+                "items".to_string()
+            } else {
+                raw_list_field
+            },
+            row_message_name: if raw_row_name.is_empty() {
+                "NewRow".to_string()
+            } else {
+                raw_row_name
+            },
+        };
+        let preview_code = render_new_table_preview(&preview_table, &d.fields);
+        let mut code_rows = div().flex().flex_col().w_auto();
+        for (line_no, line) in preview_code.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let color = if trimmed.starts_with("message ") || trimmed.starts_with("option ") {
+                p.text
+            } else if trimmed.contains("(luban_evo.") {
+                p.text2
+            } else {
+                p.text
+            };
+            code_rows = code_rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .flex_none()
+                    .min_h(px(19.))
+                    .child(
+                        div()
+                            .w(px(38.))
+                            .flex_none()
+                            .pr_2()
+                            .text_align(TextAlign::Right)
+                            .font_family(CODE_FONT)
+                            .text_size(px(10.5))
+                            .text_color(p.muted)
+                            .child(format!("{}", line_no + 1)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .font_family(CODE_FONT)
+                            .text_size(px(11.5))
+                            .text_color(color)
+                            .child(line.to_string()),
+                    ),
+            );
+        }
+        let code_for_copy = preview_code.clone();
+        let preview_scroll = d.preview_scroll.clone();
+        let preview_panel = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.sidebar)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .h(px(42.))
+                    .px_3()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(icon(IconName::FileCode, 14., p.muted))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(12.))
+                                    .text_color(p.text)
+                                    .child("PROTO 预览"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(p.header)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_size(px(10.))
+                                    .text_color(p.muted)
+                                    .child("只读"),
+                            ),
+                    )
+                    .child(
+                        Button::new("newtable-copy-proto")
+                            .ghost()
+                            .small()
+                            .compact()
+                            .icon(IconName::Copy)
+                            .label("复制")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    code_for_copy.clone(),
+                                ));
+                                this.set_toast(false, "已复制新建表 Proto 预览。".to_string());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("newtable-proto-preview-scroll")
+                            .size_full()
+                            .overflow_scroll()
+                            .track_scroll(&preview_scroll)
+                            .p_3()
+                            .child(code_rows),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(px(10.))
+                            .child(
+                                Scrollbar::new(&preview_scroll)
+                                    .id("newtable-proto-preview-scrollbar")
+                                    .axis(ScrollbarAxis::Horizontal)
+                                    .mode(ScrollbarMode::Always)
+                                    .viewport_from_layout(),
+                            ),
+                    ),
+            );
+        let mut body = div()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap_4()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .p_4()
+            .child(left);
+        if show_preview {
+            body = body.child(preview_panel);
+        }
+        let footer = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_4()
+            .py_3()
+            .flex_none()
+            .border_t_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child(if using_placeholders {
+                        "空白名称在预览中使用占位标识，填写后实时替换。"
+                    } else {
+                        "预览与创建时写入 proto 的内容一致。"
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("new-table-cancel")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dialog = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("new-table-save")
+                            .primary()
+                            .small()
+                            .label("创建配置表")
+                            .disabled(d.form.is_some())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_new_table(window, cx)),
+                            ),
+                    ),
+            );
+        modal_card("dialog-new-table", modal_width, p, cx)
+            .h(px(700.))
+            .child(overlay_header(
+                "新建配置表",
+                "左侧填写结构与字段 · 右侧实时预览将写入的 Proto",
+                p,
+            ))
             .child(body)
+            .child(footer)
             .into_any_element()
     }
 

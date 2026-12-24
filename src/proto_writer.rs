@@ -1147,28 +1147,7 @@ impl ProtoWorkspace {
 
         for tbl in &self.tables {
             s.push('\n');
-            s.push_str(&format!("message {} {{\n", tbl.name));
-            let mut opts = Vec::new();
-            if !tbl.desc.is_empty() {
-                opts.push(format!("desc: \"{}\"", escape_proto_str(&tbl.desc)));
-            }
-            if !tbl.folder.is_empty() {
-                opts.push(format!("folder: \"{}\"", escape_proto_str(&tbl.folder)));
-            }
-            if let Some(order) = tbl.order {
-                opts.push(format!("order: {order}"));
-            }
-            if !opts.is_empty() {
-                s.push_str(&format!(
-                    "    option (luban_evo.table) = {{ {} }};\n",
-                    opts.join(", ")
-                ));
-            }
-            s.push_str(&format!(
-                "    repeated {} {} = 1;\n",
-                tbl.row_message_name, tbl.list_field_name
-            ));
-            s.push_str("}\n");
+            render_table_decl(&mut s, tbl);
         }
 
         s
@@ -1280,6 +1259,48 @@ fn render_enum(out: &mut String, en: &EditableEnum, indent_spaces: usize) {
         out.push_str(&format!("{inner}{vname} = {num};\n"));
     }
     out.push_str(&format!("{ind}}}\n"));
+}
+
+fn render_table_decl(out: &mut String, tbl: &EditableTable) {
+    out.push_str(&format!("message {} {{\n", tbl.name));
+    let mut opts = Vec::new();
+    if !tbl.desc.is_empty() {
+        opts.push(format!("desc: \"{}\"", escape_proto_str(&tbl.desc)));
+    }
+    if !tbl.folder.is_empty() {
+        opts.push(format!("folder: \"{}\"", escape_proto_str(&tbl.folder)));
+    }
+    if let Some(order) = tbl.order {
+        opts.push(format!("order: {order}"));
+    }
+    if !opts.is_empty() {
+        out.push_str(&format!(
+            "    option (luban_evo.table) = {{ {} }};\n",
+            opts.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "    repeated {} {} = 1;\n",
+        tbl.row_message_name, tbl.list_field_name
+    ));
+    out.push_str("}\n");
+}
+
+/// 生成“新建配置表”右侧只读预览：包含将要写入 `game_config.proto` 的行消息与
+/// `tables.proto` 中的表声明。复用真正写盘时的渲染器，避免预览与实际产物漂移。
+pub fn render_new_table_preview(table: &EditableTable, fields: &[EditableField]) -> String {
+    let message = EditableMessage {
+        name: table.row_message_name.clone(),
+        is_table_row: true,
+        fields: fields.to_vec(),
+        nested_enums: Vec::new(),
+        nested_messages: Vec::new(),
+    };
+    let mut out = String::new();
+    render_message(&mut out, &message, 0);
+    out.push('\n');
+    render_table_decl(&mut out, table);
+    out
 }
 
 /// 字段在 `owner_msg` 作用域内引用类型时可以省略的公共前缀（`Item.` 等）。
