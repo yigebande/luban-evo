@@ -581,17 +581,21 @@ impl LubanEvoApp {
                     .child("拖放整行或 ↑↓ 调整顺序"),
             )
             .child(
-                div().ml_auto().child(
-                    Button::new("new-table-tab-add-field")
-                        .outline()
-                        .small()
-                        .compact()
-                        .icon(IconName::Plus)
-                        .label("添加字段")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            super::dialog::open_add_field_dialog(this, window, cx);
-                        })),
-                ),
+                div()
+                    .id("new-table-add-field-action")
+                    .ml_auto()
+                    .child(
+                        Button::new("new-table-tab-add-field")
+                            .outline()
+                            .small()
+                            .compact()
+                            .icon(IconName::Plus)
+                            .label("添加字段")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                super::dialog::open_add_field_dialog(this, window, cx);
+                            })),
+                    )
+                    .test_support(),
             );
         let left = div()
             .flex()

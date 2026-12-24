@@ -2941,15 +2941,20 @@ impl LubanEvoApp {
                         })),
                 )
                 .child(
-                    Button::new("add-field-save")
-                        .primary()
-                        .small()
-                        .label(if d.draft_mode {
-                            "确定"
-                        } else {
-                            "保存字段"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.save_add_field(cx))),
+                    div()
+                        .id("add-field-save-action")
+                        .child(
+                            Button::new("add-field-save")
+                                .primary()
+                                .small()
+                                .label(if d.draft_mode {
+                                    "确定"
+                                } else {
+                                    "保存字段"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| this.save_add_field(cx))),
+                        )
+                        .test_support(),
                 ),
         );
         modal_card("dialog-add-field", FIELD_DIALOG_WIDTH, p, cx)

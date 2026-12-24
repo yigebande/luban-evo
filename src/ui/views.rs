@@ -28,7 +28,8 @@ use super::grid_ops::{
 };
 use super::overlays::Overlay;
 use super::schema_editor::{
-    SCHEMA_ACTION_COLUMN_WIDTH, SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview,
+    SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview, schema_action_column_width,
+    schema_fields_use_compact_layout,
 };
 use super::table_view::{
     GridColumn, GridKind, cell_display_text, find_field_by_path, format_list_value,
@@ -1697,6 +1698,8 @@ impl LubanEvoApp {
     ) -> AnyElement {
         let table_name = table_name.to_string();
         let field_count = fields.len();
+        let compact = schema_fields_use_compact_layout(row_width);
+        let action_column_width = schema_action_column_width(row_width);
         if !cx.has_active_drag() && self.schema_field_drag.is_some() {
             self.schema_field_drag = None;
         }
@@ -1724,7 +1727,7 @@ impl LubanEvoApp {
             .child(div().flex_1().child("字段"))
             .child(
                 div()
-                    .w(px(SCHEMA_ACTION_COLUMN_WIDTH))
+                    .w(px(action_column_width))
                     .flex_none()
                     .text_align(TextAlign::Right)
                     .child("操作"),
@@ -1779,41 +1782,19 @@ impl LubanEvoApp {
             let up_insert = idx.saturating_sub(1);
             let down_insert = idx + 2;
 
-            let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
-            if field.primary_key {
-                badges = badges.child(tag(
-                    if field.auto_increment {
-                        "PK · 自增"
-                    } else {
-                        "PK"
-                    },
-                    p.accent_soft,
-                    p.accent_text,
-                    &p,
-                ));
-                if field.auto_increment {
-                    let start = field.auto_increment_start.unwrap_or(1);
-                    if start > 1 {
-                        let label = format!("起点 {start}");
-                        badges = badges.child(tag(&label, p.header, p.text2, &p));
-                    }
-                }
-            }
-            if field.index {
-                badges = badges.child(tag("索引", p.header, p.text2, &p));
-            }
-            if field.export == ExportTarget::Both {
-                badges = badges.child(
-                    div()
-                        .font_family(CODE_FONT)
-                        .text_size(px(10.))
-                        .text_color(p.muted)
-                        .child("导出 c,s"),
-                );
-            } else {
-                let (ebg, efg) = export_colors(&p, field.export);
-                badges = badges.child(tag(field.export.as_str(), ebg, efg, &p));
-            }
+            let field_name_element = div()
+                .font_family(CODE_FONT)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(12.5))
+                .text_color(p.text)
+                .min_w_0()
+                .max_w_full()
+                .overflow_hidden()
+                .text_ellipsis()
+                .whitespace_nowrap()
+                .child(field_name.clone())
+                .id(SharedString::from(format!("schema-field-name-{idx}")))
+                .test_support();
 
             let up_btn = icon_action(
                 SharedString::from(format!("schema-up-{idx}")),
@@ -1842,6 +1823,221 @@ impl LubanEvoApp {
                 }))
             } else {
                 down_btn
+            };
+
+            let field_content = if compact {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .child(field_name_element)
+            } else {
+                let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
+                if field.primary_key {
+                    badges = badges.child(tag(
+                        if field.auto_increment {
+                            "PK · 自增"
+                        } else {
+                            "PK"
+                        },
+                        p.accent_soft,
+                        p.accent_text,
+                        &p,
+                    ));
+                    if field.auto_increment {
+                        let start = field.auto_increment_start.unwrap_or(1);
+                        if start > 1 {
+                            let label = format!("起点 {start}");
+                            badges = badges.child(tag(&label, p.header, p.text2, &p));
+                        }
+                    }
+                }
+                if field.index {
+                    badges = badges.child(tag("索引", p.header, p.text2, &p));
+                }
+                if field.export == ExportTarget::Both {
+                    badges = badges.child(
+                        div()
+                            .font_family(CODE_FONT)
+                            .text_size(px(10.))
+                            .text_color(p.muted)
+                            .child("导出 c,s"),
+                    );
+                } else {
+                    let (ebg, efg) = export_colors(&p, field.export);
+                    badges = badges.child(tag(field.export.as_str(), ebg, efg, &p));
+                }
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(field_name_element)
+                            .child(
+                                div()
+                                    .font_family(CODE_FONT)
+                                    .text_size(px(11.))
+                                    .text_color(p.text2)
+                                    .child(describe_editable_type(&field.field_type)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("schema-tag-{idx}")))
+                                    .font_family(CODE_FONT)
+                                    .text_size(px(10.5))
+                                    .text_color(p.muted)
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| TextTooltip {
+                                            text: "Protobuf 字段标签（tag），重排 / 改名时不变",
+                                        })
+                                        .into()
+                                    })
+                                    .child(format!("#{}", field.number))
+                                    .test_support(),
+                            )
+                            .child(badges),
+                    )
+                    .when(!field.desc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .min_w_0()
+                                .text_color(p.muted)
+                                .text_size(px(11.))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(field.desc.clone()),
+                        )
+                    })
+            };
+
+            let actions = if compact {
+                let edit_btn = icon_action(
+                    SharedString::from(format!("schema-edit-{idx}")),
+                    "编辑字段",
+                    IconName::SquarePen,
+                    true,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    super::dialog::open_edit_field_dialog(
+                        this,
+                        &edit_table,
+                        &edit_field,
+                        window,
+                        cx,
+                    );
+                }));
+                let delete_enabled = !field.primary_key;
+                let delete_btn = icon_action(
+                    SharedString::from(format!("schema-delete-{idx}")),
+                    if field.primary_key {
+                        "主键字段不可删除"
+                    } else {
+                        "删除字段"
+                    },
+                    if field.primary_key {
+                        IconName::Lock
+                    } else {
+                        IconName::Trash
+                    },
+                    delete_enabled,
+                    p,
+                );
+                let delete_btn = if delete_enabled {
+                    delete_btn.on_click(cx.listener(move |this, _, window, cx| {
+                        super::dialog::open_delete_field_dialog(
+                            this,
+                            &delete_table,
+                            &delete_field,
+                            window,
+                            cx,
+                        );
+                    }))
+                } else {
+                    delete_btn
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .w(px(action_column_width))
+                    .flex_none()
+                    .child(up_btn)
+                    .child(down_btn)
+                    .child(edit_btn)
+                    .child(delete_btn)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .w(px(action_column_width))
+                    .flex_none()
+                    .child(up_btn)
+                    .child(down_btn)
+                    .child(
+                        Button::new(SharedString::from(format!("schema-edit-{idx}")))
+                            .outline()
+                            .small()
+                            .compact()
+                            .w(px(SCHEMA_EDIT_BUTTON_WIDTH))
+                            .icon(IconName::SquarePen)
+                            .label("编辑")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                super::dialog::open_edit_field_dialog(
+                                    this,
+                                    &edit_table,
+                                    &edit_field,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("schema-delete-{idx}")))
+                            .ghost()
+                            .small()
+                            .compact()
+                            .w(px(SCHEMA_DELETE_BUTTON_WIDTH))
+                            .icon(if field.primary_key {
+                                IconName::Lock
+                            } else {
+                                IconName::Trash
+                            })
+                            .label(if field.primary_key {
+                                "不可删"
+                            } else {
+                                "删除"
+                            })
+                            .disabled(field.primary_key)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                super::dialog::open_delete_field_dialog(
+                                    this,
+                                    &delete_table,
+                                    &delete_field,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .into_any_element()
             };
 
             let is_dragged = dragging_number == Some(field.number);
@@ -1906,120 +2102,8 @@ impl LubanEvoApp {
                         .child(icon(IconName::GripVertical, 13., p.muted))
                         .child(schema_ordinal_badge(idx + 1, &p)),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .font_family(CODE_FONT)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(12.5))
-                                        .text_color(p.text)
-                                        .child(field_name),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(CODE_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(p.text2)
-                                        .child(describe_editable_type(&field.field_type)),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("schema-tag-{idx}")))
-                                        .font_family(CODE_FONT)
-                                        .text_size(px(10.5))
-                                        .text_color(p.muted)
-                                        .tooltip(|_, cx| {
-                                            cx.new(|_| TextTooltip {
-                                                text: "Protobuf 字段标签（tag），重排 / 改名时不变",
-                                            })
-                                            .into()
-                                        })
-                                        .child(format!("#{}", field.number)),
-                                )
-                                .child(badges),
-                        )
-                        .when(!field.desc.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_color(p.muted)
-                                    .text_size(px(11.))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(field.desc.clone()),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap_1()
-                        .w(px(SCHEMA_ACTION_COLUMN_WIDTH))
-                        .flex_none()
-                        .child(up_btn)
-                        .child(down_btn)
-                        .child(
-                            Button::new(SharedString::from(format!("schema-edit-{idx}")))
-                                .outline()
-                                .small()
-                                .compact()
-                                .w(px(SCHEMA_EDIT_BUTTON_WIDTH))
-                                .icon(IconName::SquarePen)
-                                .label("编辑")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    super::dialog::open_edit_field_dialog(
-                                        this,
-                                        &edit_table,
-                                        &edit_field,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("schema-delete-{idx}")))
-                                .ghost()
-                                .small()
-                                .compact()
-                                .w(px(SCHEMA_DELETE_BUTTON_WIDTH))
-                                .icon(if field.primary_key {
-                                    IconName::Lock
-                                } else {
-                                    IconName::Trash
-                                })
-                                .label(if field.primary_key {
-                                    "不可删"
-                                } else {
-                                    "删除"
-                                })
-                                .disabled(field.primary_key)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    super::dialog::open_delete_field_dialog(
-                                        this,
-                                        &delete_table,
-                                        &delete_field,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                );
+                .child(field_content)
+                .child(actions);
             // 换位后的行从旧位置滑动到新槽位：一帧内用 `top` 偏移回旧位置，再用动画归零。
             let motion = self.schema_row_motions.get(&field.number).copied();
             if let Some(motion) = motion {
@@ -2039,6 +2123,7 @@ impl LubanEvoApp {
         }
 
         let panel = div()
+            .id("schema-fields-panel")
             .flex()
             .flex_col()
             .flex_1()
@@ -2050,7 +2135,8 @@ impl LubanEvoApp {
             .bg(p.panel)
             .overflow_hidden()
             .child(column_header)
-            .child(list);
+            .child(list)
+            .test_support();
 
         panel.into_any_element()
     }

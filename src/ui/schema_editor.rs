@@ -214,6 +214,25 @@ mod tests {
         // 顺序未变时没有动画。
         assert!(super::changed_row_offsets(&[1, 2, 3], &[1, 2, 3], 56.).is_empty());
     }
+
+    #[test]
+    fn narrow_rows_switch_to_name_only_layout_with_compact_actions() {
+        assert!(super::schema_fields_use_compact_layout(358.));
+        assert!(super::schema_fields_use_compact_layout(
+            super::SCHEMA_FIELDS_COMPACT_BREAKPOINT - 0.5
+        ));
+        assert!(!super::schema_fields_use_compact_layout(
+            super::SCHEMA_FIELDS_COMPACT_BREAKPOINT
+        ));
+        assert_eq!(
+            super::schema_action_column_width(358.),
+            super::SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
+        );
+        assert_eq!(
+            super::schema_action_column_width(680.),
+            super::SCHEMA_ACTION_COLUMN_WIDTH
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +277,22 @@ pub(crate) struct SchemaRowMotion {
 pub(crate) const SCHEMA_ROW_HEIGHT: f32 = 56.;
 /// 表结构右侧操作列宽：两个 26px 排序按钮 + 64px 编辑 + 76px 删除 + 3×4px 间距。
 pub(crate) const SCHEMA_ACTION_COLUMN_WIDTH: f32 = 204.;
+/// 窄宽紧凑态的操作列只保留四个 26px 图标按钮与三个 4px 间距。
+pub(crate) const SCHEMA_COMPACT_ACTION_COLUMN_WIDTH: f32 = 116.;
+/// 完整字段行需要约 300px 正文空间；低于该宽度切到仅显示名称的紧凑布局。
+pub(crate) const SCHEMA_FIELDS_COMPACT_BREAKPOINT: f32 = 620.;
+
+pub(crate) fn schema_fields_use_compact_layout(row_width: f32) -> bool {
+    row_width < SCHEMA_FIELDS_COMPACT_BREAKPOINT
+}
+
+pub(crate) fn schema_action_column_width(row_width: f32) -> f32 {
+    if schema_fields_use_compact_layout(row_width) {
+        SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
+    } else {
+        SCHEMA_ACTION_COLUMN_WIDTH
+    }
+}
 
 pub(crate) struct SchemaFieldDragPreview {
     pub field: EditableField,
@@ -269,33 +304,102 @@ impl Render for SchemaFieldDragPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = active_palette();
         let field = &self.field;
-        let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
-        if field.primary_key {
-            badges = badges.child(schema_tag(
-                if field.auto_increment {
-                    "PK · 自增"
-                } else {
-                    "PK"
-                },
-                p.accent_soft,
-                p.accent_text,
-            ));
-        }
-        if field.index {
-            badges = badges.child(schema_tag("索引", p.header, p.text2));
-        }
-        if field.export == crate::schema::ExportTarget::Both {
-            badges = badges.child(
-                div()
-                    .font_family(CODE_FONT)
-                    .text_size(px(10.))
-                    .text_color(p.muted)
-                    .child("导出 c,s"),
-            );
+        let compact = schema_fields_use_compact_layout(self.width);
+        let action_width = schema_action_column_width(self.width);
+        let name = div()
+            .font_family(CODE_FONT)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(px(12.5))
+            .text_color(p.text)
+            .min_w_0()
+            .max_w_full()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(field.name.clone());
+
+        let content = if compact {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .child(name)
         } else {
-            let (bg, fg) = super::app::export_colors(&p, field.export);
-            badges = badges.child(schema_tag(field.export.as_str(), bg, fg));
-        }
+            let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
+            if field.primary_key {
+                badges = badges.child(schema_tag(
+                    if field.auto_increment {
+                        "PK · 自增"
+                    } else {
+                        "PK"
+                    },
+                    p.accent_soft,
+                    p.accent_text,
+                ));
+            }
+            if field.index {
+                badges = badges.child(schema_tag("索引", p.header, p.text2));
+            }
+            if field.export == crate::schema::ExportTarget::Both {
+                badges = badges.child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .text_size(px(10.))
+                        .text_color(p.muted)
+                        .child("导出 c,s"),
+                );
+            } else {
+                let (bg, fg) = super::app::export_colors(&p, field.export);
+                badges = badges.child(schema_tag(field.export.as_str(), bg, fg));
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(name)
+                        .child(
+                            div()
+                                .font_family(CODE_FONT)
+                                .text_size(px(11.))
+                                .text_color(p.text2)
+                                .child(super::field_form::describe_editable_type(
+                                    &field.field_type,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(CODE_FONT)
+                                .text_size(px(10.5))
+                                .text_color(p.muted)
+                                .child(format!("#{}", field.number)),
+                        )
+                        .child(badges),
+                )
+                .when(!field.desc.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .min_w_0()
+                            .text_color(p.muted)
+                            .text_size(px(11.))
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(field.desc.clone()),
+                    )
+                })
+        };
 
         div()
             .flex()
@@ -331,60 +435,9 @@ impl Render for SchemaFieldDragPreview {
                     )
                     .child(ordinal_badge(self.ordinal, &p)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_family(CODE_FONT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(12.5))
-                                    .text_color(p.text)
-                                    .child(field.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(CODE_FONT)
-                                    .text_size(px(11.))
-                                    .text_color(p.text2)
-                                    .child(super::field_form::describe_editable_type(
-                                        &field.field_type,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .font_family(CODE_FONT)
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .child(format!("#{}", field.number)),
-                            )
-                            .child(badges),
-                    )
-                    .when(!field.desc.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_color(p.muted)
-                                .text_size(px(11.))
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(field.desc.clone()),
-                        )
-                    }),
-            )
+            .child(content)
             // 为操作列占位，保证浮层中段文字与真实行逐列对齐。
-            .child(div().w(px(SCHEMA_ACTION_COLUMN_WIDTH)).flex_none())
+            .child(div().w(px(action_width)).flex_none())
     }
 }
 
