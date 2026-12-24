@@ -780,11 +780,12 @@ impl LubanEvoApp {
         cx.notify();
     }
 
-    pub(crate) fn close_search(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_epoch = self.search_epoch.wrapping_add(1);
         self.search.open = false;
         self.search.hits.clear();
         self.search.pending = false;
+        window.blur(cx);
         cx.notify();
     }
 
@@ -813,6 +814,8 @@ impl LubanEvoApp {
         self.search.open = false;
         self.search.hits.clear();
         self.search_epoch = self.search_epoch.wrapping_add(1);
+        // 搜索框随浮层隐藏后清除其焦点，方向键可立即继续切换刚跳到的行。
+        window.blur(cx);
 
         // 直接把目标标签的状态改好再恢复，避免「先全量恢复旧筛选 / 排序 → 再全量重载」
         // 的重复读取；同标签则只重载一次。
@@ -949,10 +952,19 @@ impl LubanEvoApp {
         if actual_slots.is_empty() {
             return;
         }
-        let current_slot = self
-            .grid_selection
-            .as_ref()
-            .map(|selection| selection.focus.slot);
+        // 搜索跳转 / 撤销重做只设置 selected_pk 时，方向键必须从属性栏正在展示的那一行
+        // 继续，而不是从旧选区或第一行重新开始。
+        let selected_slot = self.selected_pk.as_deref().and_then(|pk| {
+            actual_slots.iter().copied().find(|slot| {
+                self.grid_slot_row(*slot)
+                    .is_some_and(|row| row_pk_display(&table, row) == pk)
+            })
+        });
+        let current_slot = selected_slot.or_else(|| {
+            self.grid_selection
+                .as_ref()
+                .map(|selection| selection.focus.slot)
+        });
         let position =
             current_slot.and_then(|slot| actual_slots.iter().position(|item| *item == slot));
         let next_position = match position {
@@ -1005,6 +1017,11 @@ impl LubanEvoApp {
     ) {
         window.blur(cx);
         self.clear_grid_selection(cx);
+    }
+
+    /// 网格 / 行号等非输入区域接管键盘，使方向键、Delete 与全局快捷键立即生效。
+    pub(crate) fn focus_workspace_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.blur(cx);
     }
 
     pub(crate) fn toggle_sort(&mut self, col_name: &str, cx: &mut Context<Self>) {
@@ -2026,14 +2043,14 @@ impl LubanEvoApp {
     // 全局键盘快捷键
     // ---------------------------------------------------------------------
 
-    pub(crate) fn handle_key_down(
+    pub(crate) fn handle_keystroke(
         &mut self,
-        event: &KeyDownEvent,
+        keystroke: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.to_lowercase();
-        let mods = event.keystroke.modifiers;
+    ) -> bool {
+        let key = keystroke.key.to_lowercase();
+        let mods = keystroke.modifiers;
         let ctrl = mods.control || mods.platform;
         let modal_open = self.dialog.is_some()
             || self.overlay.is_some()
@@ -2044,6 +2061,9 @@ impl LubanEvoApp {
         let text_focus = self.editing.is_some()
             || self.table_desc_edit.is_some()
             || self.inspector_text_focus(window, cx);
+        // 没有焦点节点时网格拥有键盘；侧栏筛选、快速筛选等 Input 聚焦时
+        // 方向键 / Delete / 剪贴板组合键应留给文本输入。
+        let workspace_has_focus = window.focused(cx).is_none();
 
         if key == "escape" {
             if self.open_menu.is_some() {
@@ -2078,7 +2098,7 @@ impl LubanEvoApp {
                     cx.notify();
                 }
             } else if self.search.open {
-                self.close_search(cx);
+                self.close_search(window, cx);
             } else if self.editing.is_some() {
                 self.editing = None;
                 cx.notify();
@@ -2093,31 +2113,32 @@ impl LubanEvoApp {
             {
                 self.clear_grid_selection(cx);
             }
-            return;
+            return true;
         }
 
         if self.open_menu.is_some() {
-            return;
+            return true;
         }
         if self.search.open {
-            if !self.search.hits.is_empty() {
-                if key == "down" {
-                    self.search.selected =
-                        (self.search.selected + 1).min(self.search.hits.len() - 1);
-                    self.search.scroll.scroll_to_item(self.search.selected);
-                    cx.notify();
-                } else if key == "up" {
-                    self.search.selected = self.search.selected.saturating_sub(1);
-                    self.search.scroll.scroll_to_item(self.search.selected);
-                    cx.notify();
-                }
+            if !self.search.hits.is_empty() && key == "down" {
+                self.search.selected = (self.search.selected + 1).min(self.search.hits.len() - 1);
+                self.search.scroll.scroll_to_item(self.search.selected);
+                cx.notify();
+                return true;
+            } else if !self.search.hits.is_empty() && key == "up" {
+                self.search.selected = self.search.selected.saturating_sub(1);
+                self.search.scroll.scroll_to_item(self.search.selected);
+                cx.notify();
+                return true;
             }
-            return;
+            // 其余按键（文字、Enter、组合键）交给搜索输入框自己的处理。
+            return false;
         }
         if ctrl
             && !mods.alt
             && !modal_open
             && !text_focus
+            && workspace_has_focus
             && self.view == MainView::Table
             && !self.inspector_text_focus(window, cx)
         {
@@ -2128,10 +2149,15 @@ impl LubanEvoApp {
                 _ => false,
             };
             if handled || matches!(key.as_str(), "c" | "x" | "v") {
-                return;
+                return true;
             }
         }
         if ctrl && let Some(command) = command_for_shortcut(&key, ctrl, mods.shift, mods.alt) {
+            // 文本输入框聚焦时，撤销 / 重做属于输入框自己的文本历史；不要把 Ctrl+Z
+            // 误当成行级撤销而吞掉，否则新建表名称等输入将无法正常文本撤销。
+            if matches!(command, AppCommand::Undo | AppCommand::Redo) && !workspace_has_focus {
+                return false;
+            }
             let allowed = match command {
                 AppCommand::Search => self.dialog.is_none() && self.overlay.is_none(),
                 AppCommand::Undo | AppCommand::Redo => true,
@@ -2140,27 +2166,33 @@ impl LubanEvoApp {
             };
             if allowed {
                 self.execute_command(command, window, cx);
+                return true;
             }
-            return;
+            // 模态输入框内不成立的全局命令（例如 Ctrl+Enter）继续交给当前控件。
+            return false;
         }
         if key == "f1" {
             if !modal_open {
                 self.execute_command(AppCommand::Help, window, cx);
             }
-            return;
+            return true;
         }
         if modal_open || text_focus || mods.alt {
-            return;
+            return false;
         }
-        if self.view == MainView::Table {
+        if self.view == MainView::Table && workspace_has_focus {
             if key == "up" {
                 self.move_row_selection(-1, cx);
+                return true;
             } else if key == "down" {
                 self.move_row_selection(1, cx);
+                return true;
             } else if key == "delete" || key == "backspace" {
                 self.delete_grid_selection(cx);
+                return true;
             }
         }
+        false
     }
 }
 
@@ -2356,27 +2388,6 @@ impl Render for LubanEvoApp {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_resize(cx)),
             )
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if !this.search.open || this.search.hits.is_empty() {
-                    return;
-                }
-                let key = event.keystroke.key.to_lowercase();
-                if key == "down" {
-                    this.search.selected =
-                        (this.search.selected + 1).min(this.search.hits.len() - 1);
-                    this.search.scroll.scroll_to_item(this.search.selected);
-                    cx.stop_propagation();
-                    cx.notify();
-                } else if key == "up" {
-                    this.search.selected = this.search.selected.saturating_sub(1);
-                    this.search.scroll.scroll_to_item(this.search.selected);
-                    cx.stop_propagation();
-                    cx.notify();
-                }
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.handle_key_down(event, window, cx);
-            }))
             .child(menu_bar)
             .child(workspace)
             .child(status)

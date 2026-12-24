@@ -8,6 +8,7 @@
 - 视觉层级参考 Zed：36px 菜单栏、46px 活动栏、默认 248px 的可调宽配置库侧栏、标签栏、中央画布、默认 344px 的可调宽常驻属性栏、26px 状态栏；数据密度参考 DBX。左右面板占据独立宽度，不覆盖网格。
 - 默认浅色：白色数据画布、近白面板、浅灰外壳、蓝色选区。`视图 → 外观` 只切换当前会话的中性暗色，重启回到浅色。
 - 中文正文 `Noto Sans SC`，表名/字段/类型/代码/数字 `Consolas`；字体来自系统，GPUI 主题与自绘 Palette 通过 `components::sync_gpui_theme` 同步。
+- 变量类型统一使用 `src/ui/type_badge.rs`：基本类型（含标量列表）浅绿、枚举（含枚举列表）紫、Object / 值对象（含对象列表）蓝、引用（含引用列表）橙；浅色主题是浅色半透明圆角底，暗色主题使用同色系低透明度晕染底。`type_badge`、`editable_type_badge`、`schema_type_badge` 是唯一渲染入口，颜色、字号、内边距与高度都从该模块常量派生；不要在页面内另写硬编码类型文字颜色。
 - `src/ui/mod.rs` 用 `AllAssets` 而非默认 `Assets` 加载资源，侧栏的 Lucide `FilePlus` / `FolderPlus` 才可见；`components::icon_button` 使用 `TextTooltip` 提供悬停提示。
 - 模块职责以 `docs/design.md` 的 `src/ui/` 表为准：`app` 根状态与动作，`views` 主画布，`dialog/overlays` 输入层，`tabs` 标签状态，`commands/menus` 命令与菜单，`grid_layout` 列宽 / 对齐 / 分栏拖动，`grid_ops/grid_context` 数据网格，`schema_editor` 结构草稿，`new_table` 新建表草稿标签与实时预览，`table_actions/folder_actions` 配置库管理，`inspector/item_editor` 属性与列表编辑。
 
@@ -17,9 +18,10 @@
 
 - 顶部菜单固定为 `文件 / 编辑 / 视图 / 数据 / 构建 / 帮助`，低频全局动作收在这里；首屏只保留配置表操作与数据任务所需的主要入口。
 - 主要命令键：`Ctrl+K` 搜索、`F1` 帮助、`Ctrl+N` 新建配置表、`Ctrl+Shift+N` 新建目录、`Ctrl+W` 关标签、`Ctrl+Tab` / `Ctrl+Shift+Tab` 切标签、`Ctrl+B` 侧栏、`Ctrl+Enter` 新增行、`Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` 行撤销重做。右侧属性栏常驻，已移除 `ToggleInspector` 命令与 `Ctrl+Shift+I`。
+- 全局快捷键由 `install_global_shortcuts` 注册到 `App::intercept_keystrokes`，统一调用 `LubanEvoApp::handle_keystroke`；`mod.rs` 在窗口打开后对真实 `AnyWindowHandle` 调用 `activate_window()`，不能只调用窗口创建前的 `cx.activate(true)`。不要恢复根 `div().on_key_down` 作为全局入口：GPUI 只沿焦点节点祖先链派发，无焦点节点时根容器收不到按键，而且 Windows 上平台级 `activate` 为空实现。拦截器只在 `handle_keystroke` 返回 `true` 时 `stop_propagation`，普通字符留给当前 Input；无焦点时方向键 / Delete 驱动网格，Input 聚焦时这些导航、`Ctrl+C/X/V` 与 `Ctrl+Z/Y` 文本历史让路，但 `Ctrl+K` / `F1` / 标签与新建等放行的显式全局命令仍可用；不被模态允许的命令（如模态内 `Ctrl+Enter`）返回 `false` 交给控件。搜索跳转 / 关闭搜索与点击网格 / 行号调用 `window.blur` 清掉输入焦点；`move_row_selection` 优先按 `selected_pk` 定位当前行，搜索跳转后的 ↑↓ 从目标行继续。
 - 非撤销类命令执行前统一 `flush_pending_edits`，提交单元格、表说明与属性栏文本；解析失败保留编辑并中止切换/动作。撤销/重做自身在 `undo_row` / `redo_row` 入口先同步属性栏未提交文本，但忙时由 enabled 状态禁用。
 - `Esc` 按层级关闭：顶部菜单 → 表/目录/网格右键菜单 → overlay → dialog → 搜索 → 内联编辑 → 表说明 → 属性栏枚举下拉 / 输入还原 → 清空当前网格选区。属性栏不会关闭。
-- 弹窗/浮层打开会清掉互斥的菜单与拖动状态；输入框聚焦时全局方向键、删除等快捷键必须让路。
+- 弹窗/浮层打开会清掉互斥的菜单与拖动状态；输入框聚焦时全局方向键、删除、复制/粘贴必须让路给文本编辑，显式全局命令仍由应用级拦截器响应。
 
 ## 标签与每表状态
 

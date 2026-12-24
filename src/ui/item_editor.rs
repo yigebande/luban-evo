@@ -13,11 +13,12 @@ use crate::storage::RefCandidate;
 
 use super::app::LubanEvoApp;
 use super::components::{
-    BackdropTarget, Button, CODE_FONT, modal_backdrop, modal_card, overlay_header, ui_chip,
+    BackdropTarget, Button, modal_backdrop, modal_card, overlay_header_with_content, ui_chip,
 };
 use super::field_form::default_scalar_json;
 use super::overlays::{ListEditorState, Overlay, pretty_item_kind};
 use super::table_view::{get_json_path, json_val_plain, parse_scalar_str, set_json_path};
+use super::type_badge::{TypeBadgeCategory, type_badge};
 
 #[derive(Clone)]
 pub struct ItemLeafEditor {
@@ -338,7 +339,11 @@ impl LubanEvoApp {
         let item = state.item.clone();
         let leaves = state.leaves.clone();
         let error = state.error.clone();
-        let kind_label = pretty_item_kind(&state.list.item_kind);
+        let kind_badge = type_badge(
+            pretty_item_kind(&state.list.item_kind),
+            TypeBadgeCategory::from_list_item(&state.list.item_kind),
+            &p,
+        );
         let field_name = state.list.field_name.clone();
 
         let mut body = div()
@@ -368,6 +373,11 @@ impl LubanEvoApp {
                     ..
                 } => format!("→ {target_table}.{target_field}"),
             };
+            let type_category = match &leaf.kind {
+                ItemLeafKind::Scalar { .. } | ItemLeafKind::Bool => TypeBadgeCategory::Scalar,
+                ItemLeafKind::Enum { .. } => TypeBadgeCategory::Enum,
+                ItemLeafKind::Ref { .. } => TypeBadgeCategory::Reference,
+            };
             let mut card = div()
                 .flex()
                 .flex_col()
@@ -389,13 +399,7 @@ impl LubanEvoApp {
                                 .text_size(px(12.))
                                 .child(leaf.label.clone()),
                         )
-                        .child(
-                            div()
-                                .font_family(CODE_FONT)
-                                .text_size(px(10.5))
-                                .text_color(p.muted)
-                                .child(type_label),
-                        ),
+                        .child(type_badge(type_label, type_category, &p)),
                 );
             if !leaf.desc.is_empty() {
                 card = card.child(
@@ -565,9 +569,9 @@ impl LubanEvoApp {
         );
 
         let card = modal_card("overlay-list-item-card", 720., p, cx)
-            .child(overlay_header(
+            .child(overlay_header_with_content(
                 format!("编辑列表项 · {} #{}", field_name, index + 1),
-                kind_label,
+                kind_badge,
                 p,
             ))
             .child(body)

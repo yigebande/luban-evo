@@ -13,11 +13,13 @@ use crate::storage::{GlobalSearchHit, RefCandidate};
 use super::app::LubanEvoApp;
 use super::components::{
     BackdropTarget, Button, CODE_FONT, icon, modal_backdrop, modal_card, overlay_header,
+    overlay_header_with_content,
 };
 use super::item_editor::ListItemEditorState;
 use super::table_view::{
     format_object_item_summary, format_ref_value, json_val_plain, parse_scalar_str,
 };
+use super::type_badge::{TypeBadgeCategory, type_badge};
 
 pub struct ExportMenu {
     pub table_name: String,
@@ -537,6 +539,7 @@ impl LubanEvoApp {
                     .child(div().child(result_count))
                     .child(div().child("↑↓ 选择  ·  Enter 打开  ·  Esc 关闭")),
             )
+            .test_support()
             .into_any_element();
         modal_backdrop("search-backdrop", BackdropTarget::Search, p, cx, card)
     }
@@ -752,10 +755,26 @@ impl LubanEvoApp {
         let table_for_save = table_name.clone();
         let pk_for_save = pk.clone();
         let path_for_save = path.clone();
+        let kind_subtitle = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(type_badge(
+                pretty_item_kind(&item_kind),
+                TypeBadgeCategory::from_list_item(&item_kind),
+                &p,
+            ))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted)
+                    .child(format!("{} 项", items.len())),
+            );
         let card = modal_card("overlay-list-card", 620., p, cx)
-            .child(overlay_header(
+            .child(overlay_header_with_content(
                 format!("编辑列表 · {}", field_name.clone()),
-                format!("{} · {} 项", pretty_item_kind(&item_kind), items.len()),
+                kind_subtitle,
                 p,
             ))
             .child(list)

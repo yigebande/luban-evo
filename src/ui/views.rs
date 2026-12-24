@@ -19,7 +19,7 @@ use crate::storage::{LeafKind, SortDir};
 use super::app::{LubanEvoApp, MainView, Palette, StudioSelection, export_colors};
 use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon, popover_shadow};
-use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
+use super::field_form::ranked_type_matches;
 use super::grid_context::GridContextTarget;
 use super::grid_layout::{ColumnAlign, RESIZE_HANDLE_WIDTH, ROW_HEADER_WIDTH, ResizeTarget};
 use super::grid_ops::{
@@ -35,6 +35,9 @@ use super::schema_editor::{
 use super::table_view::{
     GridColumn, GridKind, cell_display_text, find_field_by_path, format_list_value,
     format_ref_value, get_json_path, json_val_plain, row_pk_display,
+};
+use super::type_badge::{
+    TypeBadgeCategory, editable_type_badge, schema_type_badge, type_badge, type_badge_colors,
 };
 
 const SCHEMA_EDIT_BUTTON_WIDTH: f32 = 64.;
@@ -566,6 +569,7 @@ impl LubanEvoApp {
             .when(compact_toolbar, |el| el.flex_wrap())
             .child(
                 Input::new(&self.quick_filter_input)
+                    .id("quick-filter-input")
                     .small()
                     .cleanable(true)
                     .prefix(icon(IconName::Search, 13., p.muted))
@@ -790,6 +794,7 @@ impl LubanEvoApp {
                         cx,
                     );
                 }))
+                .test_support()
                 .child(
                     div()
                         .font_family(CODE_FONT)
@@ -846,13 +851,24 @@ impl LubanEvoApp {
                             .gap_1()
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .font_family(CODE_FONT)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(col.type_label()),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        type_badge(
+                                            col.type_label(),
+                                            TypeBadgeCategory::from_grid(col),
+                                            &p,
+                                        )
+                                        .id(SharedString::from(format!(
+                                            "grid-type-{}",
+                                            col.col_name
+                                        )))
+                                        .min_w_0()
+                                        .test_support(),
+                                    ),
                             )
                             .child(export_control),
                     )
@@ -1127,7 +1143,8 @@ impl LubanEvoApp {
                 } else {
                     p.muted
                 })
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.focus_workspace_keyboard(window, cx);
                     this.click_grid_row(row_index, event.modifiers().shift, cx);
                 }))
                 .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1233,8 +1250,9 @@ impl LubanEvoApp {
                 })
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         // 与电子表格一致：按下左键就建立当前单元格 / 范围锚点，拖动只负责扩展。
+                        this.focus_workspace_keyboard(window, cx);
                         let extend = event.modifiers.shift;
                         this.click_grid_cell(row_index, col_index, extend, cx);
                     }),
@@ -1425,7 +1443,8 @@ impl LubanEvoApp {
                 .text_size(px(10.5))
                 .font_family(CODE_FONT)
                 .text_color(if row_in_range { p.accent_text } else { p.muted })
-                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.focus_workspace_keyboard(window, cx);
                     this.click_grid_row(slot_index, event.modifiers().shift, cx);
                 }))
                 .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1467,7 +1486,8 @@ impl LubanEvoApp {
                     })
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.focus_workspace_keyboard(window, cx);
                             this.click_grid_cell(slot_index, col_index, event.modifiers.shift, cx);
                         }),
                     )
@@ -1852,12 +1872,8 @@ impl LubanEvoApp {
                             .gap_2()
                             .child(field_name_element)
                             .child(
-                                div()
+                                editable_type_badge(&field.field_type, &p)
                                     .id(SharedString::from(format!("schema-field-type-{idx}")))
-                                    .font_family(CODE_FONT)
-                                    .text_size(px(11.))
-                                    .text_color(p.text2)
-                                    .child(describe_editable_type(&field.field_type))
                                     .test_support(),
                             )
                             .child(badges)
@@ -2254,16 +2270,16 @@ impl LubanEvoApp {
             .border_b_1()
             .border_color(p.border)
             .hover(move |style| style.bg(p.hover))
-            .child(icon(IconName::Braces, 12., p.accent_text))
-            .child(
-                div()
-                    .font_family(CODE_FONT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(12.))
-                    .text_color(p.text)
-                    .child(enumeration.name.clone()),
-            )
-            .child(tag("枚举", p.accent_soft, p.accent_text, p))
+            .child(icon(
+                IconName::Braces,
+                12.,
+                type_badge_colors(p, TypeBadgeCategory::Enum).foreground,
+            ))
+            .child(type_badge(
+                enumeration.name.clone(),
+                TypeBadgeCategory::Enum,
+                p,
+            ))
             .child(
                 div()
                     .text_size(px(10.))
@@ -2319,16 +2335,12 @@ impl LubanEvoApp {
             .pl(px(12. + depth as f32 * 16.))
             .pr_2()
             .py(px(5.))
-            .child(icon(IconName::Box, 12., p.muted))
-            .child(
-                div()
-                    .font_family(CODE_FONT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(12.))
-                    .text_color(p.text)
-                    .child(short),
-            )
-            .child(tag("对象", p.header, p.text2, p))
+            .child(icon(
+                IconName::Box,
+                12.,
+                type_badge_colors(p, TypeBadgeCategory::Object).foreground,
+            ))
+            .child(type_badge(short, TypeBadgeCategory::Object, p))
             .child(
                 div()
                     .text_size(px(10.))
@@ -2424,13 +2436,7 @@ impl LubanEvoApp {
                             .text_color(p.text)
                             .child(field_name.clone()),
                     )
-                    .child(
-                        div()
-                            .font_family(CODE_FONT)
-                            .text_size(px(10.5))
-                            .text_color(p.text2)
-                            .child(describe_editable_type(&field.field_type)),
-                    )
+                    .child(editable_type_badge(&field.field_type, p))
                     .child(
                         div()
                             .font_family(CODE_FONT)
@@ -2626,16 +2632,7 @@ impl LubanEvoApp {
                         .text_color(p.text)
                         .child(leaf.label.clone()),
                 )
-                .child(
-                    div()
-                        .font_family(CODE_FONT)
-                        .text_size(px(10.))
-                        .text_color(p.muted)
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(describe_schema_type(&leaf.field.kind)),
-                );
+                .child(schema_type_badge(&leaf.field.kind, &p));
             if leaf.field.primary_key {
                 heading = heading.child(tag(
                     if leaf.field.auto_increment {
@@ -3405,13 +3402,13 @@ impl LubanEvoApp {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .font_family(CODE_FONT)
-                            .text_size(px(12.))
-                            .text_color(if is_selected { p.accent_text } else { p.text })
-                            .child(object.name.clone()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                type_badge(object.name.clone(), TypeBadgeCategory::Object, &p)
+                                    .min_w_0(),
+                            ),
                     )
                     .child(
                         div()
@@ -3479,13 +3476,17 @@ impl LubanEvoApp {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .font_family(CODE_FONT)
-                            .text_size(px(12.))
-                            .text_color(if is_selected { p.accent_text } else { p.text })
-                            .child(enumeration.proto_type_name.clone()),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                type_badge(
+                                    enumeration.proto_type_name.clone(),
+                                    TypeBadgeCategory::Enum,
+                                    &p,
+                                )
+                                .min_w_0(),
+                            ),
                     )
                     .child(
                         div()
@@ -3615,7 +3616,7 @@ impl LubanEvoApp {
                                     .text_color(p.text)
                                     .child(object.name.clone()),
                             )
-                            .child(tag("值对象", p.accent_soft, p.accent_text, &p))
+                            .child(type_badge("值对象", TypeBadgeCategory::Object, &p))
                             .child(tag(
                                 &format!("{} 个字段", object.fields.len()),
                                 p.header,
@@ -3704,7 +3705,7 @@ impl LubanEvoApp {
                                     .text_color(p.text)
                                     .child(enumeration.name.clone()),
                             )
-                            .child(tag("枚举", p.accent_soft, p.accent_text, &p))
+                            .child(type_badge("枚举", TypeBadgeCategory::Enum, &p))
                             .when(enumeration.owner_message.is_some(), |el| {
                                 el.child(tag(
                                     &format!(
@@ -3997,13 +3998,7 @@ fn schema_field_tree(field: &FieldSchema, depth: usize, p: &super::app::Palette)
                         .text_color(p.text)
                         .child(field.name.clone()),
                 )
-                .child(
-                    div()
-                        .font_family(CODE_FONT)
-                        .text_size(px(11.))
-                        .text_color(p.text2)
-                        .child(describe_schema_type(&field.kind)),
-                )
+                .child(schema_type_badge(&field.kind, p))
                 .child(
                     div()
                         .font_family(CODE_FONT)

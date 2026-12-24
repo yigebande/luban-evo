@@ -6,7 +6,8 @@
 
 - `reload_table` 只在切表、排序、写入/迁移后执行：SQL 取完整排序快照 `all_rows`；`row_indices` 保存当前快速筛选命中的索引。`uniform_list` 按可见 range 构建行，避免为全表创建 Element。
 - 快速筛选只匹配主键与 `name`，不区分大小写子串；输入时只重建 `row_indices`，0 次 SQLite 查询。状态栏/工具条显示 `筛选 N / M 行`；隐藏当前选中行时清空活动行，属性栏回到空态并退出不可见编辑。
-- 列布局由 `ui/grid_layout.rs` 的 `ColumnStyle { width, align }` 驱动，表头与行共用固定像素宽。`sync_column_styles` 只给新列算自然宽度，已有列保留拖动 / 双击 / 对齐结果；`auto_fit_width` 按表头、类型、导出标记和整表内容测量，全角字符算两个单位，文本最多取前 30 个字符，其余上限 48 字符并在 84–680px 钳制。默认数值右对齐、其他左对齐；数据格按 `spec.align` 渲染，表头仍左对齐。尾部弹性空槽填满画布，总宽超视口由 `grid_hscroll` + 常驻横向 `Scrollbar` 展示。
+- 列布局由 `ui/grid_layout.rs` 的 `ColumnStyle { width, align }` 驱动，表头与行共用固定像素宽。`sync_column_styles` 只给新列算自然宽度，已有列保留拖动 / 双击 / 对齐结果；`auto_fit_width` 同时计算两行表头与整表内容：标题行保留字段名、排序箭头与 20px 对齐按钮余量；第二行类型文字按单位估算后加 `TYPE_BADGE_PADDING_X × 2`，导出端文本按 `c,s ▾`（含尾随箭头）估算并加 10px 胶囊内边距，再加徽标/胶囊间距 4px 与列左右内边距 16px，最后与单元格内容宽度取最大。全角字符算两个单位，文本最多取前 30 个字符，其余上限 48 字符并在 84–680px 钳制。默认数值右对齐、其他左对齐；数据格按 `spec.align` 渲染，表头仍左对齐。尾部弹性空槽填满画布，总宽超视口由 `grid_hscroll` + 常驻横向 `Scrollbar` 展示。
+- 类型展示统一走 `ui/type_badge.rs`：网格表头 `grid-type-{col}` 使用 `type_badge(col.type_label(), TypeBadgeCategory::from_grid(col))`，不能退回无内边距的纯文本；表结构行 / 拖拽预览使用 `editable_type_badge`，属性栏、Studio 字段树使用 `schema_type_badge`，列表头与列表项叶子、字段表单与删除确认同样复用四类配色。引用、枚举名等长类型由自然列宽保证完整显示，导出端按钮带 `test_support` 供布局回归比较右缘。
 - 基本类型（`bytes` 除外）与枚举可点击表头排序，升序 → 降序 → 取消；引用、列表不排序。枚举按数值排序，排序在 SQLite 完成并以主键为次键。排序后选中行重新滚入视区。
 - 展示名只加载当前表字段实际引用到的目标表；反向引用只在选中变化或 reload 后刷新。候选、全局搜索与校验仍保持独立规则，不能在渲染热路径临时查库。
 

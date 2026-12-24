@@ -13,6 +13,7 @@ use crate::storage::LeafKind;
 
 use super::app::LubanEvoApp;
 use super::table_view::{GridColumn, GridKind, cell_display_text};
+use super::type_badge::TYPE_BADGE_PADDING_X;
 
 pub const ROW_HEADER_WIDTH: f32 = 40.;
 pub const MIN_COLUMN_WIDTH: f32 = 84.;
@@ -40,6 +41,14 @@ const PIXELS_PER_UNIT: f32 = 7.1;
 const HEADER_META_PIXELS_PER_UNIT: f32 = 6.0;
 const CELL_HORIZONTAL_PADDING: f32 = 28.;
 const HEADER_ALIGNMENT_RESERVE: f32 = 26.;
+/// 表头列自身的左右内边距（`px_2`，各 8px）。
+const HEADER_HORIZONTAL_PADDING: f32 = 16.;
+/// 类型徽标与导出端胶囊之间的 `gap_1`。
+const HEADER_META_GAP: f32 = 4.;
+/// 导出端胶囊左右内边距（`px(5.)`，各 5px）。
+const EXPORT_CHIP_HORIZONTAL_PADDING: f32 = 10.;
+/// 导出控件文本为 `c,s ▾`：空格占一个单位，箭头按全角占两个单位。
+const EXPORT_CHEVRON_UNITS: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnAlign {
@@ -122,9 +131,11 @@ fn capped_units(text: &str, char_limit: usize) -> usize {
     text.chars().take(char_limit).map(char_units).sum()
 }
 
-/// 按字段类型、表头与当前整表内容计算一列的自然宽度。
+/// 按字段类型、两行表头与当前整表内容计算一列的自然宽度。
 ///
-/// 中文等全角字符按两个显示单位计；纯文本列只测量前 30 个字符，因此超长说明不会把列无限撑宽。
+/// 第一行保留字段名、排序箭头与对齐按钮；第二行必须同时容纳类型徽标和导出端胶囊，
+/// 因此类型文字的真实内边距、两者间距与列内边距都计入。中文等全角字符按两个显示单位计；
+/// 纯文本列只测量前 30 个字符，因此超长说明不会把列无限撑宽。
 pub fn auto_fit_width(
     col: &GridColumn,
     rows: &[JsonValue],
@@ -142,11 +153,14 @@ pub fn auto_fit_width(
         .unwrap_or(0);
     let title_px = capped_units(&col.label, OTHER_FIT_CHAR_LIMIT) as f32 * PIXELS_PER_UNIT
         + HEADER_ALIGNMENT_RESERVE;
-    let type_px =
-        capped_units(&col.type_label(), OTHER_FIT_CHAR_LIMIT) as f32 * HEADER_META_PIXELS_PER_UNIT;
-    let export_px = (capped_units(col.export.as_str(), OTHER_FIT_CHAR_LIMIT) + 2) as f32
-        * HEADER_META_PIXELS_PER_UNIT;
-    let meta_px = type_px + export_px + 14.;
+    let type_px = capped_units(&col.type_label(), OTHER_FIT_CHAR_LIMIT) as f32
+        * HEADER_META_PIXELS_PER_UNIT
+        + TYPE_BADGE_PADDING_X * 2.;
+    let export_px = (capped_units(col.export.as_str(), OTHER_FIT_CHAR_LIMIT) + EXPORT_CHEVRON_UNITS)
+        as f32
+        * HEADER_META_PIXELS_PER_UNIT
+        + EXPORT_CHIP_HORIZONTAL_PADDING;
+    let meta_px = type_px + export_px + HEADER_META_GAP + HEADER_HORIZONTAL_PADDING;
     let cell_px = cell_units as f32 * PIXELS_PER_UNIT + CELL_HORIZONTAL_PADDING;
     (cell_px.max(title_px + CELL_HORIZONTAL_PADDING).max(meta_px))
         .clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH)

@@ -367,7 +367,7 @@ impl IntoElement for Button {
         {
             el = el.on_click(move |event, window, cx| handler(event, window, cx));
         }
-        el.into_any_element()
+        el.test_support().into_any_element()
     }
 }
 
@@ -444,11 +444,11 @@ pub fn modal_backdrop(
         .justify_center()
         .bg(hsla(0.0, 0.0, 0.02, if p.dark { 0.62 } else { 0.30 }))
         .occlude()
-        .on_click(cx.listener(move |this, _, _, cx| {
+        .on_click(cx.listener(move |this, _, window, cx| {
             match target {
                 BackdropTarget::Overlay => this.overlay = None,
                 BackdropTarget::Dialog => this.dialog = None,
-                BackdropTarget::Search => this.close_search(cx),
+                BackdropTarget::Search => this.close_search(window, cx),
                 BackdropTarget::ListItem => this.cancel_list_item_edit(cx),
             }
             cx.notify();
@@ -524,4 +524,29 @@ pub fn overlay_header(
         );
     }
     header.into_any_element()
+}
+
+/// 与 [`overlay_header`] 相同的标题排版，但副标题可传入徽标等任意元素。
+pub fn overlay_header_with_content(
+    title: impl Into<SharedString>,
+    subtitle: impl IntoElement,
+    p: Palette,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_4()
+        .py_3()
+        .border_b_1()
+        .border_color(p.border)
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(14.))
+                .text_color(p.text)
+                .child(title.into()),
+        )
+        .child(subtitle)
+        .into_any_element()
 }

@@ -10,6 +10,7 @@ use crate::proto_writer::{EditableField, ProtoWorkspace};
 use super::app::{LubanEvoApp, MainView, WorkspaceDbMigration};
 use super::components::{CODE_FONT, active_palette};
 use super::new_table::{NEW_TABLE_KEY, default_new_table_draft};
+use super::type_badge::{TYPE_BADGE_FONT_SIZE, TYPE_BADGE_PADDING_X, editable_type_badge};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TableSchemaDraft {
@@ -305,7 +306,9 @@ fn measure_schema_text(window: &Window, text: &str, size: f32, weight: FontWeigh
 pub(crate) fn schema_field_full_metadata_width(window: &Window, field: &EditableField) -> f32 {
     let name = measure_schema_text(window, &field.name, 12.5, FontWeight::SEMIBOLD);
     let type_name = super::field_form::describe_editable_type(&field.field_type);
-    let type_width = measure_schema_text(window, &type_name, 11., FontWeight::NORMAL);
+    let type_width =
+        measure_schema_text(window, &type_name, TYPE_BADGE_FONT_SIZE, FontWeight::NORMAL)
+            + TYPE_BADGE_PADDING_X * 2.;
 
     let mut badge_width = 0.;
     let mut badge_count = 0usize;
@@ -444,15 +447,7 @@ impl Render for SchemaFieldDragPreview {
                         .flex_wrap()
                         .gap_2()
                         .child(name)
-                        .child(
-                            div()
-                                .font_family(CODE_FONT)
-                                .text_size(px(11.))
-                                .text_color(p.text2)
-                                .child(super::field_form::describe_editable_type(
-                                    &field.field_type,
-                                )),
-                        )
+                        .child(editable_type_badge(&field.field_type, &p))
                         .child(badges),
                 )
                 .when(!field.desc.is_empty(), |el| {

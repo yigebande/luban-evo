@@ -8,6 +8,8 @@
 | :--- | :--- | :--- |
 | 输入框失焦后值回到旧文本、切换动作丢编辑 | 渲染不要靠焦点猜状态；动作前统一 flush | `inspector.rs`、`app.rs::flush_pending_edits` |
 | 拖放落点乱跳、右键被父级覆盖、滚一个小面板带动整页 | GPUI 事件会广播/冒泡，必须自行 hit-test/截断 | `table_actions.rs`、`views.rs`、`inspector.rs` |
+| 无控制台启动或点击网格后快捷键失效、输入框吃掉字符 | 全局快捷键放 `App::intercept_keystrokes`，只消费真正处理的键；不要依赖焦点路径上的根 `on_key_down` | `ui/mod.rs::install_global_shortcuts`、`ui/app.rs::handle_keystroke` |
+| 表头类型被截断、同一类型在不同面板颜色不一致 | 类型徽标统一走 `type_badge.rs`，列宽 / 行宽计算复用其 padding / font 常量 | `ui/type_badge.rs`、`grid_layout.rs`、`schema_editor.rs` |
 | 下拉撑高弹窗、长文本截断、锚点偏左、滚动条消失 | 可见菜单放延迟层并锚定真实触发器；布局尺寸保持固定 | `dialog.rs`、`views.rs`、`components.rs` |
 | Windows debug 栈溢出、滚动卡顿、逐帧查库 | 小栈帧组件；虚拟化；状态变化才查询/计算 | `components.rs`、`build.rs`、`views.rs`、`overlays.rs` |
 | 自定义选项丢失、字段顺序重启后变化、`order: 0` 消失 | Protobuf reflection 有排序/扩展/缺省语义陷阱 | `schema.rs`、`proto_writer.rs`、`storage.rs` |
@@ -36,6 +38,7 @@
 - 分栏 / 列边界拖动不要依赖指针始终停在 6px 热区或额外 `on_drag` 会话。`begin_resize` 在 `on_mouse_down` 记录 `ResizeTarget`、起点 x 与初始宽度，根视图 `on_mouse_move` 仅在 `event.dragging()` 时更新，`on_mouse_up(Left)` 清理；这样指针离开手柄也不丢拖动，且不产生预览浮层。
 - 数据行没有拖动行为时不要绑定 drag payload；用 `cx.has_active_drag()` 控制高亮，拖动结束后不让旧 hover 残留。范围拖选只需 drag session 跟踪指针时，可返回零尺寸预览，视觉上只留选区高亮。
 - GPUI 滚动监听也在冒泡阶段累加 offset；嵌套滚动区消费后要在适当层级 `on_scroll |_, _, cx| cx.stop_propagation()`。属性栏枚举面板在搜索头部和到边界时也必须截断外层。
+- GPUI 的按键监听挂在元素上时只会沿当前焦点节点到根的路径派发；没有焦点节点时根容器的 `on_key_down` 根本不运行，Input 聚焦时组合键还可能先被控件消费。应用级快捷键必须用 `App::intercept_keystrokes`（订阅要保存在活着的实体/局部变量中），回调里仅对实际处理的 keystroke 调 `cx.stop_propagation()`，普通输入原样放行；Windows 后端的平台级 `activate()` 是空实现，窗口创建后还要通过真实 `AnyWindowHandle::update(... window.activate_window())` 激活前台。
 - 延迟 `Popup` 位于普通层之上并自带遮挡；若还要“点击外部关闭但不压暗页面”，把透明接收层放在普通 overlay，把可见菜单放 Popup/deferred 层，不能二者顺序反置。
 
 ## 3. 浮层与布局：锚定真实控件，尺寸由外层承诺

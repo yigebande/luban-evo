@@ -11,8 +11,8 @@
 | Proto 约束、SQLite 映射、主键、导出、代码生成 | [01 · 数据基础](./01-data-foundation.md) | `src/schema.rs`、`storage.rs`、`exporter.rs`、`codegen.rs` | `docs/design.md`、`docs/quickstart.md` |
 | 直接改 proto 后的对账、结构迁移、回滚、表/目录/类型管理 | [02 · Schema 演进](./02-schema-evolution.md) | `src/proto_writer.rs`、`storage.rs`、`ui/app.rs::persist_workspace_with_migration` | `docs/design.md` §6.3、`docs/ui-guide.md` §3/§7 |
 | 表结构页、草稿、字段表单、类型搜索、嵌套定义 | [03 · Schema 编辑界面](./03-schema-editing-ui.md) | `ui/schema_editor.rs`、`dialog.rs`、`field_form.rs`、`views.rs` | `docs/ui-guide.md` §3.5、§5 |
-| GPUI 外壳、菜单命令、标签、侧栏、搜索、响应式 | [04 · 工作台与导航](./04-workspace-and-navigation.md) | `ui/app.rs`、`commands.rs`、`menus.rs`、`tabs.rs`、`table_actions.rs`、`folder_actions.rs` | `docs/ui-guide.md` §2/§3.1–3.4/§8 |
-| 表格、列宽 / 对齐、稀疏行、范围、右键、求和、剪贴板、属性栏、列表、Undo | [05 · 数据网格与编辑](./05-data-grid-and-editing.md) | `ui/grid_layout.rs`、`grid_ops.rs`、`grid_context.rs`、`inspector.rs`、`overlays.rs`、`item_editor.rs`、`table_view.rs` | `docs/ui-guide.md` §4 |
+| GPUI 外壳、菜单命令、全局快捷键、标签、侧栏、搜索、响应式 | [04 · 工作台与导航](./04-workspace-and-navigation.md) | `ui/mod.rs`、`app.rs`、`commands.rs`、`menus.rs`、`tabs.rs`、`type_badge.rs`、`table_actions.rs`、`folder_actions.rs` | `docs/ui-guide.md` §2/§3.1–3.4/§8 |
+| 表格、列宽 / 对齐、稀疏行、范围、右键、求和、剪贴板、属性栏、列表、Undo | [05 · 数据网格与编辑](./05-data-grid-and-editing.md) | `ui/grid_layout.rs`、`grid_ops.rs`、`grid_context.rs`、`inspector.rs`、`overlays.rs`、`item_editor.rs`、`table_view.rs`、`type_badge.rs` | `docs/ui-guide.md` §4 |
 | 找跨模块踩坑、设计约束和排查方向 | [共性问题与维护准则](./COMMON-ISSUES.md) | 文中按问题列出关键函数/模块 | — |
 | 视觉 skill、许可证、验证隔离、提交与记忆规则 | [项目约定](./PROJECT-CONVENTIONS.md) | `.agents/skills/wugan-design/SKILL.md`、`LICENSE`、`Cargo.toml` | `README.md`、`AGENTS.md` |
 
@@ -37,7 +37,7 @@
 ### GPUI 工作台与 Schema 编辑
 
 - **编辑器壳层**：`gpui-kit 1` 原生 GPUI，Zed 式菜单/活动栏/可调宽侧栏/标签/可调宽常驻属性栏/状态栏，DBX 式数据密度；默认白色主题，可会话切中性暗色；Noto Sans SC + Consolas。
-- **命令与标签**：`AppCommand` 统一菜单/快捷键/帮助；每表独立筛选、排序、选中、列宽/对齐、Undo、纵横滚动句柄；Studio 独立标签；命令与切换前统一提交编辑。
+- **命令与标签**：`AppCommand` 统一菜单/快捷键/帮助；`App::intercept_keystrokes` 在无焦点、控制台隐藏、Input 聚焦时都能接收显式全局快捷键，未处理的字符原样留给 Input；每表独立筛选、排序、选中、列宽/对齐、Undo、纵横滚动句柄；Studio 独立标签；命令与切换前统一提交编辑。
 - **表结构显式草稿**：顶层字段的改名、类型、增删和拖放排序只改内存草稿，点 `保存` 才一次迁移；拖放实时换位带 210ms 让位动画；嵌套定义仍即时保存。
 - **共享 FieldForm**：四类基础类型 + 列表勾选；枚举/对象/引用输入后搜索，精确优先；基本类型只用 420px 宽的紧凑 chips 行，不套固定高度大灰盒；枚举/对象/引用保留右栏搜索与滚动结果；类型 Popup 与选择器同宽同左缘；引用条件保真；类型变化即时警告。
 - **新建配置表标签页**：`Ctrl+N` 新开草稿标签；左侧五个元数据输入同宽同左缘，卡片空白点击只对未被子控件 `prevent_default` 的点击失焦，失焦后可再次点击任意输入框输入；字段列表复用正式结构页，已删掉 `#N`、导出前缀、行内 `↑/↓` 与“操作”标题，只留字段名/类型/徽标/说明；按每行自身内容实测宽度独立决定完整摘要或单行省略的仅名称显示，短字段不会被长字段连带简化；文字编辑/删除列放不下全部完整行时统一收成两图标给正文腾空间。中间分隔条动态分栏；右侧预览显式按最长行/行数建立内容画布，横纵滚动条位于独立边槽且不覆盖代码；`PreviewScrollbarState` 状态机配合 `ScrollbarHandle` 拖动回调，按住滑块期间不隐藏，松手后重新计满两秒才隐藏，滚动或点击边槽重新显现；创建成功后当前标签原地转为真实表。
@@ -52,6 +52,7 @@
 
 ### 界面收口
 
+- **类型徽标统一语言**：`ui/type_badge.rs` 以浅色半透明圆角徽标区分基本类型浅绿 / 枚举紫 / Object 蓝 / 引用橙；网格表头、表结构、拖拽预览、嵌套定义、属性栏、对象库、列表编辑器、字段表单与删除确认全部复用，暗色主题使用同色系低透明度晕染底。
 - 表头导出端、网格枚举、字段类型菜单均就近锚定，不再用居中卡片或整页变暗；长选项完整显示且可滚。
 - 侧栏入口改为 Lucide 图标按钮并带 tooltip；表行/目录行/空白处三套右键菜单；表拖放预览和插入反馈完整。
 - 操作提示从界面移入 `docs/ui-guide.md`，只保留必要确认、错误与状态；窗口最小 1100×680、弹窗限高 92%，窄视口有紧凑工具条；弹窗点击空白只失焦，不再由祖先处理器误伤输入框。

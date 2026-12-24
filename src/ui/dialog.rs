@@ -22,6 +22,7 @@ use super::field_form::{
 use super::filter_builder::{FilterClauseDraft, FilterDraft, default_value_for_field};
 use super::new_table::NEW_TABLE_KEY;
 use super::table_view::row_pk_json;
+use super::type_badge::{TypeBadgeCategory, editable_type_badge, type_badge, type_badge_colors};
 
 const FIELD_FORM_LABEL_WIDTH: f32 = 44.;
 const FIELD_FORM_CONTROL_WIDTH: f32 = 190.;
@@ -103,6 +104,7 @@ pub struct DeleteFieldState {
     pub table_name: String,
     pub field_name: String,
     pub type_label: String,
+    pub type_category: TypeBadgeCategory,
     pub row_count: usize,
     pub draft_mode: bool,
     pub error: Option<String>,
@@ -125,6 +127,7 @@ pub struct DeleteObjectFieldState {
     pub object_path: String,
     pub field_name: String,
     pub type_label: String,
+    pub type_category: TypeBadgeCategory,
     pub error: Option<String>,
 }
 
@@ -163,6 +166,44 @@ pub struct EnumFormState {
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Button {
     let b = Button::new(id).small().compact().label(label);
     if selected { b.primary() } else { b.ghost() }
+}
+
+/// 可选择的具体类型沿用同一套类型徽标配色；选中态只加强描边与底色不透明度，
+/// 不另起一套蓝色按钮皮肤，保证 `int32` 等类型在表单和表头里保持同色。
+fn type_choice_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    category: TypeBadgeCategory,
+    selected: bool,
+    disabled: bool,
+    p: &Palette,
+) -> Stateful<Div> {
+    let colors = type_badge_colors(p, category);
+    let resting_bg = colors.background;
+    let hover_bg = Hsla {
+        a: (resting_bg.a + 0.12).min(0.95),
+        ..resting_bg
+    };
+    let badge = type_badge(label, category, p)
+        .id(id)
+        .border_1()
+        .border_color(if selected {
+            colors.foreground
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
+        .font_weight(if selected {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        });
+    if disabled {
+        badge.opacity(0.55)
+    } else {
+        badge
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg).border_color(colors.foreground))
+    }
 }
 
 fn field_label(text: &str, p: &Palette) -> Div {
@@ -897,6 +938,7 @@ fn type_search_row(
     id: String,
     name: String,
     meta: String,
+    category: TypeBadgeCategory,
     selected: bool,
     p: Palette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
@@ -920,13 +962,10 @@ fn type_search_row(
             div()
                 .min_w_0()
                 .flex_1()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .font_family(CODE_FONT)
-                .text_size(px(11.5))
-                .text_color(if selected { p.accent_text } else { p.text })
-                .child(name),
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(type_badge(name, category, &p).min_w_0()),
         )
         .child(
             div()
@@ -947,6 +986,7 @@ impl Render for FieldForm {
             .as_ref()
             .is_some_and(|field| field.primary_key);
         let base = draft.type_choice.base();
+        let base_category = TypeBadgeCategory::from_choice(base);
         let is_list = draft.type_choice.is_list();
         let checked_color: Hsla = rgb(0xffffff).into();
 
@@ -1012,7 +1052,7 @@ impl Render for FieldForm {
             })
             .text_size(px(12.))
             .text_color(p.text)
-            .child(div().text_align(TextAlign::Left).child(base.label()))
+            .child(type_badge(base.label(), base_category, &p))
             .child(icon(IconName::ChevronsUpDown, 13., p.muted));
         if type_locked {
             selector = selector.opacity(0.6);
@@ -1066,7 +1106,11 @@ impl Render for FieldForm {
                             this.set_base_type(choice);
                             cx.notify();
                         }))
-                        .child(choice.label()),
+                        .child(type_badge(
+                            choice.label(),
+                            TypeBadgeCategory::from_choice(choice),
+                            &p,
+                        )),
                 );
             }
             Some(menu)
@@ -1148,13 +1192,11 @@ impl Render for FieldForm {
                 .bg(p.header)
                 .p_3()
         };
-        type_panel = type_panel.child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(11.5))
-                .text_color(p.text2)
-                .child(base.label()),
-        );
+        type_panel = type_panel.child(div().flex().flex_row().items_center().child(type_badge(
+            base.label(),
+            base_category,
+            &p,
+        )));
 
         // 类型相关的搜索与结果统一放在右栏，切换分类时右栏尺寸保持不变。
         match base {
@@ -1163,21 +1205,22 @@ impl Render for FieldForm {
                 for st in ScalarType::ALL {
                     let selected = draft.scalar == st;
                     let st_copy = st;
-                    let mut b = chip(
+                    let mut b = type_choice_chip(
                         SharedString::from(format!("ff-scalar-{}", st.display_name())),
                         st.display_name(),
+                        TypeBadgeCategory::Scalar,
                         selected,
+                        type_locked,
+                        &p,
                     );
-                    b = if type_locked {
-                        b.disabled(true)
-                    } else {
-                        b.on_click(cx.listener(move |this, _, _, cx| {
+                    if !type_locked {
+                        b = b.on_click(cx.listener(move |this, _, _, cx| {
                             this.draft.scalar = st_copy;
                             this.draft
                                 .normalize_excluding(&this.catalog, this.source_table.as_deref());
                             cx.notify();
-                        }))
-                    };
+                        }));
+                    }
                     chips = chips.child(b);
                 }
                 type_panel =
@@ -1227,21 +1270,18 @@ impl Render for FieldForm {
                             .text_size(px(10.5))
                             .text_color(p.muted)
                             .child("当前")
-                            .child(
+                            .child(if current.is_empty() {
                                 div()
                                     .font_family(CODE_FONT)
                                     .text_size(px(11.5))
-                                    .text_color(if current.is_empty() {
-                                        p.muted
-                                    } else {
-                                        p.accent_text
-                                    })
-                                    .child(if current.is_empty() {
-                                        "未选择".to_string()
-                                    } else {
-                                        current.clone()
-                                    }),
-                            )
+                                    .text_color(p.muted)
+                                    .child("未选择")
+                                    .into_any_element()
+                            } else {
+                                type_badge(current.clone(), TypeBadgeCategory::Enum, &p)
+                                    .min_w_0()
+                                    .into_any_element()
+                            })
                             .when(!query.trim().is_empty(), |el| {
                                 el.child(
                                     div()
@@ -1278,6 +1318,7 @@ impl Render for FieldForm {
                                     format!("ff-enum-{name}"),
                                     name,
                                     format!("{count} 项"),
+                                    TypeBadgeCategory::Enum,
                                     selected,
                                     p,
                                     cx.listener(move |this, _, window, cx| {
@@ -1347,21 +1388,18 @@ impl Render for FieldForm {
                             .text_size(px(10.5))
                             .text_color(p.muted)
                             .child("当前")
-                            .child(
+                            .child(if draft.object_name.is_empty() {
                                 div()
                                     .font_family(CODE_FONT)
                                     .text_size(px(11.5))
-                                    .text_color(if draft.object_name.is_empty() {
-                                        p.muted
-                                    } else {
-                                        p.accent_text
-                                    })
-                                    .child(if draft.object_name.is_empty() {
-                                        "未选择".to_string()
-                                    } else {
-                                        draft.object_name.clone()
-                                    }),
-                            )
+                                    .text_color(p.muted)
+                                    .child("未选择")
+                                    .into_any_element()
+                            } else {
+                                type_badge(draft.object_name.clone(), TypeBadgeCategory::Object, &p)
+                                    .min_w_0()
+                                    .into_any_element()
+                            })
                             .when(!query.trim().is_empty(), |el| {
                                 el.child(
                                     div()
@@ -1398,6 +1436,7 @@ impl Render for FieldForm {
                                     format!("ff-object-{name}"),
                                     name,
                                     format!("{field_count} 字段"),
+                                    TypeBadgeCategory::Object,
                                     selected,
                                     p,
                                     cx.listener(move |this, _, window, cx| {
@@ -1459,19 +1498,17 @@ impl Render for FieldForm {
                     .w_full();
                 if let Some(target) = &target {
                     status = status.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_color(p.text2)
-                            .text_size(px(11.5))
-                            .child(format!(
+                        type_badge(
+                            format!(
                                 "→ {}.{}  ({})",
                                 target.name,
                                 target.primary_key_field,
                                 target.primary_key_type.display_name()
-                            )),
+                            ),
+                            TypeBadgeCategory::Reference,
+                            &p,
+                        )
+                        .min_w_0(),
                     );
                 }
                 if !query.trim().is_empty() {
@@ -1517,6 +1554,7 @@ impl Render for FieldForm {
                                 format!("ff-reftable-{name}"),
                                 name,
                                 format!("{field_count} 字段"),
+                                TypeBadgeCategory::Reference,
                                 selected,
                                 p,
                                 cx.listener(move |this, _, window, cx| {
@@ -2054,7 +2092,7 @@ pub(crate) fn open_delete_field_dialog(
     cx: &mut Context<LubanEvoApp>,
 ) {
     let draft_mode = app.view == MainView::Schema;
-    let type_label = if draft_mode {
+    let (type_label, type_category) = if draft_mode {
         app.ensure_schema_draft(table_name);
         let Some(field) = app
             .schema_drafts
@@ -2063,7 +2101,10 @@ pub(crate) fn open_delete_field_dialog(
         else {
             return;
         };
-        describe_editable_type(&field.field_type)
+        (
+            describe_editable_type(&field.field_type),
+            TypeBadgeCategory::from_editable(&field.field_type),
+        )
     } else {
         let Some(table) = app.catalog.find_table(table_name) else {
             return;
@@ -2071,12 +2112,16 @@ pub(crate) fn open_delete_field_dialog(
         let Some(field) = table.find_field(field_name) else {
             return;
         };
-        describe_schema_type(&field.kind)
+        (
+            describe_schema_type(&field.kind),
+            TypeBadgeCategory::from_schema(&field.kind),
+        )
     };
     app.dialog = Some(Dialog::DeleteField(DeleteFieldState {
         table_name: table_name.to_string(),
         field_name: field_name.to_string(),
         type_label,
+        type_category,
         row_count: app.row_counts.get(table_name).copied().unwrap_or(0),
         draft_mode,
         error: None,
@@ -2134,10 +2179,13 @@ pub(crate) fn open_delete_object_field_dialog(
     else {
         return;
     };
+    let type_label = describe_editable_type(&field.field_type);
+    let type_category = TypeBadgeCategory::from_editable(&field.field_type);
     app.dialog = Some(Dialog::DeleteObjectField(DeleteObjectFieldState {
         object_path: object_path.to_string(),
         field_name: field_name.to_string(),
-        type_label: describe_editable_type(&field.field_type),
+        type_label,
+        type_category,
         error: None,
     }));
     cx.notify();
@@ -2554,7 +2602,7 @@ impl LubanEvoApp {
             BackdropTarget::Dialog,
             p,
             cx,
-            card.into_any_element(),
+            card.test_support().into_any_element(),
         )
     }
 
@@ -2839,22 +2887,34 @@ impl LubanEvoApp {
         let pk = self
             .catalog
             .find_table(&d.table_name)
-            .map(|t| {
-                format!(
-                    "{} ({})",
-                    t.primary_key_field,
-                    t.primary_key_type.display_name()
+            .map(|t| (t.primary_key_field.clone(), t.primary_key_type));
+        let mut pk_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(div().text_color(p.text2).child("主键"));
+        if let Some((field_name, scalar)) = &pk {
+            pk_row = pk_row
+                .child(
+                    div()
+                        .font_family(CODE_FONT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.text)
+                        .child(field_name.clone()),
                 )
-            })
-            .unwrap_or_default();
-        let mut body = div().flex().flex_col().gap_2().p_4().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().text_color(p.text2).child(format!("主键 {pk}")))
-                .child(Input::new(&d.pk_input).small().w(px(260.))),
-        );
+                .child(type_badge(
+                    scalar.display_name(),
+                    TypeBadgeCategory::Scalar,
+                    &p,
+                ));
+        }
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_4()
+            .child(pk_row.child(Input::new(&d.pk_input).small().w(px(260.))));
         if let Some(err) = &d.error {
             body = body.child(
                 div()
@@ -3059,25 +3119,29 @@ impl LubanEvoApp {
                 .and_then(|table| table.find_field(&d.field_name))
                 .is_some_and(|field| field.primary_key)
         };
-        let warning = if d.draft_mode {
+        let warning_prefix = if d.draft_mode {
             format!(
-                "从表结构草稿中移除 {}.{}（{}）",
+                "从表结构草稿中移除 {}.{}",
                 table_display_name(&d.table_name),
-                d.field_name,
-                d.type_label
+                d.field_name
             )
         } else {
-            format!(
-                "删除字段 {}.{}（{}）及其数据，无法撤销。",
-                d.table_name, d.field_name, d.type_label
-            )
+            format!("删除字段 {}.{}", d.table_name, d.field_name)
         };
-        let mut body = div()
+        let mut warning = div()
             .flex()
-            .flex_col()
-            .gap_2()
-            .p_4()
-            .child(div().text_color(p.text2).text_size(px(12.)).child(warning));
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .text_color(p.text2)
+            .text_size(px(12.))
+            .child(warning_prefix)
+            .child(type_badge(d.type_label.clone(), d.type_category, &p));
+        if !d.draft_mode {
+            warning = warning.child("及其数据，无法撤销。");
+        }
+        let mut body = div().flex().flex_col().gap_2().p_4().child(warning);
         if d.draft_mode && !is_primary_key {
             body = body.child(
                 div()
@@ -3295,10 +3359,17 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut body = div().flex().flex_col().gap_2().p_4().child(
-            div().text_color(p.text2).text_size(px(12.)).child(format!(
-                "删除对象字段 {}.{}（{}）后，所有使用该对象的表都会移除这一列数据，无法撤销。",
-                d.object_path, d.field_name, d.type_label
-            )),
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1()
+                .text_color(p.text2)
+                .text_size(px(12.))
+                .child(format!("删除对象字段 {}.{}", d.object_path, d.field_name))
+                .child(type_badge(d.type_label.clone(), d.type_category, &p))
+                .child("后，所有使用该对象的表都会移除这一列数据，无法撤销。"),
         );
         if let Some(err) = &d.error {
             body = body.child(
@@ -3593,13 +3664,7 @@ impl LubanEvoApp {
                             .text_size(px(12.))
                             .child(f.name.clone()),
                     )
-                    .child(
-                        div()
-                            .font_family(CODE_FONT)
-                            .text_size(px(10.5))
-                            .text_color(p.text2)
-                            .child(describe_editable_type(&f.field_type)),
-                    )
+                    .child(editable_type_badge(&f.field_type, &p))
                     .child(
                         div()
                             .px(px(4.))

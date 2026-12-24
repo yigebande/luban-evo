@@ -23,6 +23,7 @@ pub mod schema_editor;
 pub mod table_actions;
 pub mod table_view;
 pub mod tabs;
+pub mod type_badge;
 pub mod views;
 
 use std::path::PathBuf;
@@ -86,7 +87,7 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
                     cx.new(|cx| InputState::new(window, cx).placeholder("筛选当前表…"));
                 let search_input =
                     cx.new(|cx| InputState::new(window, cx).placeholder("搜索主键 ID / 名称"));
-                cx.new(|cx| {
+                let app_entity = cx.new(|cx| {
                     match LubanEvoApp::new(
                         cx,
                         config,
@@ -101,11 +102,52 @@ pub fn run_editor(config: EditorConfig, initial_table: Option<String>) -> anyhow
                             std::process::exit(1);
                         }
                     }
-                })
+                });
+                // GPUI 的按键沿焦点节点到根的路径冒泡：没有焦点节点时根容器上的
+                // `on_key_down` 不会触发，聚焦在 Input 上时部分组合键又会先被输入框消费。
+                // 应用级 keystroke interceptor 在 action / 文本输入解析之前统一接收每个
+                // 按键；只有工作台真正消费的快捷键才阻止传播，其余字符原样交给输入框。
+                let shortcut_subscription = install_global_shortcuts(&app_entity, cx);
+                app_entity.update(cx, |app, _| {
+                    app._subs.push(shortcut_subscription);
+                });
+                app_entity
             });
-            task.detach_and_log_err(cx);
-            cx.activate(true);
+            // 窗口异步创建，`App::activate` 在窗口尚未注册时是空操作；Windows 后端甚至把
+            // 应用级 activate 实现为空。必须等拿到真实窗口句柄后再激活它，否则从隐藏启动器
+            // 或资源管理器启动时窗口可能停在非前台状态，所有键盘快捷键都收不到按键。
+            cx.spawn(async move |cx| -> anyhow::Result<()> {
+                let (window_handle, _view) = task.await?;
+                window_handle.update(cx, |_, window, _| window.activate_window())?;
+                // 首次激活紧跟窗口创建，某些启动方式下前台锁尚未释放；稍后再确认一次。
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                window_handle.update(cx, |_, window, _| window.activate_window())?;
+                Ok(())
+            })
+            .detach_and_log_err(cx);
         });
 
     Ok(())
+}
+
+/// 注册在焦点路径之外也能生效的应用级按键拦截器。
+///
+/// GPUI 的 `on_key_down` 只沿当前焦点节点的冒泡路径派发；窗口没有焦点节点时根容器
+/// 收不到任何按键，输入框获得焦点时部分组合键又会先被消费。这里在 action / 文本输入
+/// 解析之前统一接收 keystroke，仅拦截 [`LubanEvoApp::handle_keystroke`] 真正处理的按键，
+/// 其余按键继续交给当前输入控件。调用方必须持有返回的 [`Subscription`]。
+pub fn install_global_shortcuts(app: &Entity<LubanEvoApp>, cx: &mut App) -> Subscription {
+    let weak_app = app.downgrade();
+    cx.intercept_keystrokes(move |event, window, cx| {
+        if let Some(app) = weak_app.upgrade() {
+            let handled = app.update(cx, |app, cx| {
+                app.handle_keystroke(&event.keystroke, window, cx)
+            });
+            if handled {
+                cx.stop_propagation();
+            }
+        }
+    })
 }
