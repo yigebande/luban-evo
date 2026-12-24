@@ -255,7 +255,7 @@ fn default_width_new_table_simplifies_only_the_row_that_does_not_fit(cx: &mut Te
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            window.try_find("schema-tag-0").is_some(),
+            window.try_find("schema-field-summary-0").is_some(),
             "1100px 窗口下短字段 id 的完整摘要仍放得下，不应跟着长字段一起简化"
         );
         assert!(
@@ -272,21 +272,21 @@ fn default_width_new_table_simplifies_only_the_row_that_does_not_fit(cx: &mut Te
 
         let panel = window.find("schema-fields-panel").bounds();
         assert!(
-            window.try_find("schema-tag-0").is_some(),
+            window.try_find("schema-field-summary-0").is_some(),
             "超长字段所在行被简化时，其他能放下的行必须继续显示完整摘要"
         );
         let short_name = window.find("schema-field-name-0").bounds();
-        let short_tag = window.find("schema-tag-0").bounds();
+        let short_type = window.find("schema-field-type-0").bounds();
         assert!(
-            (short_name.top() - short_tag.top()).abs() <= px(4.),
+            (short_name.top() - short_type.top()).abs() <= px(4.),
             "短字段的完整摘要必须保持在同一行，不能因字体宽度误差而折行"
         );
         assert!(
-            window.try_find("schema-tag-1").is_none(),
+            window.try_find("schema-field-summary-1").is_none(),
             "只有放不下的超长字段行降级为仅字段名"
         );
         let long_name = window.find("schema-field-name-1").bounds();
-        let content_max = panel.size.width - px(100. + 116.);
+        let content_max = panel.size.width - px(100. + 56.);
         assert!(
             long_name.size.width <= content_max + px(1.),
             "超长字段名必须被约束在名称列可用宽度内，实际 {:?}，上限 {:?}",
@@ -301,13 +301,13 @@ fn default_width_new_table_simplifies_only_the_row_that_does_not_fit(cx: &mut Te
             long_name.size.height <= px(20.),
             "超长字段名保持单行，由省略号截断而不是换行撑乱行高"
         );
-        assert!(long_name.right() <= panel.right() - px(120.) + px(1.));
+        assert!(long_name.right() <= panel.right() - px(80.) + px(1.));
     })
     .expect("window remains open");
 }
 
 #[gpui_kit::test]
-fn very_narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestAppContext) {
+fn minimum_width_keeps_short_row_full_and_ellipsizes_only_the_long_row(cx: &mut TestAppContext) {
     let workspace = IsolatedWorkspace::new();
     let (window, _app) = open_new_table_harness(cx, &workspace);
     open_new_table_tab(cx, window);
@@ -329,8 +329,8 @@ fn very_narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestA
             "把分栏拖到最左后字段面板应缩到最小宽度"
         );
         assert!(
-            window.try_find("schema-tag-0").is_none(),
-            "极窄宽度下连短字段也只能保留名字"
+            window.try_find("schema-field-summary-0").is_some(),
+            "删除箭头、编号与导出文字后，短字段在最小宽度仍可保留完整摘要"
         );
         assert!(window.find("schema-field-name-0").bounds().size.height <= px(20.));
 
@@ -342,9 +342,9 @@ fn very_narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestA
         window.render_frame(cx);
 
         let panel = window.find("schema-fields-panel").bounds();
-        assert!(window.try_find("schema-tag-1").is_none());
+        assert!(window.try_find("schema-field-summary-1").is_none());
         let long_name = window.find("schema-field-name-1").bounds();
-        let content_max = panel.size.width - px(100. + 116.);
+        let content_max = panel.size.width - px(100. + 56.);
         assert!(
             long_name.size.width <= content_max + px(1.),
             "超长字段名必须被约束在名称列可用宽度内，实际 {:?}，上限 {:?}",
@@ -356,7 +356,7 @@ fn very_narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestA
             "极窄行也应给字段名保留基本可读宽度"
         );
         assert!(long_name.size.height <= px(20.));
-        assert!(long_name.right() <= panel.right() - px(120.) + px(1.));
+        assert!(long_name.right() <= panel.right() - px(80.) + px(1.));
     })
     .expect("window remains open");
 }
@@ -375,8 +375,8 @@ fn wide_new_table_field_row_keeps_full_metadata(cx: &mut TestAppContext) {
             "默认 1480px 窗口应保留完整字段行布局"
         );
         assert!(
-            window.try_find("schema-tag-0").is_some(),
-            "宽屏下继续显示字段 tag、类型与约束徽标"
+            window.try_find("schema-field-summary-0").is_some(),
+            "宽屏下继续显示字段类型与约束徽标"
         );
         assert!(window.find("schema-field-name-0").bounds().size.height <= px(20.));
     })
