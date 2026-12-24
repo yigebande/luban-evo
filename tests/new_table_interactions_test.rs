@@ -65,6 +65,15 @@ fn open_new_table_harness(
     cx: &mut TestAppContext,
     workspace: &IsolatedWorkspace,
 ) -> (WindowHandle<Root>, Entity<LubanEvoApp>) {
+    open_new_table_harness_with_size(cx, workspace, 1100., 680.)
+}
+
+fn open_new_table_harness_with_size(
+    cx: &mut TestAppContext,
+    workspace: &IsolatedWorkspace,
+    width: f32,
+    height: f32,
+) -> (WindowHandle<Root>, Entity<LubanEvoApp>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let palette = palette(false);
@@ -74,7 +83,7 @@ fn open_new_table_harness(
 
     let config = workspace.config.clone();
     let mut app_entity = None;
-    let window = cx.open_window(size(px(1100.), px(680.)), |window, cx| {
+    let window = cx.open_window(size(px(width), px(height)), |window, cx| {
         let sidebar_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选表 / 目录"));
         let quick_filter_input =
@@ -233,6 +242,77 @@ fn preview_scrollbar_survives_hold_then_hides_two_seconds_after_release(cx: &mut
             window.try_find("new-table-tab-hscroll-hotzone").is_none(),
             "点击隐藏后的边槽应重新显示滚动条"
         );
+    })
+    .expect("window remains open");
+}
+
+#[gpui_kit::test]
+fn narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestAppContext) {
+    let workspace = IsolatedWorkspace::new();
+    let (window, _app) = open_new_table_harness(cx, &workspace);
+    open_new_table_tab(cx, window);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = window.find("schema-fields-panel").bounds();
+        assert!(
+            panel.size.width < px(620.),
+            "1100px 窗口下的默认分栏应进入紧凑字段行布局"
+        );
+        assert!(
+            window.try_find("schema-tag-0").is_none(),
+            "紧凑态只保留字段名，不再渲染类型 tag 等次级信息"
+        );
+        assert!(window.find("schema-field-name-0").bounds().size.height <= px(20.));
+
+        window.click("new-table-add-field-action", cx);
+        window.render_frame(cx);
+        window.input("very_long_field_name_that_should_be_ellipsized", cx);
+        window.render_frame(cx);
+        window.click("add-field-save-action", cx);
+        window.render_frame(cx);
+
+        let panel = window.find("schema-fields-panel").bounds();
+        assert!(window.try_find("schema-tag-1").is_none());
+        let long_name = window.find("schema-field-name-1").bounds();
+        let content_max = panel.size.width - px(24. + 24. + 50. + 116.);
+        assert!(
+            long_name.size.width <= content_max + px(1.),
+            "超长字段名必须被约束在名称列可用宽度内，实际 {:?}，上限 {:?}",
+            long_name.size.width,
+            content_max
+        );
+        assert!(
+            long_name.size.width > px(100.),
+            "紧凑操作列应给字段名留出足够的可读空间"
+        );
+        assert!(
+            long_name.size.height <= px(20.),
+            "超长字段名保持单行，由省略号截断而不是换行撑乱行高"
+        );
+        assert!(long_name.right() <= panel.right() - px(140.) + px(1.));
+    })
+    .expect("window remains open");
+}
+
+#[gpui_kit::test]
+fn wide_new_table_field_row_keeps_full_metadata(cx: &mut TestAppContext) {
+    let workspace = IsolatedWorkspace::new();
+    let (window, _app) = open_new_table_harness_with_size(cx, &workspace, 1480., 920.);
+    open_new_table_tab(cx, window);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = window.find("schema-fields-panel").bounds();
+        assert!(
+            panel.size.width >= px(620.),
+            "默认 1480px 窗口应保留完整字段行布局"
+        );
+        assert!(
+            window.try_find("schema-tag-0").is_some(),
+            "宽屏下继续显示字段 tag、类型与约束徽标"
+        );
+        assert!(window.find("schema-field-name-0").bounds().size.height <= px(20.));
     })
     .expect("window remains open");
 }
