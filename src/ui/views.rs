@@ -1006,6 +1006,7 @@ impl LubanEvoApp {
             );
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -1015,6 +1016,21 @@ impl LubanEvoApp {
             .pt_3()
             .pb_2()
             .gap_2()
+            // 整个中央表页的空白底色都可取消选区；右侧属性栏与左侧配置库不在这层背景内。
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.clear_selection_on_blank_click(window, cx);
+                        }),
+                    ),
+            )
             .child(title_row)
             .child(filter_row)
             .child(grid)
@@ -3153,13 +3169,8 @@ impl LubanEvoApp {
             }
         }
         body = body.child(back);
-        // 内容较短时，剩余空白由这个流式槽位承接；点它只失焦并退出选区，不会挡住上方输入框与按钮。
-        body = body.child(div().flex_1().min_h(px(24.)).w_full().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.clear_selection_on_blank_click(window, cx);
-            }),
-        ));
+        // 右侧属性栏内的任何点击都不改变网格选区；这里只负责占满剩余高度。
+        body = body.child(div().flex_1().min_h(px(24.)).w_full());
 
         let pk_for_delete = selected_pk.clone();
         let can_delete = backlinks.is_empty();
@@ -3187,12 +3198,6 @@ impl LubanEvoApp {
             .flex_none()
             .border_t_1()
             .border_color(p.border)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.clear_selection_on_blank_click(window, cx);
-                }),
-            )
             .child(delete_btn.on_click(cx.listener(move |this, _, _, cx| {
                 this.delete_current_row(&pk_for_delete, cx);
             })));
@@ -3218,12 +3223,6 @@ impl LubanEvoApp {
                     .flex_none()
                     .border_b_1()
                     .border_color(p.border)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.clear_selection_on_blank_click(window, cx);
-                        }),
-                    )
                     .child(
                         div().flex().flex_col().gap(px(1.)).min_w_0().child(
                             div()

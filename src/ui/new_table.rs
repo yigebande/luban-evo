@@ -23,6 +23,8 @@ use super::tabs::{TableTabState, WorkspaceTab};
 
 /// 不会与合法 Protobuf 类型名冲突的标签页内部键。
 pub(crate) const NEW_TABLE_KEY: &str = "$new-config-table";
+const NEW_TABLE_SCROLLBAR_GUTTER: f32 = 14.;
+const NEW_TABLE_SCROLLBAR_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone)]
 pub(crate) struct NewTableEditorState {
@@ -32,6 +34,8 @@ pub(crate) struct NewTableEditorState {
     pub folder_input: Entity<InputState>,
     pub desc_input: Entity<InputState>,
     pub preview_scroll: ScrollHandle,
+    pub scrollbars_visible: bool,
+    pub scrollbars_epoch: u64,
     /// 用户拖动中间分隔条后记录的左侧卡片宽度；None 表示使用默认 58% 比例。
     pub left_width: Option<f32>,
     pub error: Option<String>,
@@ -57,6 +61,22 @@ pub(crate) fn default_new_table_draft() -> TableSchemaDraft {
         fields: vec![default_pk_field()],
         error: None,
     }
+}
+
+/// 为不换行的只读 Proto 代码计算显式内容画布尺寸。
+/// GPUI `ScrollHandle` 只按子元素布局报告 `max_offset`，因此横向滚动条必须能看见真实的最长行，
+/// 纵向滚动条也必须能看见真实的行数，不能只依赖文本的自然测量。
+pub fn preview_code_canvas_size(code: &str) -> (f32, f32) {
+    let longest_line = code
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(0);
+    let line_count = code.lines().count().max(1);
+    (
+        (40. + longest_line as f32 * 7.0 + 32.).max(320.),
+        (line_count as f32 * 19. + 24.).max(120.),
+    )
 }
 
 pub(crate) fn open_new_table_tab(
@@ -120,6 +140,8 @@ pub(crate) fn open_new_table_tab(
         folder_input,
         desc_input,
         preview_scroll: ScrollHandle::new(),
+        scrollbars_visible: true,
+        scrollbars_epoch: 0,
         left_width: None,
         error: None,
     };
@@ -140,6 +162,33 @@ pub(crate) fn open_new_table_tab(
 }
 
 impl LubanEvoApp {
+    /// 显示预览滚动条并在静止两秒后隐藏；拖动期间持续显示，滚动或点击侧边会重新计时。
+    pub(crate) fn reveal_new_table_scrollbars(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.new_table_editor.as_mut() else {
+            return;
+        };
+        editor.scrollbars_visible = true;
+        editor.scrollbars_epoch = editor.scrollbars_epoch.wrapping_add(1);
+        let epoch = editor.scrollbars_epoch;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(NEW_TABLE_SCROLLBAR_IDLE)
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |app, cx| {
+                    if let Some(editor) = app.new_table_editor.as_mut()
+                        && editor.scrollbars_epoch == epoch
+                    {
+                        editor.scrollbars_visible = false;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn render_new_table_editor(
         &mut self,
         window: &mut Window,
@@ -275,16 +324,11 @@ impl LubanEvoApp {
                         .child(Input::new(&input).small().w_full()),
                 )
         };
-        let metadata_panel = div()
+        let metadata_content = div()
             .flex()
             .flex_col()
             .gap_2()
             .w_full()
-            .flex_none()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(p.border)
-            .bg(p.panel)
             .p_3()
             .child(
                 div()
@@ -298,6 +342,29 @@ impl LubanEvoApp {
             .child(metadata_row("列表字段名", editor.list_input.clone()))
             .child(metadata_row("所在目录", editor.folder_input.clone()))
             .child(metadata_row("表说明", editor.desc_input.clone()));
+        let metadata_panel = div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.panel)
+            .overflow_hidden()
+            // 空白底层只承接输入框之外的点击；输入框是后绘制的前景节点，不会刚点中又被清掉焦点。
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.blur(cx);
+                        cx.stop_propagation();
+                    }),
+            )
+            .child(metadata_content);
 
         let fields_row_width = (left_width - 2.).max(320.);
         let fields_panel =
@@ -384,8 +451,121 @@ impl LubanEvoApp {
                     ),
             );
         }
+        // 代码行使用不换行等宽布局；显式给出内容画布尺寸，滚动句柄才能得到真实的横向/纵向溢出范围。
+        let (code_content_width, code_content_height) = preview_code_canvas_size(&preview_code);
+        code_rows = code_rows
+            .w(px(code_content_width))
+            .h(px(code_content_height))
+            .flex_none();
         let preview_scroll = editor.preview_scroll.clone();
+        let scrollbars_visible = editor.scrollbars_visible;
         let code_for_copy = preview_code.clone();
+        let right_gutter = if scrollbars_visible {
+            div().w(px(NEW_TABLE_SCROLLBAR_GUTTER)).h_full().flex_none()
+        } else {
+            div()
+                .w(px(NEW_TABLE_SCROLLBAR_GUTTER))
+                .h_full()
+                .flex_none()
+                .child(
+                    div()
+                        .id("new-table-tab-vscroll-hotzone")
+                        .occlude()
+                        .size_full()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(p.accent_soft))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.reveal_new_table_scrollbars(cx)),
+                        ),
+                )
+        };
+        let bottom_gutter = if scrollbars_visible {
+            div().h(px(NEW_TABLE_SCROLLBAR_GUTTER)).w_full().flex_none()
+        } else {
+            div()
+                .h(px(NEW_TABLE_SCROLLBAR_GUTTER))
+                .w_full()
+                .flex_none()
+                .child(
+                    div()
+                        .id("new-table-tab-hscroll-hotzone")
+                        .occlude()
+                        .size_full()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(p.accent_soft))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.reveal_new_table_scrollbars(cx)),
+                        ),
+                )
+        };
+        let mut pane = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        div()
+                            .id("new-table-tab-proto-scroll")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_scroll()
+                            .track_scroll(&preview_scroll)
+                            .p_3()
+                            .child(code_rows)
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                this.reveal_new_table_scrollbars(cx);
+                            })),
+                    )
+                    .child(right_gutter),
+            )
+            .child(bottom_gutter);
+        if scrollbars_visible {
+            pane = pane
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            Scrollbar::new(&preview_scroll)
+                                .id("new-table-tab-proto-vscroll")
+                                .axis(ScrollbarAxis::Vertical)
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            Scrollbar::new(&preview_scroll)
+                                .id("new-table-tab-proto-hscroll")
+                                .axis(ScrollbarAxis::Horizontal)
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                        ),
+                );
+        }
         let preview = div()
             .flex()
             .flex_col()
@@ -441,56 +621,7 @@ impl LubanEvoApp {
                             })),
                     ),
             )
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(
-                        div()
-                            .id("new-table-tab-proto-scroll")
-                            .size_full()
-                            .overflow_scroll()
-                            .track_scroll(&preview_scroll)
-                            .p_3()
-                            .pr(px(18.))
-                            .pb(px(18.))
-                            .child(code_rows),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(px(1.))
-                            .top_0()
-                            .bottom(px(10.))
-                            .w(px(10.))
-                            .child(
-                                Scrollbar::new(&preview_scroll)
-                                    .id("new-table-tab-proto-vscroll")
-                                    .axis(ScrollbarAxis::Vertical)
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right(px(10.))
-                            .bottom(px(1.))
-                            .h(px(10.))
-                            .child(
-                                Scrollbar::new(&preview_scroll)
-                                    .id("new-table-tab-proto-hscroll")
-                                    .axis(ScrollbarAxis::Horizontal)
-                                    .mode(ScrollbarMode::Always)
-                                    .viewport_from_layout(),
-                            ),
-                    ),
-            )
+            .child(pane)
             .when(uses_placeholder, |el| {
                 el.child(
                     div()

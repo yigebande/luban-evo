@@ -2703,12 +2703,7 @@ impl LubanEvoApp {
                 &row_counts,
                 highlight.as_ref(),
             ))
-            .child(div().flex_1().min_h(px(24.)).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.clear_selection_on_blank_click(window, cx);
-                }),
-            ));
+            .child(div().flex_1().min_h(px(24.)));
 
         let sidebar_width = self.sidebar_width;
         div()

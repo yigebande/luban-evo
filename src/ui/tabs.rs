@@ -133,7 +133,7 @@ impl LubanEvoApp {
                     }
                     self.editing = None;
                     self.table_desc_edit = None;
-                    cx.notify();
+                    self.reveal_new_table_scrollbars(cx);
                     return;
                 }
                 self.last_table = Some(state.table.clone());
