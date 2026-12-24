@@ -218,15 +218,15 @@ mod tests {
     #[test]
     fn action_column_shrinks_only_when_text_actions_would_force_row_simplification() {
         assert_eq!(
-            super::schema_action_column_width(520., 210.),
+            super::schema_action_column_width(454., 210.),
             super::SCHEMA_ACTION_COLUMN_WIDTH
         );
         assert_eq!(
-            super::schema_action_column_width(500., 210.),
+            super::schema_action_column_width(453., 210.),
             super::SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
         );
-        assert_eq!(super::schema_field_content_width(520., 204.), 216.);
-        assert_eq!(super::schema_field_content_width(358., 116.), 142.);
+        assert_eq!(super::schema_field_content_width(520., 144.), 276.);
+        assert_eq!(super::schema_field_content_width(358., 56.), 202.);
     }
 }
 
@@ -272,10 +272,10 @@ pub(crate) struct SchemaRowMotion {
 
 /// 表结构字段行的固定高度；换位滑动距离 = 行号差 × 该高度，必须与真实布局一致。
 pub(crate) const SCHEMA_ROW_HEIGHT: f32 = 56.;
-/// 表结构右侧操作列宽：两个 26px 排序按钮 + 64px 编辑 + 76px 删除 + 3×4px 间距。
-pub(crate) const SCHEMA_ACTION_COLUMN_WIDTH: f32 = 204.;
-/// 窄宽紧凑态的操作列只保留四个 26px 图标按钮与三个 4px 间距。
-pub(crate) const SCHEMA_COMPACT_ACTION_COLUMN_WIDTH: f32 = 116.;
+/// 表结构右侧操作列宽：64px 编辑 + 76px 删除 + 1×4px 间距。
+pub(crate) const SCHEMA_ACTION_COLUMN_WIDTH: f32 = 144.;
+/// 窄宽紧凑态的操作列只保留编辑/删除两个 26px 图标按钮与一个 4px 间距。
+pub(crate) const SCHEMA_COMPACT_ACTION_COLUMN_WIDTH: f32 = 56.;
 /// 面板边框 2px + 行左右内边距 24px + 两处列间距 24px + 顺序列 50px。
 const SCHEMA_ROW_FIXED_CHROME_WIDTH: f32 = 100.;
 const SCHEMA_TOP_ITEM_GAP: f32 = 8.;
@@ -300,14 +300,12 @@ fn measure_schema_text(window: &Window, text: &str, size: f32, weight: FontWeigh
     )
 }
 
-/// 按该字段自己的名称、类型、编号与徽标测量完整摘要行所需宽度。
+/// 按该字段自己的名称、类型与徽标测量完整摘要行所需宽度。
 /// 说明位于第二行并允许单行省略，不参与“是否切到仅名称”的行级判定。
 pub(crate) fn schema_field_full_metadata_width(window: &Window, field: &EditableField) -> f32 {
     let name = measure_schema_text(window, &field.name, 12.5, FontWeight::SEMIBOLD);
     let type_name = super::field_form::describe_editable_type(&field.field_type);
     let type_width = measure_schema_text(window, &type_name, 11., FontWeight::NORMAL);
-    let tag = format!("#{}", field.number);
-    let tag_width = measure_schema_text(window, &tag, 10.5, FontWeight::NORMAL);
 
     let mut badge_width = 0.;
     let mut badge_count = 0usize;
@@ -336,7 +334,7 @@ pub(crate) fn schema_field_full_metadata_width(window: &Window, field: &Editable
         badge_count += 1;
     }
     if field.export == crate::schema::ExportTarget::Both {
-        badge_width += measure_schema_text(window, "导出 c,s", 10., FontWeight::NORMAL);
+        badge_width += measure_schema_text(window, "c,s", 10., FontWeight::NORMAL);
     } else {
         badge_width += measure_schema_text(window, field.export.as_str(), 10.5, FontWeight::NORMAL)
             + SCHEMA_TAG_HORIZONTAL_PADDING;
@@ -344,8 +342,8 @@ pub(crate) fn schema_field_full_metadata_width(window: &Window, field: &Editable
     badge_count += 1;
     badge_width += SCHEMA_BADGE_GAP * badge_count.saturating_sub(1) as f32;
 
-    // 摘要行固定为字段名、类型、#tag、徽标四项，三项间距共 3×8px。
-    name + type_width + tag_width + SCHEMA_TOP_ITEM_GAP * 3. + badge_width
+    // 摘要行固定为字段名、类型、徽标三项，两项间距共 2×8px。
+    name + type_width + SCHEMA_TOP_ITEM_GAP * 2. + badge_width
 }
 
 /// 某一行保留完整摘要所需的最小正文宽度（含字体取整余量）。
@@ -353,8 +351,8 @@ pub(crate) fn schema_field_full_row_requirement(window: &Window, field: &Editabl
     schema_field_full_metadata_width(window, field) + SCHEMA_FULL_LAYOUT_SAFETY_MARGIN
 }
 
-/// 只有所有行都能带着文字操作按钮完整显示时才使用 204px 操作列；
-/// 否则整列统一缩为 116px 图标操作，先释放正文空间，再逐行决定是否简化。
+/// 只有所有行都能带着文字操作按钮完整显示时才使用 144px 操作列；
+/// 否则整列统一缩为 56px 图标操作，先释放正文空间，再逐行决定是否简化。
 pub(crate) fn schema_action_column_width(row_width: f32, max_row_requirement: f32) -> f32 {
     let text_action_required =
         SCHEMA_ROW_FIXED_CHROME_WIDTH + SCHEMA_ACTION_COLUMN_WIDTH + max_row_requirement;
@@ -425,7 +423,7 @@ impl Render for SchemaFieldDragPreview {
                         .font_family(CODE_FONT)
                         .text_size(px(10.))
                         .text_color(p.muted)
-                        .child("导出 c,s"),
+                        .child("c,s"),
                 );
             } else {
                 let (bg, fg) = super::app::export_colors(&p, field.export);
@@ -454,13 +452,6 @@ impl Render for SchemaFieldDragPreview {
                                 .child(super::field_form::describe_editable_type(
                                     &field.field_type,
                                 )),
-                        )
-                        .child(
-                            div()
-                                .font_family(CODE_FONT)
-                                .text_size(px(10.5))
-                                .text_color(p.muted)
-                                .child(format!("#{}", field.number)),
                         )
                         .child(badges),
                 )

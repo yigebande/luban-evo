@@ -1642,7 +1642,7 @@ impl LubanEvoApp {
             .w_full()
             .text_size(px(10.5))
             .text_color(p.muted)
-            .child("拖放整行或 ↑↓ 调整顺序");
+            .child("拖放整行调整顺序");
 
         let panel = self.render_schema_fields_panel(window, &table_name, &fields, row_width, p, cx);
 
@@ -1699,7 +1699,6 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let table_name = table_name.to_string();
-        let field_count = fields.len();
         let max_row_requirement = fields
             .iter()
             .map(|field| schema_field_full_row_requirement(window, field))
@@ -1731,13 +1730,7 @@ impl LubanEvoApp {
             .text_color(p.muted)
             .child(div().w(px(50.)).flex_none().child("顺序"))
             .child(div().flex_1().child("字段"))
-            .child(
-                div()
-                    .w(px(action_column_width))
-                    .flex_none()
-                    .text_align(TextAlign::Right)
-                    .child("操作"),
-            );
+            .child(div().w(px(action_column_width)).flex_none());
 
         let mut list = div()
             .id("schema-field-list")
@@ -1783,12 +1776,6 @@ impl LubanEvoApp {
             let edit_field = field_name.clone();
             let delete_table = table_name.clone();
             let delete_field = field_name.clone();
-            let up_table = table_name.clone();
-            let down_table = table_name.clone();
-            let up_enabled = idx > 0;
-            let down_enabled = idx + 1 < field_count;
-            let up_insert = idx.saturating_sub(1);
-            let down_insert = idx + 2;
 
             let field_name_element = div()
                 .font_family(CODE_FONT)
@@ -1803,35 +1790,6 @@ impl LubanEvoApp {
                 .child(field_name.clone())
                 .id(SharedString::from(format!("schema-field-name-{idx}")))
                 .test_support();
-
-            let up_btn = icon_action(
-                SharedString::from(format!("schema-up-{idx}")),
-                "上移一位",
-                IconName::ArrowUp,
-                up_enabled,
-                p,
-            );
-            let up_btn = if up_enabled {
-                up_btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.reorder_schema_draft_field(&up_table, idx, up_insert, cx);
-                }))
-            } else {
-                up_btn
-            };
-            let down_btn = icon_action(
-                SharedString::from(format!("schema-down-{idx}")),
-                "下移一位",
-                IconName::ArrowDown,
-                down_enabled,
-                p,
-            );
-            let down_btn = if down_enabled {
-                down_btn.on_click(cx.listener(move |this, _, _, cx| {
-                    this.reorder_schema_draft_field(&down_table, idx, down_insert, cx);
-                }))
-            } else {
-                down_btn
-            };
 
             let field_content = if compact_row {
                 div()
@@ -1871,7 +1829,7 @@ impl LubanEvoApp {
                             .font_family(CODE_FONT)
                             .text_size(px(10.))
                             .text_color(p.muted)
-                            .child("导出 c,s"),
+                            .child("c,s"),
                     );
                 } else {
                     let (ebg, efg) = export_colors(&p, field.export);
@@ -1886,6 +1844,7 @@ impl LubanEvoApp {
                     .min_w_0()
                     .child(
                         div()
+                            .id(SharedString::from(format!("schema-field-summary-{idx}")))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1894,27 +1853,15 @@ impl LubanEvoApp {
                             .child(field_name_element)
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("schema-field-type-{idx}")))
                                     .font_family(CODE_FONT)
                                     .text_size(px(11.))
                                     .text_color(p.text2)
-                                    .child(describe_editable_type(&field.field_type)),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("schema-tag-{idx}")))
-                                    .font_family(CODE_FONT)
-                                    .text_size(px(10.5))
-                                    .text_color(p.muted)
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| TextTooltip {
-                                            text: "Protobuf 字段标签（tag），重排 / 改名时不变",
-                                        })
-                                        .into()
-                                    })
-                                    .child(format!("#{}", field.number))
+                                    .child(describe_editable_type(&field.field_type))
                                     .test_support(),
                             )
-                            .child(badges),
+                            .child(badges)
+                            .test_support(),
                     )
                     .when(!field.desc.is_empty(), |el| {
                         el.child(
@@ -1984,8 +1931,6 @@ impl LubanEvoApp {
                     .gap_1()
                     .w(px(action_column_width))
                     .flex_none()
-                    .child(up_btn)
-                    .child(down_btn)
                     .child(edit_btn)
                     .child(delete_btn)
                     .into_any_element()
@@ -1998,8 +1943,6 @@ impl LubanEvoApp {
                     .gap_1()
                     .w(px(action_column_width))
                     .flex_none()
-                    .child(up_btn)
-                    .child(down_btn)
                     .child(
                         Button::new(SharedString::from(format!("schema-edit-{idx}")))
                             .outline()

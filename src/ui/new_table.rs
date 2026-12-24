@@ -584,7 +584,7 @@ impl LubanEvoApp {
                 div()
                     .text_size(px(10.5))
                     .text_color(p.muted)
-                    .child("拖放整行或 ↑↓ 调整顺序"),
+                    .child("拖放整行调整顺序"),
             )
             .child(
                 div()
