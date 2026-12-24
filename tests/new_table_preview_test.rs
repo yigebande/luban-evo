@@ -4,6 +4,7 @@ use luban_evo::proto_writer::{
     EditableField, EditableFieldType, EditableTable, ProtoWorkspace, render_new_table_preview,
 };
 use luban_evo::schema::{ExportTarget, ScalarType, SchemaCatalog};
+use luban_evo::ui::new_table::preview_code_canvas_size;
 
 #[test]
 fn preview_matches_the_generated_proto_for_the_new_table() {
@@ -57,4 +58,14 @@ fn preview_matches_the_generated_proto_for_the_new_table() {
     assert!(table_preview.contains("repeated PreviewProbe previewProbes = 1;"));
     assert!(game_config.ends_with(&format!("{message_preview}\n")));
     assert!(tables.ends_with(table_preview));
+}
+
+#[test]
+fn preview_canvas_reports_real_horizontal_and_vertical_scroll_ranges() {
+    let short = preview_code_canvas_size("message A {}\n");
+    let wide = preview_code_canvas_size(&format!("message A {{ {} }}\n", "x".repeat(160)));
+    let tall = preview_code_canvas_size(&"field = 1;\n".repeat(48));
+
+    assert!(wide.0 > short.0, "最长行必须撑开横向内容宽度");
+    assert!(tall.1 > 684., "大量字段必须超过默认代码视口高度");
 }
