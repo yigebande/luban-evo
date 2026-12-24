@@ -28,8 +28,9 @@ use super::grid_ops::{
 };
 use super::overlays::Overlay;
 use super::schema_editor::{
-    SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload, SchemaFieldDragPreview, schema_action_column_width,
-    schema_fields_use_compact_layout,
+    SCHEMA_COMPACT_ACTION_COLUMN_WIDTH, SCHEMA_ROW_HEIGHT, SchemaFieldDragPayload,
+    SchemaFieldDragPreview, schema_action_column_width, schema_field_full_row_requirement,
+    schema_field_uses_full_layout,
 };
 use super::table_view::{
     GridColumn, GridKind, cell_display_text, find_field_by_path, format_list_value,
@@ -1643,7 +1644,7 @@ impl LubanEvoApp {
             .text_color(p.muted)
             .child("拖放整行或 ↑↓ 调整顺序");
 
-        let panel = self.render_schema_fields_panel(&table_name, &fields, row_width, p, cx);
+        let panel = self.render_schema_fields_panel(window, &table_name, &fields, row_width, p, cx);
 
         let mut page = div()
             .flex()
@@ -1690,6 +1691,7 @@ impl LubanEvoApp {
     /// 可复用的字段草稿面板：已有表的表结构页与新建表标签页共用拖放、编辑、删除和空态。
     pub(crate) fn render_schema_fields_panel(
         &mut self,
+        window: &Window,
         table_name: &str,
         fields: &[EditableField],
         row_width: f32,
@@ -1698,8 +1700,12 @@ impl LubanEvoApp {
     ) -> AnyElement {
         let table_name = table_name.to_string();
         let field_count = fields.len();
-        let compact = schema_fields_use_compact_layout(row_width);
-        let action_column_width = schema_action_column_width(row_width);
+        let max_row_requirement = fields
+            .iter()
+            .map(|field| schema_field_full_row_requirement(window, field))
+            .fold(0., f32::max);
+        let action_column_width = schema_action_column_width(row_width, max_row_requirement);
+        let compact_actions = action_column_width == SCHEMA_COMPACT_ACTION_COLUMN_WIDTH;
         if !cx.has_active_drag() && self.schema_field_drag.is_some() {
             self.schema_field_drag = None;
         }
@@ -1770,6 +1776,8 @@ impl LubanEvoApp {
         }
 
         for (idx, field) in fields.iter().enumerate() {
+            let compact_row =
+                !schema_field_uses_full_layout(window, field, row_width, action_column_width);
             let field_name = field.name.clone();
             let edit_table = table_name.clone();
             let edit_field = field_name.clone();
@@ -1825,7 +1833,7 @@ impl LubanEvoApp {
                 down_btn
             };
 
-            let field_content = if compact {
+            let field_content = if compact_row {
                 div()
                     .flex()
                     .flex_row()
@@ -1922,7 +1930,7 @@ impl LubanEvoApp {
                     })
             };
 
-            let actions = if compact {
+            let actions = if compact_actions {
                 let edit_btn = icon_action(
                     SharedString::from(format!("schema-edit-{idx}")),
                     "编辑字段",
@@ -2063,6 +2071,7 @@ impl LubanEvoApp {
                         field: field.clone(),
                         ordinal: idx + 1,
                         width: row_width,
+                        action_column_width,
                     },
                     |drag: &SchemaFieldDragPayload, _offset, _, cx| {
                         cx.stop_propagation();
@@ -2070,6 +2079,7 @@ impl LubanEvoApp {
                             field: drag.field.clone(),
                             ordinal: drag.ordinal,
                             width: drag.width,
+                            action_column_width: drag.action_column_width,
                         })
                     },
                 )

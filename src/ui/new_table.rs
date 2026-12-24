@@ -559,8 +559,14 @@ impl LubanEvoApp {
             .test_support();
 
         let fields_row_width = (left_width - 2.).max(320.);
-        let fields_panel =
-            self.render_schema_fields_panel(NEW_TABLE_KEY, &fields, fields_row_width, p, cx);
+        let fields_panel = self.render_schema_fields_panel(
+            window,
+            NEW_TABLE_KEY,
+            &fields,
+            fields_row_width,
+            p,
+            cx,
+        );
         let fields_header = div()
             .flex()
             .flex_row()
@@ -895,7 +901,8 @@ impl LubanEvoApp {
                     .bottom(px(4.))
                     .w(px(1.))
                     .bg(p.border),
-            );
+            )
+            .test_support();
         page.child(
             div()
                 .flex()

@@ -216,22 +216,17 @@ mod tests {
     }
 
     #[test]
-    fn narrow_rows_switch_to_name_only_layout_with_compact_actions() {
-        assert!(super::schema_fields_use_compact_layout(358.));
-        assert!(super::schema_fields_use_compact_layout(
-            super::SCHEMA_FIELDS_COMPACT_BREAKPOINT - 0.5
-        ));
-        assert!(!super::schema_fields_use_compact_layout(
-            super::SCHEMA_FIELDS_COMPACT_BREAKPOINT
-        ));
+    fn action_column_shrinks_only_when_text_actions_would_force_row_simplification() {
         assert_eq!(
-            super::schema_action_column_width(358.),
-            super::SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
-        );
-        assert_eq!(
-            super::schema_action_column_width(680.),
+            super::schema_action_column_width(520., 210.),
             super::SCHEMA_ACTION_COLUMN_WIDTH
         );
+        assert_eq!(
+            super::schema_action_column_width(500., 210.),
+            super::SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
+        );
+        assert_eq!(super::schema_field_content_width(520., 204.), 216.);
+        assert_eq!(super::schema_field_content_width(358., 116.), 142.);
     }
 }
 
@@ -242,6 +237,8 @@ pub(crate) struct SchemaFieldDragPayload {
     pub ordinal: usize,
     /// 真实字段行宽度（窗口逻辑像素），浮层与真实行等宽以便无缝“接管”这一行。
     pub width: f32,
+    /// 当前面板统一采用的操作列宽度，浮层据此保持与真实行相同的列对齐。
+    pub action_column_width: f32,
 }
 
 /// 换位前后每个发生位移的字段：(字段编号, 起始纵向偏移)。
@@ -279,33 +276,121 @@ pub(crate) const SCHEMA_ROW_HEIGHT: f32 = 56.;
 pub(crate) const SCHEMA_ACTION_COLUMN_WIDTH: f32 = 204.;
 /// 窄宽紧凑态的操作列只保留四个 26px 图标按钮与三个 4px 间距。
 pub(crate) const SCHEMA_COMPACT_ACTION_COLUMN_WIDTH: f32 = 116.;
-/// 完整字段行需要约 300px 正文空间；低于该宽度切到仅显示名称的紧凑布局。
-pub(crate) const SCHEMA_FIELDS_COMPACT_BREAKPOINT: f32 = 620.;
+/// 面板边框 2px + 行左右内边距 24px + 两处列间距 24px + 顺序列 50px。
+const SCHEMA_ROW_FIXED_CHROME_WIDTH: f32 = 100.;
+const SCHEMA_TOP_ITEM_GAP: f32 = 8.;
+const SCHEMA_BADGE_GAP: f32 = 4.;
+const SCHEMA_TAG_HORIZONTAL_PADDING: f32 = 16.;
+/// 为字体度量和分数像素取整留出少量余量，避免临界宽度恰好折行。
+const SCHEMA_FULL_LAYOUT_SAFETY_MARGIN: f32 = 8.;
 
-pub(crate) fn schema_fields_use_compact_layout(row_width: f32) -> bool {
-    row_width < SCHEMA_FIELDS_COMPACT_BREAKPOINT
+fn measure_schema_text(window: &Window, text: &str, size: f32, weight: FontWeight) -> f32 {
+    let mut font = font(CODE_FONT);
+    font.weight = weight;
+    let run = TextRun {
+        len: text.len(),
+        font,
+        ..Default::default()
+    };
+    f32::from(
+        window
+            .text_system()
+            .layout_line(text, px(size), &[run], None)
+            .width,
+    )
 }
 
-pub(crate) fn schema_action_column_width(row_width: f32) -> f32 {
-    if schema_fields_use_compact_layout(row_width) {
-        SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
-    } else {
-        SCHEMA_ACTION_COLUMN_WIDTH
+/// 按该字段自己的名称、类型、编号与徽标测量完整摘要行所需宽度。
+/// 说明位于第二行并允许单行省略，不参与“是否切到仅名称”的行级判定。
+pub(crate) fn schema_field_full_metadata_width(window: &Window, field: &EditableField) -> f32 {
+    let name = measure_schema_text(window, &field.name, 12.5, FontWeight::SEMIBOLD);
+    let type_name = super::field_form::describe_editable_type(&field.field_type);
+    let type_width = measure_schema_text(window, &type_name, 11., FontWeight::NORMAL);
+    let tag = format!("#{}", field.number);
+    let tag_width = measure_schema_text(window, &tag, 10.5, FontWeight::NORMAL);
+
+    let mut badge_width = 0.;
+    let mut badge_count = 0usize;
+    if field.primary_key {
+        let label = if field.auto_increment {
+            "PK · 自增"
+        } else {
+            "PK"
+        };
+        badge_width += measure_schema_text(window, label, 10.5, FontWeight::NORMAL)
+            + SCHEMA_TAG_HORIZONTAL_PADDING;
+        badge_count += 1;
+        if field.auto_increment {
+            let start = field.auto_increment_start.unwrap_or(1);
+            if start > 1 {
+                let label = format!("起点 {start}");
+                badge_width += measure_schema_text(window, &label, 10.5, FontWeight::NORMAL)
+                    + SCHEMA_TAG_HORIZONTAL_PADDING;
+                badge_count += 1;
+            }
+        }
     }
+    if field.index {
+        badge_width += measure_schema_text(window, "索引", 10.5, FontWeight::NORMAL)
+            + SCHEMA_TAG_HORIZONTAL_PADDING;
+        badge_count += 1;
+    }
+    if field.export == crate::schema::ExportTarget::Both {
+        badge_width += measure_schema_text(window, "导出 c,s", 10., FontWeight::NORMAL);
+    } else {
+        badge_width += measure_schema_text(window, field.export.as_str(), 10.5, FontWeight::NORMAL)
+            + SCHEMA_TAG_HORIZONTAL_PADDING;
+    }
+    badge_count += 1;
+    badge_width += SCHEMA_BADGE_GAP * badge_count.saturating_sub(1) as f32;
+
+    // 摘要行固定为字段名、类型、#tag、徽标四项，三项间距共 3×8px。
+    name + type_width + tag_width + SCHEMA_TOP_ITEM_GAP * 3. + badge_width
+}
+
+/// 某一行保留完整摘要所需的最小正文宽度（含字体取整余量）。
+pub(crate) fn schema_field_full_row_requirement(window: &Window, field: &EditableField) -> f32 {
+    schema_field_full_metadata_width(window, field) + SCHEMA_FULL_LAYOUT_SAFETY_MARGIN
+}
+
+/// 只有所有行都能带着文字操作按钮完整显示时才使用 204px 操作列；
+/// 否则整列统一缩为 116px 图标操作，先释放正文空间，再逐行决定是否简化。
+pub(crate) fn schema_action_column_width(row_width: f32, max_row_requirement: f32) -> f32 {
+    let text_action_required =
+        SCHEMA_ROW_FIXED_CHROME_WIDTH + SCHEMA_ACTION_COLUMN_WIDTH + max_row_requirement;
+    if row_width + 0.5 >= text_action_required {
+        SCHEMA_ACTION_COLUMN_WIDTH
+    } else {
+        SCHEMA_COMPACT_ACTION_COLUMN_WIDTH
+    }
+}
+
+pub(crate) fn schema_field_content_width(row_width: f32, action_column_width: f32) -> f32 {
+    (row_width - SCHEMA_ROW_FIXED_CHROME_WIDTH - action_column_width).max(0.)
+}
+
+pub(crate) fn schema_field_uses_full_layout(
+    window: &Window,
+    field: &EditableField,
+    row_width: f32,
+    action_column_width: f32,
+) -> bool {
+    schema_field_full_row_requirement(window, field)
+        <= schema_field_content_width(row_width, action_column_width) + 0.5
 }
 
 pub(crate) struct SchemaFieldDragPreview {
     pub field: EditableField,
     pub ordinal: usize,
     pub width: f32,
+    pub action_column_width: f32,
 }
 
 impl Render for SchemaFieldDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let p = active_palette();
         let field = &self.field;
-        let compact = schema_fields_use_compact_layout(self.width);
-        let action_width = schema_action_column_width(self.width);
+        let action_width = self.action_column_width;
         let name = div()
             .font_family(CODE_FONT)
             .font_weight(FontWeight::SEMIBOLD)
@@ -318,15 +403,7 @@ impl Render for SchemaFieldDragPreview {
             .whitespace_nowrap()
             .child(field.name.clone());
 
-        let content = if compact {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_1()
-                .min_w_0()
-                .child(name)
-        } else {
+        let content = if schema_field_uses_full_layout(window, field, self.width, action_width) {
             let mut badges = div().flex().flex_row().items_center().flex_wrap().gap_1();
             if field.primary_key {
                 badges = badges.child(schema_tag(
@@ -399,6 +476,14 @@ impl Render for SchemaFieldDragPreview {
                             .child(field.desc.clone()),
                     )
                 })
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .child(name)
         };
 
         div()
