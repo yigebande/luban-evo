@@ -45,7 +45,7 @@
 - 浮层不能作为普通流式子元素撑高父卡片。独立字段弹窗固定画布、左侧固定列、右侧固定内容区，展开类型菜单或切换类型只换内部内容；内嵌表单也保留固定主内容高度。
 - 不要为了跨分类几何一致而强迫小控件占满搜索面板：`FieldForm` 的基本类型只有标量 chips，应使用内容高度的紧凑容器；只有需要搜索结果的枚举 / 对象 / 引用才占固定 `flex_1 + h_full` 右栏。新表草稿状态较大时在 `TableTabState` 里用 `Option<Box<_>>`，避免 `WorkspaceTab` 枚举被 Clippy 判定为 variant 过大。
 - 需要稳定对齐的按钮/列使用共享常量与固定盒模型，文本长短（如“不可删”与“删除”）不能改变相邻列位置。
-- 可被分栏挤压的字段行需要响应式降级：宽屏保留完整元数据与文字操作；字段行可用宽度低于 `SCHEMA_FIELDS_COMPACT_BREAKPOINT = 620px` 时只保留单行可省略字段名，并把操作列从 `204px` 收为 `116px`（四个 `26px` 图标 + 三个 `4px` 间距），否则固定列留给正文的空间过小，类型/tag/徽标/说明会在 56px 行高里挤乱。字段名必须同时具备 `min_w_0 + max_w_full + overflow_hidden + whitespace_nowrap + text_ellipsis`；真实行、表头与 `SchemaFieldDragPreview` 共用同一宽度判定。
+- 可被分栏挤压的字段行必须做“行级自适应摘要”，不能按面板固定断点把全部行一起简化：先用窗口真实字体度量计算每行完整摘要宽度，再根据当前最大行需求决定是否将操作列从 `204px` 文字按钮缩成 `116px` 四图标；之后每行拿自己的需求与 `row_width − 100px固定 chrome − 操作列宽` 比较，放得下的短行保持完整，只有放不下的那一行才降级为单行可省略字段名（`min_w_0 + max_w_full + overflow_hidden + whitespace_nowrap + text_ellipsis`）。否则会出现面板还有大量空白却把短字段一起简化的浪费，或者拖宽面板切换操作列时整列跳变。真实行、表头与携带 `action_column_width` 的 `SchemaFieldDragPreview` 共用同一判定。
 - 需要“始终可发现”的滚动条用 `ScrollHandle + track_scroll + Scrollbar::Always`，让轨道只在有溢出时绘制；查询变化或切换分类把 offset 归零。滚动容器会裁剪溢出的焦点框/outline，记得给内边距留绘制空间。
 - 只读不换行代码的滚动句柄不会从 `whitespace_nowrap` 自动推出横向 `max_offset`；必须在内容根上给出按最长行字符数计算的显式宽高，否则滚动条看似存在但 `max_offset = 0`，既不能拖也不会滚动。需要“静止两秒后隐藏、点击/滚动再出现且按住期间不隐藏”的代码面板，不能只靠 `on_scroll` 刷新计时器（按住滑块不动时没有滚动事件）。用 `PreviewScrollbarState` 状态机（`Hidden / Visible / Dragging` + generation）配合 `ScrollbarHandle::start_drag/end_drag` 包装句柄：按下即进入 `Dragging` 并使旧计时器失效，松手生成新代次并在下一次渲染挂完整两秒计时，只有 `Visible` 且代次匹配的计时器能隐藏；隐藏时仅保留视口外侧的边槽热区，滚动条占独立 gutter，不覆盖代码。
 - 网格列宽不由弹性 grow 决定：`ColumnStyle` 首次按整表内容计算固定像素宽，表头与虚拟行共享同一宽度；拖边界只改一个列键，双击调用同一个 `auto_fit_width`。不要把当前筛选结果当自动宽度依据，否则输入筛选会跳列；新列首次出现时才自动计算，已有列保留用户选择。
