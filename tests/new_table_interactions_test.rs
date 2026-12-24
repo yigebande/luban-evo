@@ -247,21 +247,90 @@ fn preview_scrollbar_survives_hold_then_hides_two_seconds_after_release(cx: &mut
 }
 
 #[gpui_kit::test]
-fn narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestAppContext) {
+fn default_width_new_table_simplifies_only_the_row_that_does_not_fit(cx: &mut TestAppContext) {
     let workspace = IsolatedWorkspace::new();
     let (window, _app) = open_new_table_harness(cx, &workspace);
     open_new_table_tab(cx, window);
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
+        assert!(
+            window.try_find("schema-tag-0").is_some(),
+            "1100px 窗口下短字段 id 的完整摘要仍放得下，不应跟着长字段一起简化"
+        );
+        assert!(
+            window.find("schema-field-name-0").bounds().size.height <= px(20.),
+            "短字段名保持单行"
+        );
+
+        window.click("new-table-add-field-action", cx);
+        window.render_frame(cx);
+        window.input("very_long_field_name_that_should_be_ellipsized", cx);
+        window.render_frame(cx);
+        window.click("add-field-save-action", cx);
+        window.render_frame(cx);
+
         let panel = window.find("schema-fields-panel").bounds();
         assert!(
-            panel.size.width < px(620.),
-            "1100px 窗口下的默认分栏应进入紧凑字段行布局"
+            window.try_find("schema-tag-0").is_some(),
+            "超长字段所在行被简化时，其他能放下的行必须继续显示完整摘要"
+        );
+        let short_name = window.find("schema-field-name-0").bounds();
+        let short_tag = window.find("schema-tag-0").bounds();
+        assert!(
+            (short_name.top() - short_tag.top()).abs() <= px(4.),
+            "短字段的完整摘要必须保持在同一行，不能因字体宽度误差而折行"
+        );
+        assert!(
+            window.try_find("schema-tag-1").is_none(),
+            "只有放不下的超长字段行降级为仅字段名"
+        );
+        let long_name = window.find("schema-field-name-1").bounds();
+        let content_max = panel.size.width - px(100. + 116.);
+        assert!(
+            long_name.size.width <= content_max + px(1.),
+            "超长字段名必须被约束在名称列可用宽度内，实际 {:?}，上限 {:?}",
+            long_name.size.width,
+            content_max
+        );
+        assert!(
+            long_name.size.width > px(180.),
+            "操作列收缩后应为长字段名释放足够宽度"
+        );
+        assert!(
+            long_name.size.height <= px(20.),
+            "超长字段名保持单行，由省略号截断而不是换行撑乱行高"
+        );
+        assert!(long_name.right() <= panel.right() - px(120.) + px(1.));
+    })
+    .expect("window remains open");
+}
+
+#[gpui_kit::test]
+fn very_narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestAppContext) {
+    let workspace = IsolatedWorkspace::new();
+    let (window, _app) = open_new_table_harness(cx, &workspace);
+    open_new_table_tab(cx, window);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let handle = window.find("new-table-split-handle").bounds();
+        let start = point(handle.left() + px(4.), handle.top() + px(120.));
+        let destination = point(start.x - px(240.), start.y);
+        window.pointer_move(start, None, cx);
+        window.pointer_down(start, MouseButton::Left, cx);
+        window.pointer_move(destination, Some(MouseButton::Left), cx);
+        window.pointer_up(destination, MouseButton::Left, cx);
+        window.render_frame(cx);
+
+        let panel = window.find("schema-fields-panel").bounds();
+        assert!(
+            panel.size.width <= px(365.),
+            "把分栏拖到最左后字段面板应缩到最小宽度"
         );
         assert!(
             window.try_find("schema-tag-0").is_none(),
-            "紧凑态只保留字段名，不再渲染类型 tag 等次级信息"
+            "极窄宽度下连短字段也只能保留名字"
         );
         assert!(window.find("schema-field-name-0").bounds().size.height <= px(20.));
 
@@ -275,7 +344,7 @@ fn narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestAppCon
         let panel = window.find("schema-fields-panel").bounds();
         assert!(window.try_find("schema-tag-1").is_none());
         let long_name = window.find("schema-field-name-1").bounds();
-        let content_max = panel.size.width - px(24. + 24. + 50. + 116.);
+        let content_max = panel.size.width - px(100. + 116.);
         assert!(
             long_name.size.width <= content_max + px(1.),
             "超长字段名必须被约束在名称列可用宽度内，实际 {:?}，上限 {:?}",
@@ -284,13 +353,10 @@ fn narrow_new_table_field_row_shows_only_the_ellipsized_name(cx: &mut TestAppCon
         );
         assert!(
             long_name.size.width > px(100.),
-            "紧凑操作列应给字段名留出足够的可读空间"
+            "极窄行也应给字段名保留基本可读宽度"
         );
-        assert!(
-            long_name.size.height <= px(20.),
-            "超长字段名保持单行，由省略号截断而不是换行撑乱行高"
-        );
-        assert!(long_name.right() <= panel.right() - px(140.) + px(1.));
+        assert!(long_name.size.height <= px(20.));
+        assert!(long_name.right() <= panel.right() - px(120.) + px(1.));
     })
     .expect("window remains open");
 }
