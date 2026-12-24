@@ -25,7 +25,7 @@
 
 `WorkspaceTab::{Table(TableTabState), Studio}` 构成工作区。
 
-- 每张表一个标签，`表结构` 只是同一标签内的二级视图，图标随视图变化；对象与枚举库是独立 Studio 标签，不占表标签。`Ctrl+N` 新建的是额外草稿标签：`TableTabState.table = NEW_TABLE_KEY`、`view = Schema`，显示名“新建配置表”，`new_table: Option<Box<NewTableEditorState>>` 保存五个元数据输入与预览滚动句柄，字段仍在 `schema_drafts[NEW_TABLE_KEY]`。同一时刻只复用这一个新表草稿标签。
+- 每张表一个标签，`表结构` 只是同一标签内的二级视图，图标随视图变化；对象与枚举库是独立 Studio 标签，不占表标签。`Ctrl+N` 新建的是额外草稿标签：`TableTabState.table = NEW_TABLE_KEY`、`view = Schema`，显示名“新建配置表”，`new_table: Option<Box<NewTableEditorState>>` 保存五个元数据输入、左右分栏的左宽偏好与预览滚动句柄，字段仍在 `schema_drafts[NEW_TABLE_KEY]`。同一时刻只复用这一个新表草稿标签。
 - `TableTabState` 保存表名、视图、排序、快速筛选原文、选中主键、焦点字段、选区、`BTreeMap<col_name, ColumnStyle>`、行级 UndoStack（Box 降低枚举体积）、`UniformListScrollHandle`、横向 `ScrollHandle` 与新表编辑状态；`NewTableEditorState` 也以 Box 存储，避免撑大 `WorkspaceTab` 枚举。切换标签前保存，回来时恢复全部状态；新表标签切换回来保留元数据、字段草稿与预览滚动位置。真实表已有滚动偏移优先保留，否则把选中行居中；列宽与对齐只在当前会话、按标签保存。
 - 从侧栏点表复用已有标签；关闭当前标签切相邻标签，没有表标签时回 Studio；`last_table` 记录最近配置表，`Ctrl+B` 从 Studio 返回时优先它。
 - 重命名表时 `retarget_table_tab` 同步标签 key、活动视图与结构草稿 key，并清该表历史；删除表用 `remove_table_tabs` 移除视图。
