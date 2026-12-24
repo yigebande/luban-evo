@@ -9,7 +9,7 @@
 ### 顶层字段使用显式草稿
 
 - `schema_drafts: BTreeMap<表名, TableSchemaDraft>` 保存当前会话的草稿；`original_fields` 是最近已保存底稿，`fields` 是待提交字段。只有二者不同才算 dirty。
-- 顶层字段的新增、编辑、删除、拖动/↑↓ 排序都只改草稿，不写 proto 或 SQLite。页头出现 `未保存`，标签显示草稿圆点，`保存` / `重置` 才可用。
+- 顶层字段的新增、编辑、删除、拖动排序都只改草稿，不写 proto 或 SQLite。页头出现 `未保存`，标签显示草稿圆点，`保存` / `重置` 才可用。
 - `保存` 把整份字段列表交给 `ProtoWorkspace::replace_table_fields`，再走一次 `WorkspaceDbMigration::RebuildTable`；改名、类型变化、删除、新增、重排可在一次草稿中混合并原子提交。无改动时按钮禁用。
 - `重置` 恢复底稿；`返回数据` 不保存也不丢弃草稿，重新进入仍可继续。关闭表标签只关视图，本会话内草稿仍在；退出应用即丢失。
 - 数据页 `数据 → 添加字段…` 仍是立即提交入口；若目标表已有未保存结构草稿，会切回表结构页并把新增纳入同一草稿，避免覆盖。
@@ -20,10 +20,10 @@
 
 ### 字段行、排序与操作列
 
-- 左侧“顺序”徽标是当前展示位置；字段名后的 `#N` 是 Protobuf 字段编号/tag，悬停提示其含义。重排和改名不改 `#N`，草稿新增字段取当前最大编号 + 1。
+- 左侧“顺序”徽标是当前展示位置；列表行不再展示 Protobuf 字段编号 `#N`（编号仍保存在模型与编辑弹窗中）。重排和改名不改 `#N`，草稿新增字段取当前最大编号 + 1。
 - 整行可拖动：`SchemaFieldDragPayload` / `SchemaFieldDragPreview` 与真实行同宽同高，浮层跟随指针；被拖行在原槽位淡化，其他行实时让位。越过目标行中线就改草稿，松手只清拖动状态。
 - 行高固定 `SCHEMA_ROW_HEIGHT = 56`。`changed_row_offsets` 按交换前后索引计算 `(old_index - new_index) * 56`，每行以 `210ms ease_in_out` 从旧槽位滑到新槽位；`↑` / `↓` 复用同一重排与动画。
-- 字段摘要采用行级自适应，禁止再用固定 `620px` 面板阈值一刀切所有行。`schema_field_full_metadata_width` 用窗口真实文本度量计算字段名（12.5px SEMIBOLD）、类型（11px）、`#N`（10.5px）、徽标文字（10.5px + 16px 标签 padding）与导出文本（10px）宽度，加上摘要项间距 `3×8px`、徽标间距 `4px` 和安全余量 `8px`。面板先取所有字段需求的最大值：只有 `row_width ≥ 100px 固定 chrome + SCHEMA_ACTION_COLUMN_WIDTH 204 + max_requirement` 时使用文字操作列（26px 上移 + 26px 下移 + 64px 编辑 + 76px 删除 + 3×4px 间距）；否则整列统一缩为 `SCHEMA_COMPACT_ACTION_COLUMN_WIDTH = 116` 的四个带提示图标，先释放 88px 正文。之后每一行独立判断 `requirement ≤ row_width − 100 − action_column_width`：放得下的行保留完整 name/type/tag/badges/desc；放不下的那一行才降级为仅字段名并用 `min_w_0 + max_w_full + overflow_hidden + whitespace_nowrap + text_ellipsis` 单行省略。这样 `580px` 面板里的 `id` 仍完整显示，同一面板中的超长字段只简化自己；拖动浮层携带相同的 `action_column_width` 并复用同一行级判定。
+- 字段摘要采用行级自适应，禁止用固定面板阈值一刀切所有行。红框确认的冗余已从字段行删除：不再显示 `#N`、导出前的“导出”文字、`↑/↓` 行内排序按钮和表头“操作”标题；`c,s` 直接以弱化文本显示。`schema_field_full_metadata_width` 用窗口真实文本度量计算字段名（12.5px SEMIBOLD）、类型（11px）、徽标文字（10.5px + 16px 标签 padding）与导出文本 `c,s`（10px），加摘要项间距 `2×8px`、徽标间距 `4px` 和余量 `8px`。操作列宽：`SCHEMA_ACTION_COLUMN_WIDTH = 144`（64px 编辑 + 76px 删除 + 4px 间距）；`SCHEMA_COMPACT_ACTION_COLUMN_WIDTH = 56`（编辑/删除两个 26px 带提示图标 + 4px 间距）。面板取所有字段需求最大值，只有 `row_width ≥ 100px chrome + 144 + max_requirement` 时使用文字操作列，否则整列缩为 56px 图标以释放 88px 正文；之后逐行独立比较 `requirement ≤ row_width − 100 − action_column_width`，放得下保持完整 name/type/badges/desc，只有放不下的行才降级为可单行省略的仅字段名。拖动浮层携带相同 `action_column_width` 与行级判定。
 - 编辑弹窗预填当前字段；主键类型 chip 锁定，主键/自增身份由模型与后端再次保护。类型真正改变时，FieldForm 内即时显示“仅该字段会被重置”的琥珀色警告。删除确认在草稿模式写“从草稿移除 / 保存后删除”，按钮为“移除”。
 
 ## 共享字段表单 `FieldForm`
@@ -50,7 +50,7 @@
 ### 固定几何与锚定菜单
 
 - 独立字段弹窗固定 `1000×640`（外层仍受视口 92% 限制）；左侧公共信息固定 `440px`。枚举/对象/引用右栏 `flex_1 + h_full`，边框与面积稳定；基本类型右栏改为不占满高度的 420px 紧凑容器，不再制造大灰盒。新表/值对象里的内嵌 FieldForm `standalone=false`，主行固定 `280px`；引用搜索使用较矮的 `80px` 内嵌视口，独立引用结果视口为 `184px`。
-- 新建配置表不再是弹窗，而是 `ui/new_table.rs` 的草稿标签：五个元数据输入纵向同宽对齐并带稳定元素 ID，字段增改删/拖放复用哨兵 `TableSchemaDraft` 与 `render_schema_fields_panel`。中间 8px 分隔条通过 `resolve_new_table_split` / `ResizeTarget::NewTableSplit` 调整左右宽度（左最小360、预览最小320），左宽随标签保存；右侧拉宽挤压左侧时，共享字段面板按每行实际测量宽度独立决定是否简化为仅名称，短字段尽量保持完整摘要，只有放不下的那一行才隐藏类型/`#N`/徽标/说明并对超长名称单行省略，不会因一个长字段把所有行一起简化。`render_new_table_preview` 与写盘同源；`preview_code_canvas_size` 显式按最长行字符数×7px 与行数×19px 建内容画布，避免 `ScrollHandle.max_offset` 为 0。代码滚动条放在视口外 14px 右/底边槽，不盖代码。`PreviewScrollbarState` 以 `Hidden / Visible / Dragging + generation` 管理状态：`PreviewScrollbarHandle` 实现 `ScrollbarHandle::start_drag/end_drag`，按住滑块后切到 `Dragging` 并使旧计时器代次失效，因此按住超过两秒也不会隐藏；松手进入新 `Visible` 代次，渲染时同步启动完整两秒计时，旧代次不能提前隐藏。`on_scroll`/点击隐藏后的边槽热区调用 `reveal_new_table_scrollbars`，拖动中滚动只刷新代次不切离 `Dragging`。基础信息卡片不再用透明背景兄弟层；container 自身的 `on_mouse_down` 检查 `!window.default_prevented()`，输入框先在冒泡路径中聚焦并 `prevent_default`，只有空白/标签点击才 `window.blur`，保证失焦后所有输入框可再次点击输入。保存成功后当前标签原地转真实表。
+- 新建配置表不再是弹窗，而是 `ui/new_table.rs` 的草稿标签：五个元数据输入纵向同宽对齐并带稳定元素 ID，字段增改删/拖放复用哨兵 `TableSchemaDraft` 与 `render_schema_fields_panel`。中间 8px 分隔条通过 `resolve_new_table_split` / `ResizeTarget::NewTableSplit` 调整左右宽度（左最小360、预览最小320），左宽随标签保存；右侧拉宽挤压左侧时，共享字段面板按每行实际测量宽度独立决定是否简化为仅名称，短字段尽量保持完整摘要，只有放不下的那一行才隐藏类型/徽标/说明并对超长名称单行省略，不会因一个长字段把所有行一起简化。`render_new_table_preview` 与写盘同源；`preview_code_canvas_size` 显式按最长行字符数×7px 与行数×19px 建内容画布，避免 `ScrollHandle.max_offset` 为 0。代码滚动条放在视口外 14px 右/底边槽，不盖代码。`PreviewScrollbarState` 以 `Hidden / Visible / Dragging + generation` 管理状态：`PreviewScrollbarHandle` 实现 `ScrollbarHandle::start_drag/end_drag`，按住滑块后切到 `Dragging` 并使旧计时器代次失效，因此按住超过两秒也不会隐藏；松手进入新 `Visible` 代次，渲染时同步启动完整两秒计时，旧代次不能提前隐藏。`on_scroll`/点击隐藏后的边槽热区调用 `reveal_new_table_scrollbars`，拖动中滚动只刷新代次不切离 `Dragging`。基础信息卡片不再用透明背景兄弟层；container 自身的 `on_mouse_down` 检查 `!window.default_prevented()`，输入框先在冒泡路径中聚焦并 `prevent_default`，只有空白/标签点击才 `window.blur`，保证失焦后所有输入框可再次点击输入。保存成功后当前标签原地转真实表。
 - 标签列宽 `44px`、类型/字段名控件宽 `190px`，字段名与类型选择器共用左缘与宽度。类型菜单用 `gpui_kit::base::Popup` 延迟绘制并锚定到**选择器本身**，`TopLeft + 6px`，与选择框同宽同左缘；它是浮层，不参与表单高度计算。
 - 列表长结果与引用条件区都在固定右栏内部滚动。普通结果列表常驻滚动条只在溢出时出现；滚动的是结果视口，不是弹窗。
 
@@ -76,4 +76,4 @@ Studio 的值对象字段树按每一层自己的顺序显示序号徽标，枚�
 - `src/ui/field_form.rs` 单测：匹配优先级、大小写与声明顺序、四分类与列表组合。
 - `tests/field_management_test.rs`：混合草稿一次保存、主键守卫、声明顺序与编号分离；`tests/nested_types_test.rs`：递归往返和即时编辑。
 - 手工回归应确认：未点保存时 proto 字节不变；保存失败草稿仍在；切换类型时弹窗边界不变；长结果可滚且滚轮不带动外层。
-- `tests/new_table_interactions_test.rs` 用 `gpui_kit::test` 无头真实窗口事件覆盖：点击基础信息空白失焦后重新聚焦并输入；滚动条按住超过两秒仍可见、松手后 1.5 秒仍可见、满两秒隐藏、点击边槽恢复；默认宽度下添加超长字段后只有长行降级、短 `id` 行仍完整，拖动分隔条到最左后短行才单行省略且长字段不越出名称列，默认宽屏仍保留完整元数据。测试使用隔离复制的 `protobuf/` 与临时 SQLite。
+- `tests/new_table_interactions_test.rs` 用 `gpui_kit::test` 无头真实窗口事件覆盖：点击基础信息空白失焦后重新聚焦并输入；滚动条按住超过两秒仍可见、松手后 1.5 秒仍可见、满两秒隐藏、点击边槽恢复；默认宽度下添加超长字段后只有长行降级、短 `id` 行仍完整；删除箭头/编号/导出前缀后把分隔条拖到最左（面板约 358px），短 `id` 行仍可完整显示，超长字段行则单行省略且不越出名称列；默认宽屏保留完整元数据。测试使用隔离复制的 `protobuf/` 与临时 SQLite。
