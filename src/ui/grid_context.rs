@@ -268,16 +268,12 @@ impl LubanEvoApp {
         };
         let resolved = next_grid_context_selection(self.grid_selection.as_ref(), target);
         if self.grid_selection.as_ref() != Some(&resolved) {
-            let inspector_was_open = self.inspector_open;
-            let real_target = self.grid_slot_row(resolved.focus.slot).is_some();
             match target {
                 GridContextTarget::Row { slot } => self.click_grid_row(slot, false, cx),
                 GridContextTarget::Cell { slot, column } => {
                     self.click_grid_cell(slot, column, false, cx)
                 }
             }
-            // 右键只改变选区，不顺带展开属性抽屉；已有抽屉在真实数据行上保持原状。
-            self.inspector_open = inspector_was_open && real_target;
         }
 
         self.open_menu = None;
@@ -447,6 +443,39 @@ impl LubanEvoApp {
             }));
         }
 
+        let mut move_items: Vec<AnyElement> = Vec::new();
+        if rows {
+            let move_disabled = !has_real_rows;
+            let mut move_up = menu_item(
+                "ctx-grid-move-up",
+                "上移一行",
+                Some("↑"),
+                false,
+                move_disabled,
+                p,
+            );
+            let mut move_down = menu_item(
+                "ctx-grid-move-down",
+                "下移一行",
+                Some("↓"),
+                false,
+                move_disabled,
+                p,
+            );
+            if !move_disabled {
+                move_up = move_up.on_click(cx.listener(|this, _, _, cx| {
+                    this.grid_context_menu = None;
+                    this.move_selected_row(-1, cx);
+                }));
+                move_down = move_down.on_click(cx.listener(|this, _, _, cx| {
+                    this.grid_context_menu = None;
+                    this.move_selected_row(1, cx);
+                }));
+            }
+            move_items.push(move_up.into_any_element());
+            move_items.push(move_down.into_any_element());
+        }
+
         let delete_label = if rows { "删除行" } else { "清空单元格" };
         let delete_hint = if cell_cut_has_primary_key {
             "含主键"
@@ -500,6 +529,7 @@ impl LubanEvoApp {
             .child(copy_item)
             .child(cut_item)
             .child(paste_item)
+            .children(move_items)
             .child(menu_divider(p))
             .child(delete_item)
             .child(div().h(px(4.)));

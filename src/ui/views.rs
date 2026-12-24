@@ -21,6 +21,7 @@ use super::commands::AppCommand;
 use super::components::{Button, CODE_FONT, TextTooltip, UI_FONT, icon, popover_shadow};
 use super::field_form::{describe_editable_type, describe_schema_type, ranked_type_matches};
 use super::grid_context::GridContextTarget;
+use super::grid_layout::{ColumnAlign, RESIZE_HANDLE_WIDTH, ROW_HEADER_WIDTH, ResizeTarget};
 use super::grid_ops::{
     GRID_ROW_HEIGHT, GridCellPos, GridRangeDragPayload, GridSelectionDragPreview,
     GridSelectionMode, GridSlot,
@@ -185,41 +186,59 @@ fn export_dropdown_menu(
 #[derive(Clone)]
 struct ColumnLayout {
     col: GridColumn,
-    min_width: f32,
-    grow: f32,
+    width: f32,
     numeric: bool,
+    align: ColumnAlign,
 }
 
 impl ColumnLayout {
-    fn from_column(col: &GridColumn) -> Self {
-        let min_width = match col.label.as_str() {
-            "name" => 158.0,
-            "description" => 220.0,
-            _ if col.primary_key => 88.0,
-            _ if matches!(col.kind, GridKind::List(_)) => 180.0,
-            _ if matches!(col.kind, GridKind::Leaf(LeafKind::Enum(_))) => 126.0,
-            _ if matches!(col.kind, GridKind::Leaf(LeafKind::Ref(_))) => 140.0,
-            _ => 132.0,
-        };
-        let grow = match col.label.as_str() {
-            "name" => 1.2,
-            "description" => 2.0,
-            _ if col.primary_key => 0.0,
-            _ if matches!(col.kind, GridKind::List(_)) => 1.4,
-            _ if matches!(col.kind, GridKind::Leaf(LeafKind::Enum(_))) => 0.9,
-            _ => 1.1,
-        };
+    fn from_column(
+        col: &GridColumn,
+        style: Option<&super::grid_layout::ColumnStyle>,
+        rows: &[JsonValue],
+        display_names: &std::collections::BTreeMap<
+            String,
+            std::collections::BTreeMap<String, String>,
+        >,
+    ) -> Self {
         let numeric = matches!(
             &col.kind,
             GridKind::Leaf(LeafKind::Scalar(scalar)) if scalar.is_numeric()
         );
         Self {
             col: col.clone(),
-            min_width,
-            grow,
+            width: style
+                .map(|style| style.width)
+                .unwrap_or_else(|| super::grid_layout::auto_fit_width(col, rows, display_names)),
             numeric,
+            align: style
+                .map(|style| style.align)
+                .unwrap_or_else(|| super::grid_layout::default_column_align(col)),
         }
     }
+}
+
+fn inspector_resize_handle(
+    start_width: f32,
+    p: Palette,
+    cx: &mut Context<LubanEvoApp>,
+) -> AnyElement {
+    div()
+        .id("inspector-resize-handle")
+        .absolute()
+        .left_0()
+        .top_0()
+        .bottom_0()
+        .w(px(RESIZE_HANDLE_WIDTH))
+        .cursor(CursorStyle::ResizeLeftRight)
+        .hover(move |style| style.bg(p.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event, _, cx| {
+                this.begin_resize(ResizeTarget::Inspector, start_width, event, cx)
+            }),
+        )
+        .into_any_element()
 }
 
 fn icon_action(
@@ -366,9 +385,17 @@ impl LubanEvoApp {
         let layout: Vec<ColumnLayout> = self
             .grid_columns
             .iter()
-            .map(ColumnLayout::from_column)
+            .map(|column| {
+                ColumnLayout::from_column(
+                    column,
+                    self.column_styles.get(&column.col_name),
+                    &self.all_rows,
+                    &self.display_names,
+                )
+            })
             .collect();
-        let total_min_width = 40.0 + layout.iter().map(|column| column.min_width).sum::<f32>();
+        let total_min_width =
+            ROW_HEADER_WIDTH + layout.iter().map(|column| column.width).sum::<f32>();
         let row_count = self.visible_row_count();
         let fill_rows = (((f32::from(window.viewport_size().height) - 230.).max(0.)
             / GRID_ROW_HEIGHT)
@@ -665,6 +692,67 @@ impl LubanEvoApp {
                     }));
             }
 
+            let align = spec.align;
+            let align_col = col.col_name.clone();
+            let alignment_button = div()
+                .id(SharedString::from(format!("col-align-{}", col.col_name)))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(20.))
+                .h(px(20.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |style| style.bg(p.hover))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| TextTooltip {
+                        text: align.tooltip(),
+                    })
+                    .into()
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.cycle_column_alignment(&align_col, cx);
+                }))
+                .child(icon(align.icon(), 12., p.muted));
+
+            let resize_col = col.col_name.clone();
+            let resize_start = spec.width;
+            let fit_col = col.col_name.clone();
+            let resize_handle = div()
+                .id(SharedString::from(format!("col-resize-{}", col.col_name)))
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .w(px(RESIZE_HANDLE_WIDTH))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .hover(move |style| style.bg(p.accent))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event, _, cx| {
+                        this.begin_resize(
+                            ResizeTarget::Column(resize_col.clone()),
+                            resize_start,
+                            event,
+                            cx,
+                        )
+                    }),
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.click_count() >= 2 {
+                        this.auto_fit_column(&fit_col);
+                        cx.notify();
+                    }
+                }))
+                .tooltip(|_, cx| {
+                    cx.new(|_| TextTooltip {
+                        text: "拖动调整列宽 · 双击按内容适配",
+                    })
+                    .into()
+                });
+
             let (ebg, efg) = export_colors(&p, col.export);
             let table_for_export = table_name.clone();
             let path_for_export = col.path.clone();
@@ -722,9 +810,9 @@ impl LubanEvoApp {
 
             header_row = header_row.child(
                 div()
-                    .w(px(spec.min_width))
-                    .flex_grow(spec.grow)
-                    .flex_shrink(0.)
+                    .relative()
+                    .w(px(spec.width))
+                    .flex_none()
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -733,7 +821,17 @@ impl LubanEvoApp {
                     .h_full()
                     .border_r_1()
                     .border_color(p.border)
-                    .child(title)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(1.))
+                            .min_w_0()
+                            .w_full()
+                            .child(div().flex().flex_1().min_w_0().child(title))
+                            .child(alignment_button),
+                    )
                     .child(
                         div()
                             .flex()
@@ -752,9 +850,16 @@ impl LubanEvoApp {
                                     .child(col.type_label()),
                             )
                             .child(export_control),
-                    ),
+                    )
+                    .child(resize_handle),
             );
         }
+        header_row = header_row.child(div().flex_1().min_w(px(8.)).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.clear_selection_on_blank_click(window, cx);
+            }),
+        ));
 
         // ---------------- 行：GPUI 虚拟列表，仅构建可见区 ----------------
         let body: AnyElement =
@@ -846,7 +951,9 @@ impl LubanEvoApp {
                 .into_any_element()
             };
 
+        let hscroll = self.grid_hscroll.clone();
         let grid = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -866,6 +973,7 @@ impl LubanEvoApp {
                     .min_h_0()
                     .w_full()
                     .overflow_x_scroll()
+                    .track_scroll(&hscroll)
                     .child(
                         div()
                             .flex()
@@ -877,9 +985,23 @@ impl LubanEvoApp {
                             .child(header_row)
                             .child(body),
                     ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(px(10.))
+                    .child(
+                        Scrollbar::new(&hscroll)
+                            .id("table-hscrollbar")
+                            .axis(ScrollbarAxis::Horizontal)
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
             );
 
-        let selection_bar = self.render_grid_selection_bar(p, cx);
         div()
             .flex()
             .flex_col()
@@ -892,70 +1014,8 @@ impl LubanEvoApp {
             .gap_2()
             .child(title_row)
             .child(filter_row)
-            .when_some(selection_bar, |el, bar| el.child(bar))
             .child(grid)
             .into_any_element()
-    }
-
-    fn render_grid_selection_bar(
-        &mut self,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let selection = self.grid_selection.clone()?;
-        let label = self.selection_summary(&selection);
-        let clipboard_label = self.grid_clipboard.as_ref().map(|clip| clip.label());
-        let rows = selection.mode == GridSelectionMode::Rows;
-        let mut bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .min_h(px(30.))
-            .px_1()
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(p.accent_text)
-                    .child(label),
-            )
-            .when_some(clipboard_label, |el, clip| {
-                el.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(p.muted)
-                        .child(format!("剪贴板：{clip}")),
-                )
-            });
-        if rows {
-            bar = bar.child(
-                div()
-                    .ml_auto()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("grid-selection-move-up")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(IconName::ArrowUp)
-                            .label("上移")
-                            .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(-1, cx))),
-                    )
-                    .child(
-                        Button::new("grid-selection-move-down")
-                            .ghost()
-                            .small()
-                            .compact()
-                            .icon(IconName::ArrowDown)
-                            .label("下移")
-                            .on_click(cx.listener(|this, _, _, cx| this.move_selected_row(1, cx))),
-                    ),
-            );
-        }
-        Some(bar.into_any_element())
     }
 
     fn render_grid_row(
@@ -987,7 +1047,9 @@ impl LubanEvoApp {
         let row_in_range = self.grid_selection.as_ref().is_some_and(|selection| {
             selection.mode == GridSelectionMode::Rows && selection.contains_cell(row_index, 0)
         });
-        let bg = if is_selected || row_in_range {
+        // `selected_pk` 只表示属性面板当前展示的行；整行蓝色底只属于 `Rows` 选区。
+        // 单元格选择时仅高亮真实命中的单元格，避免首行看起来被“整行选中”。
+        let bg = if row_in_range {
             p.selected
         } else if row_index % 2 == 1 {
             p.row_alt
@@ -998,11 +1060,7 @@ impl LubanEvoApp {
             .editing
             .as_ref()
             .map(|edit| (edit.pk.clone(), edit.col_name.clone(), edit.input.clone()));
-        let hover_bg = if is_selected || row_in_range {
-            p.selected
-        } else {
-            p.hover
-        };
+        let hover_bg = if row_in_range { p.selected } else { p.hover };
 
         let mut row_el = div()
             .id(SharedString::from(format!("row-{row_index}")))
@@ -1017,7 +1075,7 @@ impl LubanEvoApp {
             .border_b_1()
             .border_color(p.border)
             .hover(move |style| style.bg(hover_bg))
-            .when(is_selected || row_in_range, |el| {
+            .when(row_in_range, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1032,7 +1090,7 @@ impl LubanEvoApp {
         row_el = row_el.child(
             div()
                 .id(SharedString::from(format!("rowidx-{row_index}")))
-                .w(px(40.))
+                .w(px(ROW_HEADER_WIDTH))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -1083,9 +1141,8 @@ impl LubanEvoApp {
                 let input = edit_key.as_ref().unwrap().2.clone();
                 row_el = row_el.child(
                     div()
-                        .w(px(spec.min_width))
-                        .flex_grow(spec.grow)
-                        .flex_shrink(0.)
+                        .w(px(spec.width))
+                        .flex_none()
                         .flex()
                         .items_center()
                         .px(px(4.))
@@ -1139,9 +1196,8 @@ impl LubanEvoApp {
             };
             let cell = div()
                 .id(SharedString::from(format!("cell-{row_index}-{col_index}")))
-                .w(px(spec.min_width))
-                .flex_grow(spec.grow)
-                .flex_shrink(0.)
+                .w(px(spec.width))
+                .flex_none()
                 .flex()
                 .items_center()
                 .px_2()
@@ -1159,12 +1215,7 @@ impl LubanEvoApp {
                     cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                         // 与电子表格一致：按下左键就建立当前单元格 / 范围锚点，拖动只负责扩展。
                         let extend = event.modifiers.shift;
-                        let inspector_was_open = this.inspector_open;
                         this.click_grid_cell(row_index, col_index, extend, cx);
-                        if !inspector_was_open {
-                            // 等松手确认是单击后再展开属性抽屉；拖选期间保持网格宽度稳定。
-                            this.inspector_open = false;
-                        }
                     }),
                 )
                 .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
@@ -1224,7 +1275,6 @@ impl LubanEvoApp {
                     this.click_grid_cell(row_index, col_index, extend, cx);
                     if !extend && this.selected_pk.is_some() {
                         this.focus_field = focus;
-                        this.inspector_open = true;
                         cx.notify();
                     }
                 }))
@@ -1271,11 +1321,7 @@ impl LubanEvoApp {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .text_align(if spec.numeric {
-                            TextAlign::Right
-                        } else {
-                            TextAlign::Left
-                        })
+                        .text_align(spec.align.text_align())
                         .text_size(px(12.))
                         .font_family(if use_mono { CODE_FONT } else { UI_FONT })
                         .text_color(if text.is_empty() { p.muted } else { text_color })
@@ -1294,10 +1340,9 @@ impl LubanEvoApp {
                 )
                 .anchor(Anchor::TopLeft)
                 .offset(px(2.))
-                .w(px(spec.min_width))
+                .w(px(spec.width))
                 .h_full()
-                .flex_grow(spec.grow)
-                .flex_shrink(0.)
+                .flex_none()
                 .content(dropdown)
                 .into_any_element()
             } else {
@@ -1305,6 +1350,12 @@ impl LubanEvoApp {
             };
             row_el = row_el.child(cell);
         }
+        row_el = row_el.child(div().flex_1().min_w(px(8.)).h_full().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.clear_selection_on_blank_click(window, cx);
+            }),
+        ));
         row_el.into_any_element()
     }
 
@@ -1341,7 +1392,7 @@ impl LubanEvoApp {
         row_el = row_el.child(
             div()
                 .id(SharedString::from(format!("blank-rowidx-{slot_index}")))
-                .w(px(40.))
+                .w(px(ROW_HEADER_WIDTH))
                 .flex_none()
                 .flex()
                 .items_center()
@@ -1379,9 +1430,8 @@ impl LubanEvoApp {
                     .id(SharedString::from(format!(
                         "blank-cell-{slot_index}-{col_index}"
                     )))
-                    .w(px(spec.min_width))
-                    .flex_grow(spec.grow)
-                    .flex_shrink(0.)
+                    .w(px(spec.width))
+                    .flex_none()
                     .h_full()
                     .border_r_1()
                     .border_color(p.border)
@@ -1443,6 +1493,12 @@ impl LubanEvoApp {
                     )),
             );
         }
+        row_el = row_el.child(div().flex_1().min_w(px(8.)).h_full().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.clear_selection_on_blank_click(window, cx);
+            }),
+        ));
         row_el.into_any_element()
     }
 
@@ -2376,14 +2432,85 @@ impl LubanEvoApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = self.palette;
-        let Some(table) = self.active_table_schema() else {
-            return div().into_any_element();
-        };
-        let Some(selected_pk) = self.selected_pk.clone() else {
-            return div().into_any_element();
-        };
-        let Some(row) = self.find_row(&table, &selected_pk).cloned() else {
-            return div().into_any_element();
+        let inspector_width = self.inspector_width;
+        let resolved = self.active_table_schema().and_then(|table| {
+            let selected_pk = self.selected_pk.clone()?;
+            let row = self.find_row(&table, &selected_pk)?.clone();
+            Some((table, selected_pk, row))
+        });
+        let Some((table, selected_pk, row)) = resolved else {
+            return div()
+                .relative()
+                .flex()
+                .flex_col()
+                .w(px(inspector_width))
+                .flex_none()
+                .h_full()
+                .bg(p.panel)
+                .border_l_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.clear_selection_on_blank_click(window, cx);
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py(px(10.))
+                        .flex_none()
+                        .border_b_1()
+                        .border_color(p.border)
+                        .child(icon(IconName::PanelRight, 14., p.muted))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(12.5))
+                                .text_color(p.text)
+                                .child("属性"),
+                        )
+                        .child(div().text_size(px(10.5)).text_color(p.muted).child("未选择行")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_6()
+                        .child(icon(IconName::PanelRight, 24., p.muted))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text2)
+                                .child("选择一行查看属性"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(p.muted)
+                                .text_align(TextAlign::Center)
+                                .child("点击网格单元格即可在这里查看和编辑；点击空白区域或按 Esc 可取消选择。"),
+                        ),
+                )
+                .child(inspector_resize_handle(inspector_width, p, cx))
+                .into_any_element();
         };
         self.sync_inspector_edits(&table, &row, &selected_pk, window, cx);
         let title_name = row
@@ -2598,6 +2725,9 @@ impl LubanEvoApp {
                                     }),
                             )
                             .child(icon(IconName::ChevronsUpDown, 13., p.muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.toggle_inspector_enum_dropdown(&row_pk, &row_path, window, cx);
                             })),
@@ -2724,6 +2854,9 @@ impl LubanEvoApp {
                                                     .text_color(p.muted)
                                                     .child(number.to_string()),
                                             )
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this.commit_cell_value(
                                                     &opt_pk,
@@ -2959,6 +3092,9 @@ impl LubanEvoApp {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(p.hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.jump_to_row(&source_table, &source_pk, window, cx);
                         }))
@@ -2997,6 +3133,13 @@ impl LubanEvoApp {
             }
         }
         body = body.child(back);
+        // 内容较短时，剩余空白由这个流式槽位承接；点它只失焦并退出选区，不会挡住上方输入框与按钮。
+        body = body.child(div().flex_1().min_h(px(24.)).w_full().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.clear_selection_on_blank_click(window, cx);
+            }),
+        ));
 
         let pk_for_delete = selected_pk.clone();
         let can_delete = backlinks.is_empty();
@@ -3024,14 +3167,21 @@ impl LubanEvoApp {
             .flex_none()
             .border_t_1()
             .border_color(p.border)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.clear_selection_on_blank_click(window, cx);
+                }),
+            )
             .child(delete_btn.on_click(cx.listener(move |this, _, _, cx| {
                 this.delete_current_row(&pk_for_delete, cx);
             })));
 
         div()
+            .relative()
             .flex()
             .flex_col()
-            .w(px(344.))
+            .w(px(inspector_width))
             .flex_none()
             .h_full()
             .bg(p.panel)
@@ -3042,13 +3192,18 @@ impl LubanEvoApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
                     .gap_2()
                     .px_3()
                     .py_2()
                     .flex_none()
                     .border_b_1()
                     .border_color(p.border)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.clear_selection_on_blank_click(window, cx);
+                        }),
+                    )
                     .child(
                         div().flex().flex_col().gap(px(1.)).min_w_0().child(
                             div()
@@ -3080,24 +3235,11 @@ impl LubanEvoApp {
                                     )
                                 }),
                         ),
-                    )
-                    .child(
-                        icon_action(
-                            "inspector-close",
-                            "关闭属性面板 · Esc",
-                            IconName::X,
-                            true,
-                            p,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.inspector_open = false;
-                            this.focus_field = None;
-                            cx.notify();
-                        })),
                     ),
             )
             .child(body)
             .child(footer)
+            .child(inspector_resize_handle(inspector_width, p, cx))
             .into_any_element()
     }
     pub(crate) fn delete_current_row(&mut self, pk: &str, cx: &mut Context<Self>) {
@@ -3127,7 +3269,6 @@ impl LubanEvoApp {
                 }
                 self.selected_pk = None;
                 self.focus_field = None;
-                self.inspector_open = false;
                 self.reload_table();
                 self.set_toast(false, format!("已从 {name} 删除 1 行（主键 {pk}）。"));
             }

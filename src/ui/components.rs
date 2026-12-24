@@ -236,6 +236,8 @@ pub fn ui_btn(
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(hover_fg));
     }
+    // 按钮自己的按下事件不冒泡到“点击卡片空白处则失焦 / 清空选区”的容器处理器。
+    el = el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
     el
 }
 
@@ -465,11 +467,13 @@ pub fn modal_card(
     div()
         .id(id)
         .occlude()
+        .relative()
         .flex()
         .flex_col()
         .w(px(width))
         // 跟随窗口高度：小屏 / 最小窗口下弹窗不超出可视区域，避免底部按钮被裁掉。
         .max_h(relative(0.92))
+        .max_w(relative(0.96))
         .bg(p.panel)
         .border_1()
         .border_color(p.border_strong)
@@ -478,13 +482,21 @@ pub fn modal_card(
         .shadow(popover_shadow(&p))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|_, _, _, cx| {
-                cx.stop_propagation();
-            }),
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
         )
         .on_click(cx.listener(|_, _, _, cx| {
             cx.stop_propagation();
         }))
+        // 透明底层只承接卡片空白处的点击；输入框和各按钮是它的后置兄弟节点，不会被这次失焦误伤。
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| window.blur(cx)),
+        )
 }
 
 #[inline(never)]

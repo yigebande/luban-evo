@@ -12,6 +12,7 @@ pub mod field_form;
 pub mod filter_builder;
 pub mod folder_actions;
 pub mod grid_context;
+pub mod grid_layout;
 pub mod grid_ops;
 pub mod inspector;
 pub mod item_editor;

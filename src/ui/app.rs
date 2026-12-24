@@ -27,6 +27,10 @@ use super::dialog::Dialog;
 use super::field_form::default_scalar_json;
 use super::folder_actions::FolderContextMenu;
 use super::grid_context::GridContextMenu;
+use super::grid_layout::{
+    ActiveResize, ColumnStyle, DEFAULT_INSPECTOR_WIDTH, DEFAULT_SIDEBAR_WIDTH, RESIZE_HANDLE_WIDTH,
+    ResizeTarget, sync_column_styles,
+};
 use super::grid_ops::{GridClipboard, GridSelection, GridSlot};
 use super::inspector::{InspectorEnumDropdown, InspectorTextEdit};
 use super::menus::TopMenu;
@@ -213,6 +217,8 @@ pub struct LubanEvoApp {
     pub(crate) tabs: Vec<WorkspaceTab>,
     pub(crate) active_tab: usize,
     pub(crate) sidebar_open: bool,
+    pub(crate) sidebar_width: f32,
+    pub(crate) inspector_width: f32,
     pub(crate) open_menu: Option<TopMenu>,
     pub(crate) sidebar: SidebarState,
     pub(crate) sidebar_filter_input: Entity<InputState>,
@@ -238,7 +244,6 @@ pub struct LubanEvoApp {
     pub(crate) sort: Option<SortSpec>,
     pub(crate) quick_filter: String,
     pub(crate) selected_pk: Option<String>,
-    pub(crate) inspector_open: bool,
     pub(crate) focus_field: Option<String>,
     pub(crate) editing: Option<CellEdit>,
     pub(crate) table_desc_edit: Option<TableDescEdit>,
@@ -260,6 +265,11 @@ pub struct LubanEvoApp {
     pub(crate) export_scope: ExportScope,
     pub(crate) undo: super::table_view::UndoStack,
     pub(crate) grid_scroll: UniformListScrollHandle,
+    pub(crate) grid_hscroll: ScrollHandle,
+    /// 列宽与列内容对齐方式；按当前表标签保存，切表后恢复。
+    pub(crate) column_styles: BTreeMap<String, ColumnStyle>,
+    /// 当前正在拖动的分栏或列边界；鼠标释放后清空。
+    pub(crate) active_resize: Option<ActiveResize>,
     /// 每次搜索输入变化递增；只有最新一次 debounce 结果可以写入 hits。
     search_epoch: u64,
     pub(crate) toast: Option<Toast>,
@@ -325,6 +335,8 @@ impl LubanEvoApp {
             tabs,
             active_tab: 0,
             sidebar_open: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            inspector_width: DEFAULT_INSPECTOR_WIDTH,
             open_menu: None,
             sidebar: SidebarState {
                 expanded: HashSet::new(),
@@ -357,7 +369,6 @@ impl LubanEvoApp {
             sort: None,
             quick_filter: String::new(),
             selected_pk: None,
-            inspector_open: false,
             focus_field: None,
             editing: None,
             table_desc_edit: None,
@@ -377,6 +388,9 @@ impl LubanEvoApp {
             export_scope: ExportScope::All,
             undo: super::table_view::UndoStack::default(),
             grid_scroll: UniformListScrollHandle::new(),
+            grid_hscroll: ScrollHandle::new(),
+            column_styles: BTreeMap::new(),
+            active_resize: None,
             search_epoch: 0,
             toast: sync_toast,
             _subs: Vec::new(),
@@ -563,7 +577,33 @@ impl LubanEvoApp {
         self.update_visible_rows(&table);
         self.refresh_backlinks();
         self.grid_columns = columns;
+        self.sync_grid_column_styles();
         self.row_counts.insert(name, self.total_rows);
+    }
+
+    pub(crate) fn sync_grid_column_styles(&mut self) {
+        sync_column_styles(
+            &mut self.column_styles,
+            &self.grid_columns,
+            &self.all_rows,
+            &self.display_names,
+        );
+    }
+
+    pub(crate) fn auto_fit_column(&mut self, col_name: &str) {
+        let Some(column) = self
+            .grid_columns
+            .iter()
+            .find(|column| column.col_name == col_name)
+            .cloned()
+        else {
+            return;
+        };
+        let width =
+            super::grid_layout::auto_fit_width(&column, &self.all_rows, &self.display_names);
+        if let Some(style) = self.column_styles.get_mut(col_name) {
+            style.width = width;
+        }
     }
 
     /// 按当前快速筛选重建可见行索引；选中行被筛掉时同步关闭检查器。
@@ -628,7 +668,6 @@ impl LubanEvoApp {
         {
             self.selected_pk = None;
             self.focus_field = None;
-            self.inspector_open = false;
             self.clear_inspector_edit_state();
             self.backlinks.clear();
         }
@@ -786,7 +825,6 @@ impl LubanEvoApp {
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self.selected_pk = Some(pk_display.to_string());
                 self.focus_field = None;
-                self.inspector_open = true;
                 self.editing = None;
                 self.table_desc_edit = None;
                 if let Some(WorkspaceTab::Table(state)) = self.tabs.get_mut(self.active_tab) {
@@ -795,7 +833,6 @@ impl LubanEvoApp {
                     state.quick_filter.clear();
                     state.selected_pk = Some(pk_display.to_string());
                     state.focus_field = None;
-                    state.inspector_open = true;
                 }
                 self.reload_table();
             } else {
@@ -806,7 +843,6 @@ impl LubanEvoApp {
                     state.quick_filter.clear();
                     state.selected_pk = Some(pk_display.to_string());
                     state.focus_field = None;
-                    state.inspector_open = true;
                 }
                 self.restore_tab_state(index, window, cx);
             }
@@ -814,7 +850,6 @@ impl LubanEvoApp {
             self.save_active_tab_state();
             let mut state = TableTabState::new(table_name);
             state.selected_pk = Some(pk_display.to_string());
-            state.inspector_open = true;
             self.tabs.push(WorkspaceTab::Table(state));
             let index = self.tabs.len() - 1;
             self.restore_tab_state(index, window, cx);
@@ -870,14 +905,13 @@ impl LubanEvoApp {
         focus_field: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.select_row_inner(pk, focus_field, true, cx);
+        self.select_row_inner(pk, focus_field, cx);
     }
 
     fn select_row_inner(
         &mut self,
         pk: String,
         focus_field: Option<String>,
-        open_inspector: bool,
         cx: &mut Context<Self>,
     ) {
         let changed = self.selected_pk.as_deref() != Some(pk.as_str());
@@ -891,16 +925,13 @@ impl LubanEvoApp {
         }
         self.selected_pk = Some(pk);
         self.focus_field = focus_field;
-        if open_inspector {
-            self.inspector_open = true;
-        }
         if changed {
             self.refresh_backlinks();
         }
         cx.notify();
     }
 
-    /// 键盘 ↑/↓ 在当前筛选结果中移动选中行；不强行打开检查器，保持用户当前的布局。
+    /// 键盘 ↑/↓ 在当前筛选结果中移动活动行；右侧属性面板常驻，布局不会随选择变化。
     pub(crate) fn move_row_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(table) = self.active_table_schema() else {
             return;
@@ -940,9 +971,36 @@ impl LubanEvoApp {
             focus: super::grid_ops::GridCellPos { slot, column: 0 },
             mode: super::grid_ops::GridSelectionMode::Rows,
         });
-        self.select_row_inner(pk, None, self.inspector_open, cx);
+        self.select_row_inner(pk, None, cx);
         self.grid_scroll
             .scroll_to_item(slot, ScrollStrategy::Nearest);
+    }
+
+    /// 清空当前网格选区与属性面板中展示的行，使“未选中任何单元格”成为可恢复状态。
+    pub(crate) fn clear_grid_selection(&mut self, cx: &mut Context<Self>) {
+        if self.grid_selection.is_none() && self.selected_pk.is_none() {
+            return;
+        }
+        if !self.flush_pending_edits(cx) {
+            return;
+        }
+        self.grid_selection = None;
+        self.selected_pk = None;
+        self.focus_field = None;
+        self.editing = None;
+        self.clear_inspector_edit_state();
+        self.backlinks.clear();
+        cx.notify();
+    }
+
+    /// 点击无业务含义的空白区域：先让输入框失焦并提交 / 还原，再退出选区。
+    pub(crate) fn clear_selection_on_blank_click(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.blur(cx);
+        self.clear_grid_selection(cx);
     }
 
     pub(crate) fn toggle_sort(&mut self, col_name: &str, cx: &mut Context<Self>) {
@@ -1319,7 +1377,6 @@ impl LubanEvoApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.selected_pk = select_pk.map(|s| s.to_string());
         self.focus_field = None;
-        self.inspector_open = select_pk.is_some();
         if self.catalog.find_table(table_name).is_some() {
             self.locate_sidebar_table(table_name);
             self.reload_table();
@@ -1678,6 +1735,7 @@ impl LubanEvoApp {
                     self.ensure_studio_selection();
                     if let Some(table) = self.active_table_schema() {
                         self.grid_columns = build_grid_columns(&table);
+                        self.sync_grid_column_styles();
                     }
                     return Ok(());
                 }
@@ -1733,7 +1791,6 @@ impl LubanEvoApp {
                 .first()
                 .map(|t| t.name.clone());
             self.selected_pk = None;
-            self.inspector_open = false;
         }
         self.ensure_studio_selection();
         self.sync_schema_drafts();
@@ -1876,7 +1933,6 @@ impl LubanEvoApp {
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.selected_pk = Some(pk_display.clone());
         self.focus_field = None;
-        self.inspector_open = true;
         self.reload_table();
         self.scroll_to_selected_row();
         cx.notify();
@@ -2036,10 +2092,10 @@ impl LubanEvoApp {
                 self.close_inspector_enum_dropdown(cx);
             } else if self.cancel_focused_inspector_text(window, cx) {
                 // 已把聚焦输入框还原为当前行值；不再关闭抽屉。
-            } else if self.inspector_open && self.view == MainView::Table {
-                self.inspector_open = false;
-                self.focus_field = None;
-                cx.notify();
+            } else if self.view == MainView::Table
+                && (self.grid_selection.is_some() || self.selected_pk.is_some())
+            {
+                self.clear_grid_selection(cx);
             }
             return;
         }
@@ -2107,9 +2163,6 @@ impl LubanEvoApp {
                 self.move_row_selection(1, cx);
             } else if key == "delete" || key == "backspace" {
                 self.delete_grid_selection(cx);
-            } else if key == "enter" && self.selected_pk.is_some() && !self.inspector_open {
-                self.inspector_open = true;
-                cx.notify();
             }
         }
     }
@@ -2253,11 +2306,7 @@ impl Render for LubanEvoApp {
         let tab_strip = self.render_tab_strip(cx);
         let main = self.render_main(window, cx);
         let status = self.render_statusbar(cx);
-        let inspector = if self.view == MainView::Table && self.inspector_open {
-            Some(self.render_inspector(window, cx))
-        } else {
-            None
-        };
+        let inspector = (self.view == MainView::Table).then(|| self.render_inspector(window, cx));
         let overlays = self.render_overlays(window, cx);
         let dialog = self.render_dialog(window, cx);
         let context_menu = self.render_table_context_menu(window, cx);
@@ -2302,6 +2351,15 @@ impl Render for LubanEvoApp {
             .text_color(p.text)
             .font_family(UI_FONT)
             .text_size(px(13.))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if event.dragging() {
+                    this.update_active_resize(event.position.x, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.finish_resize(cx)),
+            )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 if !this.search.open || this.search.hits.is_empty() {
                     return;
@@ -2636,23 +2694,32 @@ impl LubanEvoApp {
                     this.open_root_context_menu(event.position(), window, cx);
                 }
             }));
-        list = list.child(self.render_folder_tree(
-            cx,
-            0,
-            "",
-            &tree,
-            &expanded,
-            force_expand,
-            active.as_deref(),
-            view == MainView::Studio,
-            &row_counts,
-            highlight.as_ref(),
-        ));
+        list = list
+            .child(self.render_folder_tree(
+                cx,
+                0,
+                "",
+                &tree,
+                &expanded,
+                force_expand,
+                active.as_deref(),
+                view == MainView::Studio,
+                &row_counts,
+                highlight.as_ref(),
+            ))
+            .child(div().flex_1().min_h(px(24.)).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.clear_selection_on_blank_click(window, cx);
+                }),
+            ));
 
+        let sidebar_width = self.sidebar_width;
         div()
+            .relative()
             .flex()
             .flex_col()
-            .w(px(248.))
+            .w(px(sidebar_width))
             .flex_none()
             .h_full()
             .bg(p.sidebar)
@@ -2714,6 +2781,23 @@ impl LubanEvoApp {
                             } else {
                                 "SQLite"
                             }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("sidebar-resize-handle")
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(RESIZE_HANDLE_WIDTH))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(move |style| style.bg(p.accent))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event, _, cx| {
+                            this.begin_resize(ResizeTarget::Sidebar, sidebar_width, event, cx)
+                        }),
                     ),
             )
             .into_any_element()

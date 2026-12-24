@@ -18,7 +18,6 @@ pub(crate) enum AppCommand {
     Search,
     ClearFilter,
     ToggleSidebar,
-    ToggleInspector,
     OpenStudio,
     ShowTableData,
     OpenStructure,
@@ -55,7 +54,6 @@ pub(crate) fn command_for_shortcut(
         ("tab", true) => Some(AppCommand::PrevTab),
         ("n", false) => Some(AppCommand::NewTable),
         ("n", true) => Some(AppCommand::NewFolder),
-        ("i", true) => Some(AppCommand::ToggleInspector),
         ("enter", false) => Some(AppCommand::AddRow),
         ("z", false) => Some(AppCommand::Undo),
         ("z", true) => Some(AppCommand::Redo),
@@ -76,7 +74,6 @@ impl AppCommand {
             Self::Redo => Some("Ctrl+Shift+Z"),
             Self::Search => Some("Ctrl+K"),
             Self::ToggleSidebar => Some("Ctrl+B"),
-            Self::ToggleInspector => Some("Ctrl+Shift+I"),
             Self::AddRow => Some("Ctrl+Enter"),
             Self::Help => Some("F1"),
             _ => None,
@@ -105,7 +102,6 @@ impl AppCommand {
                     && app.table_desc_edit.is_none()
             }
             Self::ClearFilter => table_data && !app.quick_filter.trim().is_empty(),
-            Self::ToggleInspector => table_data && app.selected_pk.is_some(),
             Self::ShowTableData => has_table && app.view == MainView::Schema,
             Self::OpenStructure => table_view && app.view != MainView::Schema,
             Self::AddField => table_view,
@@ -131,7 +127,6 @@ impl AppCommand {
     pub(crate) fn is_checked(self, app: &LubanEvoApp) -> bool {
         match self {
             Self::ToggleSidebar => app.view != MainView::Studio && app.sidebar_open,
-            Self::ToggleInspector => app.view == MainView::Table && app.inspector_open,
             Self::OpenStudio => app.view == MainView::Studio,
             Self::SetThemeLight => !app.dark,
             Self::SetThemeDark => app.dark,
@@ -176,13 +171,6 @@ impl LubanEvoApp {
                     self.return_to_table_tab(window, cx);
                 } else {
                     self.sidebar_open = !self.sidebar_open;
-                }
-                cx.notify();
-            }
-            AppCommand::ToggleInspector => {
-                self.inspector_open = !self.inspector_open;
-                if !self.inspector_open {
-                    self.focus_field = None;
                 }
                 cx.notify();
             }

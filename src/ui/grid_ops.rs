@@ -200,7 +200,6 @@ impl LubanEvoApp {
                         mode: GridSelectionMode::Cells,
                     });
                 }
-                self.inspector_open = true;
                 self.set_toast(false, format!("已在空槽新增行 #{pk}。"));
             }
             Err(err) => self.set_toast(true, format!("新增行失败：{err:#}")),
@@ -266,7 +265,6 @@ impl LubanEvoApp {
             }
             None => {
                 self.selected_pk = None;
-                self.inspector_open = false;
                 self.focus_field = None;
                 self.clear_inspector_edit_state();
                 self.backlinks.clear();
@@ -301,7 +299,6 @@ impl LubanEvoApp {
             }
             None => {
                 self.selected_pk = None;
-                self.inspector_open = false;
                 self.focus_field = None;
                 self.clear_inspector_edit_state();
                 self.backlinks.clear();
@@ -332,10 +329,7 @@ impl LubanEvoApp {
         if starts_new_range {
             // 与在 Excel 里直接按住未选中的单元格拖选一致：按下处先成为当前单元格，
             // 随后才随指针扩展范围。此前没有选区时也能从零开始拖选。
-            let inspector_was_open = self.inspector_open;
             self.click_grid_cell(payload.anchor.slot, payload.anchor.column, false, cx);
-            // 拖选过程中不突然展开右侧编辑器，避免网格列宽在指针下方跳动。
-            self.inspector_open = inspector_was_open;
         }
         let selection = GridSelection {
             anchor: payload.anchor,
@@ -453,7 +447,6 @@ impl LubanEvoApp {
                 if cut {
                     self.grid_selection = None;
                     self.selected_pk = None;
-                    self.inspector_open = false;
                     self.reload_table();
                     self.set_toast(
                         false,
@@ -607,7 +600,6 @@ impl LubanEvoApp {
         if !self.flush_pending_edits(cx) {
             return false;
         }
-        let inspector_was_open = self.inspector_open;
         let Some(clipboard) = self.grid_clipboard.clone() else {
             self.set_toast(true, "剪贴板为空；请先复制或剪切行 / 单元格。");
             cx.notify();
@@ -706,7 +698,6 @@ impl LubanEvoApp {
                         mode: GridSelectionMode::Rows,
                     });
                 }
-                self.inspector_open = inspector_was_open && self.selected_pk.is_some();
                 self.set_toast(false, format!("已粘贴 {} 行。", rows.len()));
             }
             GridClipboard::Cells { cells, cut, .. } => {
@@ -818,7 +809,6 @@ impl LubanEvoApp {
                     false,
                     format!("已粘贴 {row_count} × {col_width} 个单元格。"),
                 );
-                self.inspector_open = inspector_was_open && self.selected_pk.is_some();
             }
         }
         cx.notify();
@@ -884,7 +874,6 @@ impl LubanEvoApp {
                 }
                 self.grid_selection = None;
                 self.selected_pk = None;
-                self.inspector_open = false;
                 self.reload_table();
                 self.set_toast(false, format!("已删除 {deleted} 行。"));
             }

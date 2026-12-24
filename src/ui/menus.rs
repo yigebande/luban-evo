@@ -92,7 +92,6 @@ fn menu_entries(menu: TopMenu) -> &'static [MenuEntry] {
     ];
     const VIEW: &[MenuEntry] = &[
         Action("侧栏", ToggleSidebar),
-        Action("属性面板", ToggleInspector),
         Separator,
         Action("对象与枚举库", OpenStudio),
         Action("展开全部目录", ExpandAllFolders),

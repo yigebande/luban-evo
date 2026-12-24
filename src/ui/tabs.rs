@@ -9,6 +9,7 @@ use gpui_kit::*;
 
 use super::app::{LubanEvoApp, MainView};
 use super::components::{CODE_FONT, UI_FONT, icon, icon_button};
+use super::grid_layout::ColumnStyle;
 use super::grid_ops::GridSelection;
 use super::table_view::{SortSpec, UndoStack};
 
@@ -20,11 +21,12 @@ pub(crate) struct TableTabState {
     pub quick_filter: String,
     pub selected_pk: Option<String>,
     pub focus_field: Option<String>,
-    pub inspector_open: bool,
     pub grid_selection: Option<Box<GridSelection>>,
-    pub undo: UndoStack,
+    pub column_styles: std::collections::BTreeMap<String, ColumnStyle>,
+    pub undo: Box<UndoStack>,
     /// 每标签独立的虚拟列表滚动句柄；切换回来时恢复上次位置。
     pub scroll: UniformListScrollHandle,
+    pub hscroll: ScrollHandle,
 }
 
 impl TableTabState {
@@ -36,10 +38,11 @@ impl TableTabState {
             quick_filter: String::new(),
             selected_pk: None,
             focus_field: None,
-            inspector_open: false,
             grid_selection: None,
-            undo: UndoStack::default(),
+            column_styles: std::collections::BTreeMap::new(),
+            undo: Box::default(),
             scroll: UniformListScrollHandle::new(),
+            hscroll: ScrollHandle::new(),
         }
     }
 }
@@ -75,10 +78,11 @@ impl LubanEvoApp {
         state.quick_filter = self.quick_filter.clone();
         state.selected_pk = self.selected_pk.clone();
         state.focus_field = self.focus_field.clone();
-        state.inspector_open = self.inspector_open;
         state.grid_selection = self.grid_selection.clone().map(Box::new);
-        state.undo = self.undo.clone();
+        state.column_styles = self.column_styles.clone();
+        *state.undo = self.undo.clone();
         state.scroll = self.grid_scroll.clone();
+        state.hscroll = self.grid_hscroll.clone();
     }
 
     fn clear_transient_ui(&mut self) {
@@ -118,14 +122,15 @@ impl LubanEvoApp {
                 self.quick_filter = state.quick_filter;
                 self.selected_pk = state.selected_pk;
                 self.focus_field = state.focus_field;
-                self.inspector_open = state.inspector_open;
                 self.grid_selection = state.grid_selection.map(|selection| *selection);
-                self.undo = state.undo;
+                self.column_styles = state.column_styles;
+                self.undo = *state.undo;
                 let has_saved_scroll = state.scroll.0.borrow().base_handle.offset().y < px(0.);
                 self.quick_filter_input.update(cx, |input, cx| {
                     input.set_value(self.quick_filter.clone(), window, cx)
                 });
                 self.grid_scroll = state.scroll;
+                self.grid_hscroll = state.hscroll;
                 self.reload_table();
                 if !has_saved_scroll
                     && let Some(pk) = self.selected_pk.clone()
