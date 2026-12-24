@@ -9,7 +9,7 @@
 - 默认浅色：白色数据画布、近白面板、浅灰外壳、蓝色选区。`视图 → 外观` 只切换当前会话的中性暗色，重启回到浅色。
 - 中文正文 `Noto Sans SC`，表名/字段/类型/代码/数字 `Consolas`；字体来自系统，GPUI 主题与自绘 Palette 通过 `components::sync_gpui_theme` 同步。
 - `src/ui/mod.rs` 用 `AllAssets` 而非默认 `Assets` 加载资源，侧栏的 Lucide `FilePlus` / `FolderPlus` 才可见；`components::icon_button` 使用 `TextTooltip` 提供悬停提示。
-- 模块职责以 `docs/design.md` 的 `src/ui/` 表为准：`app` 根状态与动作，`views` 主画布，`dialog/overlays` 输入层，`tabs` 标签状态，`commands/menus` 命令与菜单，`grid_layout` 列宽 / 对齐 / 分栏拖动，`grid_ops/grid_context` 数据网格，`schema_editor` 结构草稿，`table_actions/folder_actions` 配置库管理，`inspector/item_editor` 属性与列表编辑。
+- 模块职责以 `docs/design.md` 的 `src/ui/` 表为准：`app` 根状态与动作，`views` 主画布，`dialog/overlays` 输入层，`tabs` 标签状态，`commands/menus` 命令与菜单，`grid_layout` 列宽 / 对齐 / 分栏拖动，`grid_ops/grid_context` 数据网格，`schema_editor` 结构草稿，`new_table` 新建表草稿标签与实时预览，`table_actions/folder_actions` 配置库管理，`inspector/item_editor` 属性与列表编辑。
 
 ## 命令、菜单与快捷键
 
@@ -25,11 +25,11 @@
 
 `WorkspaceTab::{Table(TableTabState), Studio}` 构成工作区。
 
-- 每张表一个标签，`表结构` 只是同一标签内的二级视图，图标随视图变化；对象与枚举库是独立 Studio 标签，不占表标签。
-- `TableTabState` 保存表名、视图、排序、快速筛选原文、选中主键、焦点字段、选区、`BTreeMap<col_name, ColumnStyle>`、行级 UndoStack（Box 降低枚举体积）、`UniformListScrollHandle` 与横向 `ScrollHandle`。切换标签前保存，回来时恢复全部状态；已有滚动偏移优先保留，否则把选中行居中。列宽与对齐只在当前会话、按标签保存。
+- 每张表一个标签，`表结构` 只是同一标签内的二级视图，图标随视图变化；对象与枚举库是独立 Studio 标签，不占表标签。`Ctrl+N` 新建的是额外草稿标签：`TableTabState.table = NEW_TABLE_KEY`、`view = Schema`，显示名“新建配置表”，`new_table: Option<Box<NewTableEditorState>>` 保存五个元数据输入与预览滚动句柄，字段仍在 `schema_drafts[NEW_TABLE_KEY]`。同一时刻只复用这一个新表草稿标签。
+- `TableTabState` 保存表名、视图、排序、快速筛选原文、选中主键、焦点字段、选区、`BTreeMap<col_name, ColumnStyle>`、行级 UndoStack（Box 降低枚举体积）、`UniformListScrollHandle`、横向 `ScrollHandle` 与新表编辑状态；`NewTableEditorState` 也以 Box 存储，避免撑大 `WorkspaceTab` 枚举。切换标签前保存，回来时恢复全部状态；新表标签切换回来保留元数据、字段草稿与预览滚动位置。真实表已有滚动偏移优先保留，否则把选中行居中；列宽与对齐只在当前会话、按标签保存。
 - 从侧栏点表复用已有标签；关闭当前标签切相邻标签，没有表标签时回 Studio；`last_table` 记录最近配置表，`Ctrl+B` 从 Studio 返回时优先它。
 - 重命名表时 `retarget_table_tab` 同步标签 key、活动视图与结构草稿 key，并清该表历史；删除表用 `remove_table_tabs` 移除视图。
-- 标签草稿圆点只反映对应 `TableSchemaDraft::is_dirty()`；关闭带草稿的标签不会删本会话草稿。
+- 标签草稿圆点反映对应 `TableSchemaDraft::is_dirty()`；关闭已有表的标签不会删本会话草稿，关闭“新建配置表”标签或点取消则清理 `NEW_TABLE_KEY` 草稿与编辑器状态。创建成功后沿用当前 tab 索引原地替换为真实 `TableTabState::new(table_name)` 并进入数据页。
 
 ## 配置库侧栏
 
