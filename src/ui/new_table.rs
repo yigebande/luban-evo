@@ -6,9 +6,11 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::proto_writer::{
     EditableField, EditableFieldType, EditableTable, render_new_table_preview,
@@ -26,6 +28,135 @@ pub(crate) const NEW_TABLE_KEY: &str = "$new-config-table";
 const NEW_TABLE_SCROLLBAR_GUTTER: f32 = 14.;
 const NEW_TABLE_SCROLLBAR_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewScrollbarPhase {
+    Hidden,
+    Visible,
+    Dragging,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewScrollbarSnapshot {
+    phase: PreviewScrollbarPhase,
+    generation: u64,
+}
+
+/// 新建表预览滚动条的共享状态机。
+///
+/// `ScrollbarHandle` 的按住/松手回调发生在 GPUI 内部事件监听中，需要与视图的定时器共享同一份状态，
+/// 否则“按住不动”期间没有滚动事件，旧的自动隐藏任务仍会把滚动条卸载。
+#[derive(Debug, Clone)]
+pub(crate) struct PreviewScrollbarState(Rc<Cell<PreviewScrollbarSnapshot>>);
+
+impl PreviewScrollbarState {
+    fn visible() -> Self {
+        Self(Rc::new(Cell::new(PreviewScrollbarSnapshot {
+            phase: PreviewScrollbarPhase::Visible,
+            generation: 1,
+        })))
+    }
+
+    fn snapshot(&self) -> PreviewScrollbarSnapshot {
+        self.0.get()
+    }
+
+    pub(crate) fn is_visible(&self) -> bool {
+        self.snapshot().phase != PreviewScrollbarPhase::Hidden
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.snapshot().phase == PreviewScrollbarPhase::Dragging
+    }
+
+    /// 显现滚动条并开始一轮新的空闲计时；拖动中的滚动只刷新代次，不切离 `Dragging`。
+    fn reveal(&self) -> u64 {
+        let mut next = self.snapshot();
+        next.generation = next.generation.wrapping_add(1);
+        if next.phase != PreviewScrollbarPhase::Dragging {
+            next.phase = PreviewScrollbarPhase::Visible;
+        }
+        self.0.set(next);
+        next.generation
+    }
+
+    /// 鼠标左键按住滑块：取消所有待执行的自动隐藏。
+    fn begin_drag(&self) {
+        let mut next = self.snapshot();
+        if next.phase != PreviewScrollbarPhase::Dragging {
+            next.phase = PreviewScrollbarPhase::Dragging;
+            next.generation = next.generation.wrapping_add(1);
+            self.0.set(next);
+        }
+    }
+
+    /// 松手后回到可见态并生成新的代次，由下一次渲染启动完整的 2 秒空闲计时。
+    fn end_drag(&self) -> Option<u64> {
+        let mut next = self.snapshot();
+        if next.phase != PreviewScrollbarPhase::Dragging {
+            return None;
+        }
+        next.phase = PreviewScrollbarPhase::Visible;
+        next.generation = next.generation.wrapping_add(1);
+        self.0.set(next);
+        Some(next.generation)
+    }
+
+    /// 仅隐藏仍属于同一代次的可见滚动条；拖动态或已被后续操作刷新的旧计时器不会生效。
+    fn hide_if_visible(&self, generation: u64) -> bool {
+        let current = self.snapshot();
+        if current.phase != PreviewScrollbarPhase::Visible || current.generation != generation {
+            return false;
+        }
+        self.0.set(PreviewScrollbarSnapshot {
+            phase: PreviewScrollbarPhase::Hidden,
+            generation,
+        });
+        true
+    }
+
+    fn same_instance(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+#[derive(Clone)]
+struct PreviewScrollbarHandle {
+    scroll: ScrollHandle,
+    state: PreviewScrollbarState,
+}
+
+impl PreviewScrollbarHandle {
+    fn new(scroll: ScrollHandle, state: PreviewScrollbarState) -> Self {
+        Self { scroll, state }
+    }
+}
+
+impl ScrollbarHandle for PreviewScrollbarHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.scroll.bounds()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        self.scroll.offset()
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.scroll.set_offset(offset);
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        (self.scroll.max_offset() + self.scroll.bounds().size.into()).into()
+    }
+
+    fn start_drag(&self) {
+        self.state.begin_drag();
+    }
+
+    fn end_drag(&self) {
+        self.state.end_drag();
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct NewTableEditorState {
     pub table_input: Entity<InputState>,
@@ -34,8 +165,8 @@ pub(crate) struct NewTableEditorState {
     pub folder_input: Entity<InputState>,
     pub desc_input: Entity<InputState>,
     pub preview_scroll: ScrollHandle,
-    pub scrollbars_visible: bool,
-    pub scrollbars_epoch: u64,
+    preview_scrollbars: PreviewScrollbarState,
+    preview_scrollbars_timer_generation: Option<u64>,
     /// 用户拖动中间分隔条后记录的左侧卡片宽度；None 表示使用默认 58% 比例。
     pub left_width: Option<f32>,
     pub error: Option<String>,
@@ -140,8 +271,8 @@ pub(crate) fn open_new_table_tab(
         folder_input,
         desc_input,
         preview_scroll: ScrollHandle::new(),
-        scrollbars_visible: true,
-        scrollbars_epoch: 0,
+        preview_scrollbars: PreviewScrollbarState::visible(),
+        preview_scrollbars_timer_generation: None,
         left_width: None,
         error: None,
     };
@@ -162,25 +293,70 @@ pub(crate) fn open_new_table_tab(
 }
 
 impl LubanEvoApp {
-    /// 显示预览滚动条并在静止两秒后隐藏；拖动期间持续显示，滚动或点击侧边会重新计时。
+    /// 显示预览滚动条并在静止两秒后隐藏；按住拖动期间持续显示，松手后重新开始完整的两秒计时。
     pub(crate) fn reveal_new_table_scrollbars(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.new_table_editor.as_mut() else {
-            return;
+        let (state, generation, dragging) = {
+            let Some(editor) = self.new_table_editor.as_mut() else {
+                return;
+            };
+            let generation = editor.preview_scrollbars.reveal();
+            let dragging = editor.preview_scrollbars.is_dragging();
+            editor.preview_scrollbars_timer_generation =
+                if dragging { None } else { Some(generation) };
+            (editor.preview_scrollbars.clone(), generation, dragging)
         };
-        editor.scrollbars_visible = true;
-        editor.scrollbars_epoch = editor.scrollbars_epoch.wrapping_add(1);
-        let epoch = editor.scrollbars_epoch;
         cx.notify();
+        if !dragging {
+            Self::schedule_new_table_scrollbar_hide(state, generation, cx);
+        }
+    }
+
+    /// 拖动期间滚动条句柄会绕过 GPUI 上下文更新共享状态机；每次渲染同步一次，
+    /// 确保松手后立即挂上一轮新的自动隐藏计时，同时不会为拖动中的状态创建无效计时器。
+    fn sync_new_table_scrollbar_idle_timer(&mut self, cx: &mut Context<Self>) {
+        let (state, generation) = {
+            let Some(editor) = self.new_table_editor.as_mut() else {
+                return;
+            };
+            let snapshot = editor.preview_scrollbars.snapshot();
+            if snapshot.phase == PreviewScrollbarPhase::Dragging {
+                editor.preview_scrollbars_timer_generation = None;
+                return;
+            }
+            if snapshot.phase != PreviewScrollbarPhase::Visible
+                || editor.preview_scrollbars_timer_generation == Some(snapshot.generation)
+            {
+                return;
+            }
+            editor.preview_scrollbars_timer_generation = Some(snapshot.generation);
+            (editor.preview_scrollbars.clone(), snapshot.generation)
+        };
+        Self::schedule_new_table_scrollbar_hide(state, generation, cx);
+    }
+
+    fn schedule_new_table_scrollbar_hide(
+        state: PreviewScrollbarState,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(NEW_TABLE_SCROLLBAR_IDLE)
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |app, cx| {
-                    if let Some(editor) = app.new_table_editor.as_mut()
-                        && editor.scrollbars_epoch == epoch
-                    {
-                        editor.scrollbars_visible = false;
+                    let Some(editor) = app.new_table_editor.as_ref() else {
+                        return;
+                    };
+                    if !editor.preview_scrollbars.same_instance(&state) {
+                        return;
+                    }
+                    if editor.preview_scrollbars.hide_if_visible(generation) {
+                        if let Some(editor) = app.new_table_editor.as_mut()
+                            && editor.preview_scrollbars_timer_generation == Some(generation)
+                        {
+                            editor.preview_scrollbars_timer_generation = None;
+                        }
                         cx.notify();
                     }
                 });
@@ -194,6 +370,7 @@ impl LubanEvoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.sync_new_table_scrollbar_idle_timer(cx);
         let p = self.palette;
         let Some(editor) = self.new_table_editor.clone() else {
             return div().into_any_element();
@@ -301,7 +478,7 @@ impl LubanEvoApp {
                     ),
             );
 
-        let metadata_row = |label: &str, input: Entity<InputState>| {
+        let metadata_row = |id: &'static str, label: &str, input: Entity<InputState>| {
             div()
                 .flex()
                 .flex_row()
@@ -321,7 +498,7 @@ impl LubanEvoApp {
                         .flex_1()
                         .min_w_0()
                         .max_w(px(540.))
-                        .child(Input::new(&input).small().w_full()),
+                        .child(Input::new(&input).id(id).small().w_full()),
                 )
         };
         let metadata_content = div()
@@ -337,13 +514,33 @@ impl LubanEvoApp {
                     .text_color(p.text2)
                     .child("基础信息"),
             )
-            .child(metadata_row("表名", editor.table_input.clone()))
-            .child(metadata_row("行结构名", editor.row_input.clone()))
-            .child(metadata_row("列表字段名", editor.list_input.clone()))
-            .child(metadata_row("所在目录", editor.folder_input.clone()))
-            .child(metadata_row("表说明", editor.desc_input.clone()));
+            .child(metadata_row(
+                "new-table-metadata-table",
+                "表名",
+                editor.table_input.clone(),
+            ))
+            .child(metadata_row(
+                "new-table-metadata-row",
+                "行结构名",
+                editor.row_input.clone(),
+            ))
+            .child(metadata_row(
+                "new-table-metadata-list",
+                "列表字段名",
+                editor.list_input.clone(),
+            ))
+            .child(metadata_row(
+                "new-table-metadata-folder",
+                "所在目录",
+                editor.folder_input.clone(),
+            ))
+            .child(metadata_row(
+                "new-table-metadata-desc",
+                "表说明",
+                editor.desc_input.clone(),
+            ));
         let metadata_panel = div()
-            .relative()
+            .id("new-table-metadata-panel")
             .w_full()
             .flex_none()
             .rounded(px(8.))
@@ -351,20 +548,15 @@ impl LubanEvoApp {
             .border_color(p.border)
             .bg(p.panel)
             .overflow_hidden()
-            // 空白底层只承接输入框之外的点击；输入框是后绘制的前景节点，不会刚点中又被清掉焦点。
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.blur(cx);
-                        cx.stop_propagation();
-                    }),
-            )
-            .child(metadata_content);
+            // 输入框先在子节点冒泡路径中取得焦点并调用 prevent_default；父卡片只处理真正未被消费的
+            // 空白/标签区域点击，不能再用覆盖输入的透明兄弟层，否则会把刚取得的焦点立刻 blur 掉。
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                if !window.default_prevented() {
+                    window.blur(cx);
+                }
+            })
+            .child(metadata_content)
+            .test_support();
 
         let fields_row_width = (left_width - 2.).max(320.);
         let fields_panel =
@@ -458,7 +650,10 @@ impl LubanEvoApp {
             .h(px(code_content_height))
             .flex_none();
         let preview_scroll = editor.preview_scroll.clone();
-        let scrollbars_visible = editor.scrollbars_visible;
+        let preview_scrollbars = editor.preview_scrollbars.clone();
+        let scrollbars_visible = preview_scrollbars.is_visible();
+        let observable_scroll =
+            PreviewScrollbarHandle::new(preview_scroll.clone(), preview_scrollbars);
         let code_for_copy = preview_code.clone();
         let right_gutter = if scrollbars_visible {
             div().w(px(NEW_TABLE_SCROLLBAR_GUTTER)).h_full().flex_none()
@@ -477,7 +672,8 @@ impl LubanEvoApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.reveal_new_table_scrollbars(cx)),
-                        ),
+                        )
+                        .test_support(),
                 )
         };
         let bottom_gutter = if scrollbars_visible {
@@ -497,10 +693,12 @@ impl LubanEvoApp {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.reveal_new_table_scrollbars(cx)),
-                        ),
+                        )
+                        .test_support(),
                 )
         };
         let mut pane = div()
+            .id("new-table-tab-proto-pane")
             .relative()
             .flex()
             .flex_col()
@@ -528,7 +726,8 @@ impl LubanEvoApp {
                             .child(code_rows)
                             .on_scroll(cx.listener(|this, _, _, cx| {
                                 this.reveal_new_table_scrollbars(cx);
-                            })),
+                            }))
+                            .test_support(),
                     )
                     .child(right_gutter),
             )
@@ -543,7 +742,7 @@ impl LubanEvoApp {
                         .right_0()
                         .bottom_0()
                         .child(
-                            Scrollbar::new(&preview_scroll)
+                            Scrollbar::new(&observable_scroll)
                                 .id("new-table-tab-proto-vscroll")
                                 .axis(ScrollbarAxis::Vertical)
                                 .mode(ScrollbarMode::Always)
@@ -558,7 +757,7 @@ impl LubanEvoApp {
                         .right_0()
                         .bottom_0()
                         .child(
-                            Scrollbar::new(&preview_scroll)
+                            Scrollbar::new(&observable_scroll)
                                 .id("new-table-tab-proto-hscroll")
                                 .axis(ScrollbarAxis::Horizontal)
                                 .mode(ScrollbarMode::Always)
@@ -566,6 +765,7 @@ impl LubanEvoApp {
                         ),
                 );
         }
+        let pane = pane.test_support();
         let preview = div()
             .flex()
             .flex_col()
@@ -803,4 +1003,50 @@ fn schema_tag(label: &str, bg: Hsla, fg: Hsla) -> AnyElement {
         .text_size(px(10.5))
         .child(label.to_string())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PreviewScrollbarState;
+
+    #[test]
+    fn preview_scrollbar_stays_visible_while_dragging_and_restarts_idle_on_release() {
+        let state = PreviewScrollbarState::visible();
+        let initial_generation = state.snapshot().generation;
+
+        state.begin_drag();
+        assert!(state.is_dragging());
+        assert!(state.is_visible());
+        assert!(
+            !state.hide_if_visible(initial_generation),
+            "按住滑块期间，拖动前启动的自动隐藏任务必须失效"
+        );
+
+        let during_drag = state.reveal();
+        assert!(state.is_dragging(), "拖动中的滚动事件不能把状态切回空闲");
+        assert!(!state.hide_if_visible(initial_generation));
+        assert!(!state.hide_if_visible(during_drag));
+
+        let released = state.end_drag().expect("松手应进入新的可见代次");
+        assert!(!state.is_dragging());
+        assert!(state.is_visible());
+        assert!(
+            !state.hide_if_visible(during_drag),
+            "松手前的旧计时器不能在松手后立刻隐藏"
+        );
+        assert!(state.hide_if_visible(released));
+        assert!(!state.is_visible());
+    }
+
+    #[test]
+    fn preview_scrollbar_reappears_from_hidden_and_starts_a_fresh_timer() {
+        let state = PreviewScrollbarState::visible();
+        assert!(state.hide_if_visible(state.snapshot().generation));
+        assert!(!state.is_visible());
+
+        let revealed = state.reveal();
+        assert!(state.is_visible());
+        assert!(!state.hide_if_visible(revealed.wrapping_sub(1)));
+        assert!(state.hide_if_visible(revealed));
+    }
 }

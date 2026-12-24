@@ -610,7 +610,8 @@ impl LubanEvoApp {
             .on_click(cx.listener(|this, _, window, cx| {
                 super::new_table::open_new_table_tab(this, window, cx);
             }))
-            .child(icon(IconName::Plus, 14., p.text2));
+            .child(icon(IconName::Plus, 14., p.text2))
+            .test_support();
 
         div()
             .flex()

@@ -480,23 +480,17 @@ pub fn modal_card(
         .rounded(px(10.))
         .overflow_hidden()
         .shadow(popover_shadow(&p))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|_, _, _, cx| cx.stop_propagation()),
-        )
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            // 输入框/按钮会先消费自己的 mouse down 并 prevent_default；只有卡片内未被控件接管的
+            // 空白区域才让当前输入框失焦，避免透明兄弟层在输入框取得焦点后再次把它 blur 掉。
+            if !window.default_prevented() {
+                window.blur(cx);
+            }
+            cx.stop_propagation();
+        })
         .on_click(cx.listener(|_, _, _, cx| {
             cx.stop_propagation();
         }))
-        // 透明底层只承接卡片空白处的点击；输入框和各按钮是它的后置兄弟节点，不会被这次失焦误伤。
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .on_mouse_down(MouseButton::Left, |_, window, cx| window.blur(cx)),
-        )
 }
 
 #[inline(never)]
