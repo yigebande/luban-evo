@@ -32,7 +32,7 @@
 
 - `on_drag_move` 会把它注册到的每个元素都叫一遍，并非只通知命中元素。监听器开头用 `event.bounds.contains(&event.event.position)` 或等价 hit-test 过滤；否则绘制顺序靠后的元素会覆盖 `drag_hover`。真正落下时仍以 `on_drop` 的 hitbox 为准。
 - 右键是 `on_aux_click` 并检查右键状态；左键 `on_click` 不负责右键。嵌套可点击区域若要独占右键，必须 `stop_propagation`，否则侧栏根菜单会覆盖表/目录菜单。
-- “点击空白失焦 / 清空选区”不能挂在包住输入框和按钮的祖先 `on_mouse_down` 上：GPUI 的输入焦点处理与祖先冒泡次序会让刚点中的输入框随即又被 `window.blur`。通用弹窗把透明底层作为第一个兄弟节点承接空白点击；属性栏只在页头、footer 与内容末尾的弹性空白槽显式处理，输入框、枚举触发器、选项行和 `ui_btn` 各自截断按下事件。根视图也不要无条件 `window.blur`。
+- “点击空白失焦”不能在输入框聚焦前让祖先无条件 `window.blur`，也不能用覆盖全卡的透明兄弟节点：GPUI 中兄弟 hitbox 都可能收到同一次 mouse down，透明底层的 `blur` 会在输入框聚焦后再次执行，导致失焦后再也点不回输入。正确做法是在卡片/容器根节点冒泡 `on_mouse_down` 中检查 `window.default_prevented()`：`gpui-component::Input` 与按钮已先取得焦点/消费事件时跳过，只有真正未消费的空白或标签点击才 `window.blur`。`modal_card` 与新建表基础信息卡片都按此模式实现；`tests/new_table_interactions_test.rs` 覆盖重新聚焦与输入。
 - 分栏 / 列边界拖动不要依赖指针始终停在 6px 热区或额外 `on_drag` 会话。`begin_resize` 在 `on_mouse_down` 记录 `ResizeTarget`、起点 x 与初始宽度，根视图 `on_mouse_move` 仅在 `event.dragging()` 时更新，`on_mouse_up(Left)` 清理；这样指针离开手柄也不丢拖动，且不产生预览浮层。
 - 数据行没有拖动行为时不要绑定 drag payload；用 `cx.has_active_drag()` 控制高亮，拖动结束后不让旧 hover 残留。范围拖选只需 drag session 跟踪指针时，可返回零尺寸预览，视觉上只留选区高亮。
 - GPUI 滚动监听也在冒泡阶段累加 offset；嵌套滚动区消费后要在适当层级 `on_scroll |_, _, cx| cx.stop_propagation()`。属性栏枚举面板在搜索头部和到边界时也必须截断外层。
@@ -46,7 +46,7 @@
 - 不要为了跨分类几何一致而强迫小控件占满搜索面板：`FieldForm` 的基本类型只有标量 chips，应使用内容高度的紧凑容器；只有需要搜索结果的枚举 / 对象 / 引用才占固定 `flex_1 + h_full` 右栏。新表草稿状态较大时在 `TableTabState` 里用 `Option<Box<_>>`，避免 `WorkspaceTab` 枚举被 Clippy 判定为 variant 过大。
 - 需要稳定对齐的按钮/列使用共享常量与固定盒模型，文本长短（如“不可删”与“删除”）不能改变相邻列位置。
 - 需要“始终可发现”的滚动条用 `ScrollHandle + track_scroll + Scrollbar::Always`，让轨道只在有溢出时绘制；查询变化或切换分类把 offset 归零。滚动容器会裁剪溢出的焦点框/outline，记得给内边距留绘制空间。
-- 只读不换行代码的滚动句柄不会从 `whitespace_nowrap` 自动推出横向 `max_offset`；必须在内容根上给出按最长行字符数计算的显式宽高，否则滚动条看似存在但 `max_offset = 0`，既不能拖也不会滚动。需要“静止两秒后隐藏、点击/滚动再出现”的代码面板，用 `scrollbars_visible + epoch` 定时器控制整组滚动条，隐藏时仅保留视口外侧的边槽热区；滚动条应占独立 gutter，不要覆盖代码。
+- 只读不换行代码的滚动句柄不会从 `whitespace_nowrap` 自动推出横向 `max_offset`；必须在内容根上给出按最长行字符数计算的显式宽高，否则滚动条看似存在但 `max_offset = 0`，既不能拖也不会滚动。需要“静止两秒后隐藏、点击/滚动再出现且按住期间不隐藏”的代码面板，不能只靠 `on_scroll` 刷新计时器（按住滑块不动时没有滚动事件）。用 `PreviewScrollbarState` 状态机（`Hidden / Visible / Dragging` + generation）配合 `ScrollbarHandle::start_drag/end_drag` 包装句柄：按下即进入 `Dragging` 并使旧计时器失效，松手生成新代次并在下一次渲染挂完整两秒计时，只有 `Visible` 且代次匹配的计时器能隐藏；隐藏时仅保留视口外侧的边槽热区，滚动条占独立 gutter，不覆盖代码。
 - 网格列宽不由弹性 grow 决定：`ColumnStyle` 首次按整表内容计算固定像素宽，表头与虚拟行共享同一宽度；拖边界只改一个列键，双击调用同一个 `auto_fit_width`。不要把当前筛选结果当自动宽度依据，否则输入筛选会跳列；新列首次出现时才自动计算，已有列保留用户选择。
 - 几何调整后同时检查展开前后父卡片边界、最后一行滚动可见、窄视口 max-height 与 pointer 是否仍能命中。
 
