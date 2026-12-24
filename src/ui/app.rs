@@ -34,6 +34,7 @@ use super::grid_layout::{
 use super::grid_ops::{GridClipboard, GridSelection, GridSlot};
 use super::inspector::{InspectorEnumDropdown, InspectorTextEdit};
 use super::menus::TopMenu;
+use super::new_table::NewTableEditorState;
 use super::overlays::{
     EnumPicker, ExportMenu, Overlay, RefPicker, ref_candidate_search_key, ref_search_key_matches,
 };
@@ -258,6 +259,8 @@ pub struct LubanEvoApp {
     pub(crate) folder_context_menu: Option<FolderContextMenu>,
     pub(crate) drag_hover: Option<TableDropHover>,
     pub(crate) schema_drafts: BTreeMap<String, TableSchemaDraft>,
+    /// 当前活动的新建配置表标签页状态；字段草稿仍保存在 `schema_drafts[NEW_TABLE_KEY]`。
+    pub(crate) new_table_editor: Option<NewTableEditorState>,
     pub(crate) schema_field_drag: Option<SchemaFieldDragState>,
     /// 表结构行换位后的滑动动画状态，按 protobuf 字段编号索引。
     pub(crate) schema_row_motions: BTreeMap<u32, SchemaRowMotion>,
@@ -382,6 +385,7 @@ impl LubanEvoApp {
             folder_context_menu: None,
             drag_hover: None,
             schema_drafts: BTreeMap::new(),
+            new_table_editor: None,
             schema_field_drag: None,
             schema_row_motions: BTreeMap::new(),
             schema_row_motion_seq: 0,
@@ -2064,19 +2068,11 @@ impl LubanEvoApp {
             } else if self.dialog.is_some() {
                 let has_subform = matches!(
                     self.dialog.as_ref(),
-                    Some(Dialog::NewTable(d)) if d.form.is_some()
-                ) || matches!(
-                    self.dialog.as_ref(),
                     Some(Dialog::NewObject(d)) if d.form.is_some()
                 );
                 if has_subform {
                     // Esc 先收起字段子表单并把焦点还给弹窗名称，不关闭整个弹窗。
-                    match self.dialog.as_ref() {
-                        Some(Dialog::NewTable(_)) => {
-                            self.cancel_new_table_field_form(window, cx);
-                        }
-                        _ => self.cancel_new_object_field_form(window, cx),
-                    }
+                    self.cancel_new_object_field_form(window, cx);
                 } else {
                     self.dialog = None;
                     cx.notify();
@@ -2668,7 +2664,7 @@ impl LubanEvoApp {
                     .child(
                         icon_button("sidebar-new-table", "新建配置表  Ctrl+N", p)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                super::dialog::open_new_table_dialog(this, window, cx);
+                                super::new_table::open_new_table_tab(this, window, cx);
                             }))
                             .child(icon(IconName::FilePlus, 15., p.text2)),
                     )

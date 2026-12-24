@@ -174,7 +174,7 @@ impl LubanEvoApp {
             let new_table_item = menu_item("ctx-root-new-table", "新建表…", None, false, false, p)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.folder_context_menu = None;
-                    super::dialog::open_new_table_dialog(this, window, cx);
+                    super::new_table::open_new_table_tab(this, window, cx);
                 }));
             let new_folder_item =
                 menu_item("ctx-root-new-folder", "新建目录…", None, false, false, p).on_click(

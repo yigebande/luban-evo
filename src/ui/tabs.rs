@@ -11,6 +11,7 @@ use super::app::{LubanEvoApp, MainView};
 use super::components::{CODE_FONT, UI_FONT, icon, icon_button};
 use super::grid_layout::ColumnStyle;
 use super::grid_ops::GridSelection;
+use super::new_table::{NEW_TABLE_KEY, NewTableEditorState, default_new_table_draft};
 use super::table_view::{SortSpec, UndoStack};
 
 #[derive(Clone)]
@@ -27,6 +28,8 @@ pub(crate) struct TableTabState {
     /// 每标签独立的虚拟列表滚动句柄；切换回来时恢复上次位置。
     pub scroll: UniformListScrollHandle,
     pub hscroll: ScrollHandle,
+    /// 新建配置表标签页的元数据输入与预览滚动状态；普通表为 None。
+    pub new_table: Option<Box<NewTableEditorState>>,
 }
 
 impl TableTabState {
@@ -43,6 +46,7 @@ impl TableTabState {
             undo: Box::default(),
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
+            new_table: None,
         }
     }
 }
@@ -83,6 +87,9 @@ impl LubanEvoApp {
         *state.undo = self.undo.clone();
         state.scroll = self.grid_scroll.clone();
         state.hscroll = self.grid_hscroll.clone();
+        if state.table == NEW_TABLE_KEY {
+            state.new_table = self.new_table_editor.clone().map(Box::new);
+        }
     }
 
     fn clear_transient_ui(&mut self) {
@@ -99,6 +106,7 @@ impl LubanEvoApp {
         self.drag_hover = None;
         self.grid_selection = None;
         self.schema_field_drag = None;
+        self.new_table_editor = None;
     }
 
     /// 将指定标签的工作快照装载到扁平字段中，并重新加载当前表的行数据。
@@ -115,6 +123,19 @@ impl LubanEvoApp {
         self.clear_transient_ui();
         match tab {
             WorkspaceTab::Table(state) => {
+                if state.table == NEW_TABLE_KEY {
+                    self.active_table = Some(NEW_TABLE_KEY.to_string());
+                    self.view = MainView::Schema;
+                    self.new_table_editor = state.new_table.map(|editor| *editor);
+                    if !self.schema_drafts.contains_key(NEW_TABLE_KEY) {
+                        self.schema_drafts
+                            .insert(NEW_TABLE_KEY.to_string(), default_new_table_draft());
+                    }
+                    self.editing = None;
+                    self.table_desc_edit = None;
+                    cx.notify();
+                    return;
+                }
                 self.last_table = Some(state.table.clone());
                 self.active_table = Some(state.table);
                 self.view = state.view;
@@ -275,9 +296,9 @@ impl LubanEvoApp {
                 .position(|tab| tab.table_name() == Some(name))
         });
         if let Some(index) = recent.or_else(|| {
-            self.tabs
-                .iter()
-                .position(|tab| matches!(tab, WorkspaceTab::Table(_)))
+            self.tabs.iter().position(
+                |tab| matches!(tab, WorkspaceTab::Table(state) if state.table != NEW_TABLE_KEY),
+            )
         }) {
             self.switch_to_tab(index, window, cx);
             return true;
@@ -325,6 +346,14 @@ impl LubanEvoApp {
     pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return;
+        }
+        let closing_new_table =
+            self.tabs.get(index).and_then(WorkspaceTab::table_name) == Some(NEW_TABLE_KEY);
+        if closing_new_table {
+            self.schema_drafts.remove(NEW_TABLE_KEY);
+            if index == self.active_tab {
+                self.new_table_editor = None;
+            }
         }
         if index == self.active_tab {
             if !self.flush_pending_edits(cx) {
@@ -445,22 +474,41 @@ impl LubanEvoApp {
             let (title, icon_name, dirty, is_studio) = match &self.tabs[index] {
                 WorkspaceTab::Studio => ("对象与枚举".to_string(), IconName::Shapes, false, true),
                 WorkspaceTab::Table(state) => {
-                    let view = if is_active { self.view } else { state.view };
-                    let dirty = self
-                        .schema_drafts
-                        .get(&state.table)
-                        .is_some_and(|draft| draft.is_dirty());
-                    let icon_name = if view == MainView::Schema {
-                        IconName::TableProperties
+                    if state.table == NEW_TABLE_KEY {
+                        let dirty = self
+                            .schema_drafts
+                            .get(NEW_TABLE_KEY)
+                            .is_some_and(|draft| draft.is_dirty());
+                        (
+                            "新建配置表".to_string(),
+                            IconName::TableProperties,
+                            dirty,
+                            false,
+                        )
                     } else {
-                        IconName::Table2
-                    };
-                    (state.table.clone(), icon_name, dirty, false)
+                        let view = if is_active { self.view } else { state.view };
+                        let dirty = self
+                            .schema_drafts
+                            .get(&state.table)
+                            .is_some_and(|draft| draft.is_dirty());
+                        let icon_name = if view == MainView::Schema {
+                            IconName::TableProperties
+                        } else {
+                            IconName::Table2
+                        };
+                        (state.table.clone(), icon_name, dirty, false)
+                    }
                 }
             };
             let fg = if is_active { p.text } else { p.text2 };
             let icon_color = if is_active { p.accent_text } else { p.muted };
-            let title_font = if is_studio { UI_FONT } else { CODE_FONT };
+            let title_font = if is_studio
+                || matches!(&self.tabs[index], WorkspaceTab::Table(state) if state.table == NEW_TABLE_KEY)
+            {
+                UI_FONT
+            } else {
+                CODE_FONT
+            };
 
             let mut tab = div()
                 .id(SharedString::from(format!("workspace-tab-{index}")))
@@ -560,7 +608,7 @@ impl LubanEvoApp {
 
         let new_table = icon_button("tab-new-table", "新建配置表  Ctrl+N", p)
             .on_click(cx.listener(|this, _, window, cx| {
-                super::dialog::open_new_table_dialog(this, window, cx);
+                super::new_table::open_new_table_tab(this, window, cx);
             }))
             .child(icon(IconName::Plus, 14., p.text2));
 

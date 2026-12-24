@@ -17,6 +17,7 @@ pub mod grid_ops;
 pub mod inspector;
 pub mod item_editor;
 pub mod menus;
+pub mod new_table;
 pub mod overlays;
 pub mod schema_editor;
 pub mod table_actions;

@@ -9,7 +9,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value as JsonValue;
 
-use crate::proto_writer::{EditableEnum, EditableMessage};
+use crate::proto_writer::{EditableEnum, EditableField, EditableMessage};
 use crate::schema::{
     ExportTarget, FieldKind, FieldSchema, ListItemKind, ObjectSchema, ScalarType, SchemaCatalog,
     TableSchema,
@@ -339,6 +339,9 @@ impl LubanEvoApp {
         let p = self.palette;
         let inner = match self.view {
             MainView::Table => self.render_table_page(window, cx),
+            MainView::Schema if self.new_table_editor.is_some() => {
+                self.render_new_table_editor(window, cx)
+            }
             MainView::Schema => self.render_table_structure(window, cx),
             MainView::Studio => self.render_studio(window, cx),
         };
@@ -1536,22 +1539,13 @@ impl LubanEvoApp {
         let fields = draft.fields.clone();
         let dirty = draft.is_dirty();
         let draft_error = draft.error.clone();
-        let field_count = fields.len();
-        // 拖动结束后（包括在行外松手）清理残留的活动拖动状态。
-        if !cx.has_active_drag() && self.schema_field_drag.is_some() {
-            self.schema_field_drag = None;
-        }
-        let dragging_number = if cx.has_active_drag() {
-            self.schema_field_drag
-                .as_ref()
-                .map(|drag| drag.field_number)
-        } else {
-            None
-        };
-        // 拖动的整行浮层需要与真实行等宽：主区域宽度 = 视口 - 活动栏 - 侧栏 - 页面左右内边距。
         let row_width = (f32::from(window.viewport_size().width)
             - 46.
-            - if self.sidebar_open { 248. } else { 0. }
+            - if self.sidebar_open {
+                self.sidebar_width
+            } else {
+                0.
+            }
             - 24.)
             .max(320.);
 
@@ -1632,6 +1626,71 @@ impl LubanEvoApp {
             .text_color(p.muted)
             .child("拖放整行或 ↑↓ 调整顺序");
 
+        let panel = self.render_schema_fields_panel(&table_name, &fields, row_width, p, cx);
+
+        let mut page = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .gap_2()
+            .child(title_row)
+            .child(meta_row);
+        if let Some(err) = draft_error {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_2()
+                    .rounded(px(6.))
+                    .bg(p.danger_soft)
+                    .border_1()
+                    .border_color(p.danger)
+                    .px_3()
+                    .py_2()
+                    .text_color(p.danger)
+                    .text_size(px(11.5))
+                    .child(icon(IconName::TriangleAlert, 14., p.danger))
+                    .child(div().flex_1().child(err)),
+            );
+        }
+        page = page.child(panel);
+        if let Some(root_message) = self
+            .workspace
+            .find_message(&table.row_message_name)
+            .cloned()
+        {
+            page = page.child(self.render_nested_definitions(&root_message, &p, cx));
+        }
+        page.into_any_element()
+    }
+
+    /// 可复用的字段草稿面板：已有表的表结构页与新建表标签页共用拖放、编辑、删除和空态。
+    pub(crate) fn render_schema_fields_panel(
+        &mut self,
+        table_name: &str,
+        fields: &[EditableField],
+        row_width: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let table_name = table_name.to_string();
+        let field_count = fields.len();
+        if !cx.has_active_drag() && self.schema_field_drag.is_some() {
+            self.schema_field_drag = None;
+        }
+        let dragging_number = if cx.has_active_drag() {
+            self.schema_field_drag
+                .as_ref()
+                .map(|drag| drag.field_number)
+        } else {
+            None
+        };
         let column_header = div()
             .flex()
             .flex_row()
@@ -1977,46 +2036,7 @@ impl LubanEvoApp {
             .child(column_header)
             .child(list);
 
-        let mut page = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .px_3()
-            .pt_3()
-            .pb_2()
-            .gap_2()
-            .child(title_row)
-            .child(meta_row);
-        if let Some(err) = draft_error {
-            page = page.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap_2()
-                    .rounded(px(6.))
-                    .bg(p.danger_soft)
-                    .border_1()
-                    .border_color(p.danger)
-                    .px_3()
-                    .py_2()
-                    .text_color(p.danger)
-                    .text_size(px(11.5))
-                    .child(icon(IconName::TriangleAlert, 14., p.danger))
-                    .child(div().flex_1().child(err)),
-            );
-        }
-        page = page.child(panel);
-        if let Some(root_message) = self
-            .workspace
-            .find_message(&table.row_message_name)
-            .cloned()
-        {
-            page = page.child(self.render_nested_definitions(&root_message, &p, cx));
-        }
-        page.into_any_element()
+        panel.into_any_element()
     }
 
     /// 表结构页的「嵌套定义」区：把本表的嵌套枚举 / 对象放在同一处直接编辑。

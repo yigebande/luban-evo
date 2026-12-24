@@ -9,6 +9,7 @@ use crate::proto_writer::{EditableField, ProtoWorkspace};
 
 use super::app::{LubanEvoApp, MainView, WorkspaceDbMigration};
 use super::components::{CODE_FONT, active_palette};
+use super::new_table::{NEW_TABLE_KEY, default_new_table_draft};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TableSchemaDraft {
@@ -425,6 +426,12 @@ impl LubanEvoApp {
         let names: Vec<String> = self.schema_drafts.keys().cloned().collect();
         let mut next = std::collections::BTreeMap::new();
         for table_name in names {
+            if table_name == NEW_TABLE_KEY {
+                if let Some(existing) = self.schema_drafts.remove(&table_name) {
+                    next.insert(table_name, existing);
+                }
+                continue;
+            }
             let Some(fresh) = TableSchemaDraft::from_workspace(&self.workspace, &table_name) else {
                 continue;
             };
@@ -444,6 +451,12 @@ impl LubanEvoApp {
     }
 
     pub(crate) fn ensure_schema_draft(&mut self, table_name: &str) {
+        if table_name == NEW_TABLE_KEY {
+            self.schema_drafts
+                .entry(table_name.to_string())
+                .or_insert_with(default_new_table_draft);
+            return;
+        }
         let Some(fresh) = TableSchemaDraft::from_workspace(&self.workspace, table_name) else {
             self.schema_drafts.remove(table_name);
             return;
@@ -505,7 +518,10 @@ impl LubanEvoApp {
     }
 
     pub(crate) fn discard_schema_draft(&mut self, table_name: &str, cx: &mut Context<Self>) {
-        if let Some(draft) = self.schema_drafts.get_mut(table_name) {
+        if table_name == NEW_TABLE_KEY {
+            self.schema_drafts
+                .insert(table_name.to_string(), default_new_table_draft());
+        } else if let Some(draft) = self.schema_drafts.get_mut(table_name) {
             draft.reset();
         }
         self.schema_field_drag = None;
@@ -517,6 +533,9 @@ impl LubanEvoApp {
         let Some(table_name) = self.active_table.clone() else {
             return;
         };
+        if table_name == NEW_TABLE_KEY {
+            return;
+        }
         let Some(draft) = self.schema_drafts.get(&table_name) else {
             return;
         };

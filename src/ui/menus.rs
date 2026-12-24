@@ -78,7 +78,7 @@ fn menu_entries(menu: TopMenu) -> &'static [MenuEntry] {
     use MenuEntry::*;
 
     const FILE: &[MenuEntry] = &[
-        Action("新建配置表…", NewTable),
+        Action("新建配置表", NewTable),
         Action("新建目录…", NewFolder),
         Separator,
         Action("关闭标签页", CloseTab),

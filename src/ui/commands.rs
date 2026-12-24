@@ -154,7 +154,7 @@ impl LubanEvoApp {
             return;
         }
         match command {
-            AppCommand::NewTable => super::dialog::open_new_table_dialog(self, window, cx),
+            AppCommand::NewTable => super::new_table::open_new_table_tab(self, window, cx),
             AppCommand::NewFolder => super::dialog::open_new_folder_dialog(self, None, window, cx),
             AppCommand::CloseTab => self.close_active_tab(window, cx),
             AppCommand::NextTab => self.cycle_tab(1, window, cx),
