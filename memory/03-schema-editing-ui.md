@@ -50,7 +50,7 @@
 ### 固定几何与锚定菜单
 
 - 独立字段弹窗固定 `1000×640`（外层仍受视口 92% 限制）；左侧公共信息固定 `440px`。枚举/对象/引用右栏 `flex_1 + h_full`，边框与面积稳定；基本类型右栏改为不占满高度的 420px 紧凑容器，不再制造大灰盒。新表/值对象里的内嵌 FieldForm `standalone=false`，主行固定 `280px`；引用搜索使用较矮的 `80px` 内嵌视口，独立引用结果视口为 `184px`。
-- 新建配置表不再使用弹窗，而是 `ui/new_table.rs` 的草稿标签：`NEW_TABLE_KEY` 哨兵草稿复用 `TableSchemaDraft` 与 `render_schema_fields_panel`，元数据五个输入同左缘同宽纵向排列；增改删弹窗在哨兵上下文走 `draft_mode=true`。左右卡片之间是可拖动的 8px 分隔条，`resolve_new_table_split` 默认左 58%，`ResizeTarget::NewTableSplit` 拖动后把左宽写进 `NewTableEditorState.left_width`，最小左 360px / 预览 320px，并随标签切换恢复。右侧 `render_new_table_preview` 与写盘共用渲染器，空白名称用 `NewConfigTable / NewRow / items` 占位；代码区同一 `ScrollHandle` 同时驱动 `Vertical` 与 `Horizontal` 两条 `ScrollbarMode::Always` 滚动条，并支持复制。`save_new_table_tab` 成功后把当前标签原地转为真实表；`cancel` / 标签关闭清理哨兵草稿。`tests/new_table_preview_test.rs` 仍断言预览片段与真实写盘结果一致。
+- 新建配置表不再是弹窗，而是 `ui/new_table.rs` 的草稿标签：五个元数据输入纵向同宽对齐，字段增改删/拖放复用哨兵 `TableSchemaDraft` 与 `render_schema_fields_panel`。中间 8px 分隔条通过 `resolve_new_table_split` / `ResizeTarget::NewTableSplit` 调整左右宽度（左最小360、预览最小320），左宽随标签保存。`render_new_table_preview` 与写盘同源；`preview_code_canvas_size` 显式按最长行字符数×7px 与行数×19px 建内容画布，避免 `ScrollHandle.max_offset` 为 0。代码滚动条放在视口外 14px 右/底边槽，不盖代码；`scrollbars_visible + epoch` 控制显现与两秒自动隐藏，`on_scroll`/点击边槽热区调用 `reveal_new_table_scrollbars`。基础信息卡片用透明背景兄弟层承接空白点击并 `window.blur`，输入框是更晚前景节点。保存成功后当前标签原地转真实表。
 - 标签列宽 `44px`、类型/字段名控件宽 `190px`，字段名与类型选择器共用左缘与宽度。类型菜单用 `gpui_kit::base::Popup` 延迟绘制并锚定到**选择器本身**，`TopLeft + 6px`，与选择框同宽同左缘；它是浮层，不参与表单高度计算。
 - 列表长结果与引用条件区都在固定右栏内部滚动。普通结果列表常驻滚动条只在溢出时出现；滚动的是结果视口，不是弹窗。
 
